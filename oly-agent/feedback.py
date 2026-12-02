@@ -7,8 +7,9 @@ that informs the next program's planning decisions.
 """
 
 import logging
+from typing import Any
 
-from models import ProgramOutcome
+from models import ProgramOutcome, Trend
 from phase_progression import compute_load_adjustments, decide_next_phase
 from schemas import OutcomeSummary, PhaseVerdict
 
@@ -41,7 +42,7 @@ def compute_outcome(program_id: int, athlete_id: int, conn) -> ProgramOutcome:
         conn,
         "SELECT COUNT(*) AS cnt FROM program_sessions WHERE program_id = %s",
         (program_id,),
-    )["cnt"]
+    )["cnt"]  # ty: ignore[not-subscriptable] — COUNT(*) always returns a row
 
     sessions_completed = fetch_one(
         conn,
@@ -52,7 +53,7 @@ def compute_outcome(program_id: int, athlete_id: int, conn) -> ProgramOutcome:
         WHERE ps.program_id = %s AND tl.session_id IS NOT NULL
         """,
         (program_id,),
-    )["cnt"]
+    )["cnt"]  # ty: ignore[not-subscriptable] — COUNT(*) always returns a row
 
     adherence_pct = (sessions_completed / sessions_prescribed * 100) if sessions_prescribed else 0.0
 
@@ -293,7 +294,7 @@ def _compute_phase_verdict(
     skipped, neutral check — the same rule decide_next_phase applies (DOG-2h).
     """
     make_logged = avg_make_rate is not None
-    checks = [
+    checks: list[dict[str, Any]] = [
         {
             "metric":    "Adherence",
             "value":     round(adherence_pct, 1),
@@ -352,7 +353,7 @@ def _compute_trend(
     values: list[float],
     invert: bool = False,
     threshold: float = RPE_TREND_THRESHOLD,
-) -> str:
+) -> Trend:
     """Classify a sequence as ascending, stable, or descending.
 
     invert=True means higher values are bad (e.g., RPE deviation).

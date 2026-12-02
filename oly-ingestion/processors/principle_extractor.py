@@ -9,6 +9,7 @@ by 40-60% while maintaining intensity above 90%" into queryable rules.
 
 import logging
 from dataclasses import dataclass
+from typing import Any
 
 from shared.constants import PRINCIPLE_EMPTY_RETRIES, PRINCIPLE_EMPTY_RETRY_MIN_CHARS
 from shared.llm import (
@@ -370,7 +371,7 @@ class PrincipleExtractor:
         for item in raw:
             try:
                 if isinstance(item, dict):
-                    item = {**item, "condition": sanitize_condition(item.get("condition"))}
+                    item: dict[str, Any] = {**item, "condition": sanitize_condition(item.get("condition"))}
                     # Open models through OpenRouter don't always honour the
                     # schema's enums (Kimi K3 emitted category "hard_constraint"
                     # on Bompa, 2026-09-20); the DB enum would reject the row.

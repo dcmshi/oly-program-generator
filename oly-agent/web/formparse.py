@@ -9,9 +9,20 @@ NUMERIC precision into a 500 (WEB-L4).
 
 import math
 
+from starlette.datastructures import FormData
+
 # Upper bound for any weight/height/duration-ish field — anything above is a
 # typo, and NUMERIC(6,2)-class columns overflow long before it.
 MAX_REASONABLE_FLOAT = 10000.0
+
+
+def text_fields(form: FormData) -> dict[str, str]:
+    """The form's text values as a plain dict (last value wins, like dict(form)).
+
+    A multipart part sent as a file under a text field's name is dropped: kept,
+    it reached `.strip()` as an UploadFile and 500'd the request.
+    """
+    return {k: v for k, v in form.multi_items() if isinstance(v, str)}
 
 
 def parse_float(v):

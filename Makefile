@@ -13,7 +13,7 @@
 export PYTHONUTF8 := 1
 
 .PHONY: help up down reset migrate sync web worker \
-        test test-agent test-ingestion lint \
+        test test-agent test-ingestion lint typecheck \
         css fonts \
         coverage coverage-agent coverage-ingestion
 
@@ -37,6 +37,7 @@ help:
 	@echo "    make test-agent       oly-agent unit + web router tests"
 	@echo "    make test-ingestion   oly-ingestion unit tests"
 	@echo "    make lint             ruff check (config in ruff.toml)"
+	@echo "    make typecheck        ty check, both subsystems (run make sync first)"
 	@echo ""
 	@echo "  Frontend assets (output is committed — only rerun after changes)"
 	@echo "    make css              compile web/static/tailwind.css (needs npm)"
@@ -161,6 +162,14 @@ RUFF_VERSION := 0.15.22
 
 lint:
 	uvx ruff@$(RUFF_VERSION) check .
+
+# Pinned like ruff; keep in sync with the CI ty steps. Config is [tool.ty] in each
+# subsystem's pyproject.toml, checked against that subsystem's venv.
+TY_VERSION := 1.0.0
+
+typecheck:
+	cd oly-agent && uvx ty@$(TY_VERSION) check --python .venv
+	cd oly-ingestion && uvx ty@$(TY_VERSION) check --python .venv
 
 test-agent:
 	cd oly-agent && uv run pytest $(AGENT_TESTS) -q

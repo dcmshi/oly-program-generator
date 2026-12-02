@@ -187,8 +187,7 @@ def attach_source_chunk_ids(
 
         cited = [context[n - 1]["id"] for n in cited_context_labels(rationale_text) if 1 <= n <= len(context)]
         if cited:
-            seen_c: set[int] = set()
-            ex["source_chunk_ids"] = [i for i in cited if not (i in seen_c or seen_c.add(i))][:MAX_SOURCE_CHUNKS_PER_EXERCISE]
+            ex["source_chunk_ids"] = list(dict.fromkeys(cited))[:MAX_SOURCE_CHUNKS_PER_EXERCISE]   # dedup, cited order
             continue
 
         chunk_ids: list[int] = []
@@ -197,8 +196,7 @@ def attach_source_chunk_ids(
             chunk_ids.extend(fault_ids)
         chunk_ids.extend(rationale_ids)
         # Dedupe preserving order (most-relevant first), then cap.
-        seen: set[int] = set()
-        ordered = [i for i in chunk_ids if not (i in seen or seen.add(i))]
+        ordered = list(dict.fromkeys(chunk_ids))   # dedup, first-seen order
         ex["source_chunk_ids"] = ordered[:MAX_SOURCE_CHUNKS_PER_EXERCISE]
 
     return session_exercises

@@ -70,6 +70,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -376,7 +377,7 @@ def aggregate(mentions_by_chunk: dict[int, list[dict]], chunk_sources: dict[int,
                 for sid in chunk_sources.get(chunk_id) or []:
                     g["source_chunks"][sid] += 1
 
-    candidates = []
+    candidates: list[dict[str, Any]] = []
     for key, g in groups.items():
         name = display_name(g["forms"])
         family = infer_movement_family(name) or g["families"].most_common(1)[0][0]

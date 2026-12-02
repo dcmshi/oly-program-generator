@@ -3,12 +3,16 @@
 
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 # Module scope, not per-call — request-path sys.path.insert grew sys.path
 # unboundedly in the long-lived process (audit5-L4)
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from shared.exercise_mapping import is_competition_lift, is_warmup_set
+
+if TYPE_CHECKING:
+    from models import ProgramOutcome
 
 # In-memory cache for exercise name → id lookups.
 # exercises are static seed data that never change at runtime.
@@ -203,12 +207,12 @@ async def get_program_weeks(conn, program_id: int) -> list[dict]:
     return [{"week_number": wn, "sessions": ws} for wn, ws in sorted(weeks.items())]
 
 
-async def complete_program(conn, program_id: int, athlete_id: int) -> dict:
+async def complete_program(conn, program_id: int, athlete_id: int) -> "ProgramOutcome":
     """Compute outcome metrics and mark program as completed.
 
     feedback.py uses psycopg2 internally, so we open a dedicated synchronous
     connection for that work and leave the asyncpg conn untouched.
-    Returns the outcome dict (also persisted to generated_programs.outcome_summary).
+    Returns the outcome (also persisted to generated_programs.outcome_summary).
     """
     from feedback import compute_outcome, save_outcome
     from web.deps import get_settings

@@ -33,6 +33,7 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -75,7 +76,7 @@ def build_sections(reference: dict) -> list[dict]:
     from processors.classifier import ContentClassifier, ContentType
 
     classifier = ContentClassifier(Settings())
-    classifier._llm_classify = lambda text, title: (ContentType.PROSE, 0.55)   # deterministic, free
+    classifier._llm_classify = lambda text, source_title: (ContentType.PROSE, 0.55)   # deterministic, free
     files = source_files()
     cache: dict[str, list[str]] = {}
     out = []
@@ -160,8 +161,8 @@ def score_section(parsed: dict, ref: dict) -> dict:
     if ref.get("intensity_pct_max") is not None:
         for e in (row for s in sessions for row in _exercises(s)):
             try:
-                over_cap += float(e.get("intensity_pct")) > ref["intensity_pct_max"]
-            except (TypeError, ValueError):
+                over_cap += float(e["intensity_pct"]) > ref["intensity_pct_max"]
+            except (KeyError, TypeError, ValueError):
                 pass
     spots = [spot_passes(parsed, sp) for sp in ref["spot"]]
     result = {
@@ -209,7 +210,7 @@ def run_model(model: str, sections: list[dict], reference: dict, checkpoint=None
         if checkpoint is not None and key in checkpoint:
             rows.append(checkpoint.get(key))
             continue
-        usage = {"input": 0, "output": 0, "cost": 0.0, "calls": 0, "billed": True, "stops": [], "declined": 0}
+        usage: dict[str, Any] = {"input": 0, "output": 0, "cost": 0.0, "calls": 0, "billed": True, "stops": [], "declined": 0}
 
         def on_message(msg, usage=usage):
             u = usage_tokens(msg.usage)
@@ -333,6 +334,7 @@ def main() -> None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps({"sections": [s["id"] for s in sections], "results": results},
                                        indent=1, ensure_ascii=False), encoding="utf-8")
+        assert checkpoint is not None   # created whenever --out is set
         checkpoint.finish()
     print_table(results, len(sections), args.out)
 

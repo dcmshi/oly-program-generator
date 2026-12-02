@@ -10,6 +10,7 @@ from web.async_db import async_fetch_all
 from web.auth import get_current_athlete_id
 from web.coach_form import parse_coach_form, profile_defaults
 from web.deps import get_db, limiter
+from web.formparse import text_fields
 from web.queries import profile as qprof
 from web.queries import program as qp
 
@@ -57,7 +58,8 @@ async def run_generation(
     athlete_id: int = Depends(get_current_athlete_id),
 ):
     from web.app import templates
-    form = await request.form()
+    raw_form = await request.form()
+    form = text_fields(raw_form)
     dry_run = form.get("dry_run") == "on"
     duration_weeks = None
     raw_weeks = (form.get("weeks") or "").strip()
@@ -93,7 +95,7 @@ async def run_generation(
     if form.get("coach_mode") == "on":
         athlete = await qprof.get_athlete(conn, athlete_id)
         goal = await qprof.get_active_goal(conn, athlete_id)
-        coach, errors = parse_coach_form(form, profile_defaults(athlete, goal),
+        coach, errors = parse_coach_form(raw_form, profile_defaults(athlete, goal),
                                          today_in_tz((athlete or {}).get("timezone")))
         if errors:
             return HTMLResponse('<div class="text-red-700 text-sm">' + " ".join(map(html.escape, errors))

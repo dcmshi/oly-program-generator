@@ -72,7 +72,7 @@ def patched_html() -> str:
     soup = BeautifulSoup(resp.text, "html.parser")
     done = set()
     for img in soup.find_all("img"):
-        name = img.get("src", "").rsplit("/", 1)[-1]
+        name = str(img.get("src") or "").rsplit("/", 1)[-1]
         if name in TABLES:
             p = soup.new_tag("p")
             p.string = "\n".join(TABLES[name])

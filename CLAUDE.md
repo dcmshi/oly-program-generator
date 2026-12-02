@@ -39,6 +39,7 @@ make web       # uvicorn :8080
 make worker    # ARQ worker (separate process — the web UI cannot generate without it)
 make test      # all no-key/no-DB tests
 make lint      # ruff (pinned version)
+make typecheck # ty (pinned version), both subsystems
 ```
 
 - Each subsystem has its own `uv` venv. Run `uv run` from that subsystem's directory; never invoke an interpreter by path. `shared/` is an installed editable path dependency of both (`shared/pyproject.toml`, CLEAN-5). Don't add `sys.path.insert(<repo root>)` for `import shared`. The remaining inserts are a subsystem's own directory, or the agent reaching `oly-ingestion` for `VectorLoader`. `sentence-transformers` is the `local-embed` extra.

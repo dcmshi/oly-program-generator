@@ -45,6 +45,7 @@ the plan snapshot (RESUME-1) can be audited too.
 import re
 from collections import defaultdict
 from dataclasses import asdict, dataclass
+from typing import Any
 
 from complexes import comp_reps_per_set, counts_as_competition_lift
 from dosing import _counts_for_volume
@@ -255,9 +256,9 @@ def audit_program(
         wsessions = [by_slot[(p.week, p.day)] for p in wplans if (p.week, p.day) in by_slot]
         exercises = [ex for s in wsessions for ex in s.get("exercises") or []]
         complete = len(wsessions) == len(wplans) and all(s.get("exercises") for s in wsessions)
-        targets = [p.rep_target for p in wplans]
-        target = sum(targets) if all(t is not None for t in targets) else None
-        row = {"week": week, "deload": any(p.is_deload for p in wplans), "comp_reps": comp_reps(exercises),
+        known = [p.rep_target for p in wplans if p.rep_target is not None]
+        target = sum(known) if len(known) == len(wplans) else None
+        row: dict[str, Any] = {"week": week, "deload": any(p.is_deload for p in wplans), "comp_reps": comp_reps(exercises),
                "target": target, "top_pct": top_comp_pct(exercises),
                "ceiling": wplans[0].ceiling, "floor": wplans[0].floor, "complete": complete}
         week_rows.append(row)

@@ -31,6 +31,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 _HERE = Path(__file__).resolve().parent
 _AGENT = _HERE.parent
@@ -123,7 +124,7 @@ def main(argv=None) -> int:
 
     conn = get_connection(settings.database_url)
     loader = VectorLoader(settings)
-    reports = {}
+    reports: dict[int, dict[str, Any] | None] = {}
     try:
         for pid in args.program_ids:
             with conn.cursor() as cur:

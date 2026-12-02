@@ -166,7 +166,7 @@ _PATCHES = {
 }
 
 
-def _full_mock_stack(stack: ExitStack, overrides: dict = None) -> dict:
+def _full_mock_stack(stack: ExitStack, overrides: dict | None = None) -> dict:
     """Enter all standard patches and return a dict of mock objects."""
     overrides = overrides or {}
     mocks = {}

@@ -36,6 +36,7 @@ from processors.classifier import ClassifiedSection, ContentType
 from processors.progress import Stage
 from processors.rep_notation import normalize_fraction_notation
 from shared.constants import CHUNK_TYPE_PROBE_CHARS
+from shared.llm import light_model_for
 
 logger = logging.getLogger(__name__)
 
@@ -194,7 +195,7 @@ class SectionProcessor:
             from processors.contextualizer import contextualize
             chunks = contextualize(
                 chunks, section.content, target.title,
-                self.principle_extractor._get_client(), self.context_model,
+                self.principle_extractor._get_client(), light_model_for(self.settings, self.context_model),
             )
 
         valid_chunks = []

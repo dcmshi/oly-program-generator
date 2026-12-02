@@ -48,8 +48,16 @@ def fetch(url: str, dest: Path | None = None) -> bytes | None:
     return subprocess.run(cmd, check=True, capture_output=True).stdout
 
 
+def _field(pattern: str, block: str) -> str:
+    """Group 1 of `pattern` in an @font-face block; a format change fails loudly."""
+    m = re.search(pattern, block)
+    if m is None:
+        raise ValueError(f"@font-face block has no match for {pattern!r}: {block[:80]}")
+    return m.group(1)
+
+
 def main() -> int:
-    css = fetch(GOOGLE_CSS).decode("utf-8")
+    css = (fetch(GOOGLE_CSS) or b"").decode("utf-8")
     fonts_dir = STATIC / "fonts"
     fonts_dir.mkdir(exist_ok=True)
 
@@ -58,12 +66,12 @@ def main() -> int:
     rules: list[str] = []
 
     for block in re.findall(r"@font-face \{.*?\}", css, re.S):
-        family = re.search(r"font-family: '([^']+)'", block).group(1)
-        weight = re.search(r"font-weight: ([^;]+);", block).group(1).strip()
-        style = re.search(r"font-style: ([^;]+);", block).group(1).strip()
+        family = _field(r"font-family: '([^']+)'", block)
+        weight = _field(r"font-weight: ([^;]+);", block).strip()
+        style = _field(r"font-style: ([^;]+);", block).strip()
         # Kept verbatim so the browser still picks the right subset per glyph.
-        unicode_range = re.search(r"unicode-range: ([^;]+);", block).group(1).strip()
-        url = re.search(r"url\((\S+?)\)", block).group(1)
+        unicode_range = _field(r"unicode-range: ([^;]+);", block).strip()
+        url = _field(r"url\((\S+?)\)", block)
 
         if url not in downloaded:
             key = f"{family.lower().replace(' ', '-')}-{weight.replace(' ', '')}"

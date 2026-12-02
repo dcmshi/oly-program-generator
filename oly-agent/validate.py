@@ -22,7 +22,7 @@ Checks, one function each, run in this order by validate_session (AUD-6):
 from collections import Counter
 
 from complexes import comp_reps_per_set, counts_as_competition_lift, reps_for_prilepin
-from models import ValidationResult
+from models import ValidationResult, WeekTarget
 
 from shared.constants import (
     DEFAULT_SESSION_DURATION_MINUTES,
@@ -87,8 +87,8 @@ def _check_db_constraints(session_exercises: list[dict], errors: list[str]) -> N
         # rpe_target NUMERIC(3,1) — the three columns Check 0 originally missed
         # (AGT-L9). Same failure mode as the rest: the row is written only after
         # every session in the program has been generated and paid for.
-        raw_name = ex.get("exercise_name")
-        if not (raw_name or "").strip():
+        raw_name = ex.get("exercise_name") or ""
+        if not raw_name.strip():
             errors.append("exercise_name is required (NOT NULL) — got an empty value")
         elif len(raw_name) > EXERCISE_NAME_MAX_CHARS:
             errors.append(
@@ -276,7 +276,9 @@ def _check_reps_per_set(session_exercises: list[dict], errors: list[str], warnin
         # Snatch + OHS 1+2), not the complex's 3 total reps (PLAN-3a)
         reps = reps_for_prilepin(ex)
         zone = get_prilepin_zone(pct)
-        severity = PRILEPIN_PER_SET_SEVERITY.get(zone or "")
+        if zone is None:   # below the lowest zone: no per-set cap
+            continue
+        severity = PRILEPIN_PER_SET_SEVERITY.get(zone)
         data = get_prilepin_data(zone) if severity else None
         if not data or reps <= data["reps_per_set_high"]:
             continue
@@ -494,7 +496,7 @@ def storable_errors(session_exercises: list[dict], athlete: dict) -> list[str]:
 
 def validate_session(
     session_exercises: list[dict],
-    week_target: dict,
+    week_target: dict | WeekTarget,
     active_principles: list[dict],
     athlete: dict,
     week_cumulative_reps: dict | None = None,
@@ -532,7 +534,7 @@ def validate_session(
         )
 
     # Normalize week_target to plain dict if it's a WeekTarget dataclass
-    if hasattr(week_target, "__dataclass_fields__"):
+    if not isinstance(week_target, dict):
         from dataclasses import asdict
         week_target = asdict(week_target)
 

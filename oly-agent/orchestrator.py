@@ -161,6 +161,7 @@ def run(
         saved_max_test = None
         prior_spend = 0.0
         if resume is not None:
+            assert resume_program_id is not None   # resume is only loaded for an id
             program_id = resume_program_id
             saved_sessions, saved_max_test, prior_spend = _reopen_draft(conn, program_id)
         else:
@@ -994,7 +995,7 @@ def _generate_week(g: _GenerationRun, week_target, conn, day_limit: int, anchor:
                 break
     except BaseException as e:
         try:
-            e.partial_week = outcome    # RESUME-1: the main thread saves what finished
+            e.partial_week = outcome    # ty: ignore[missing-attribute] — RESUME-1: the main thread saves what finished
         except AttributeError:
             pass
         raise

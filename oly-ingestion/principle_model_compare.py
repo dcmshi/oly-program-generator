@@ -28,6 +28,7 @@ import sys
 import time
 from collections import defaultdict
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -133,7 +134,7 @@ def run_model(model: str, windows: list[dict], checkpoint=None) -> dict:
     ext = PrincipleExtractor(settings)
     repairs = _RepairCounter()
     logging.getLogger("processors.principle_extractor").addHandler(repairs)
-    per_window = []
+    per_window: list[dict[str, Any]] = []
     try:
         for w in windows:
             key = f"{settings.llm_model}|{w['label']}|{hashlib.sha256(w['text'].encode()).hexdigest()[:16]}"

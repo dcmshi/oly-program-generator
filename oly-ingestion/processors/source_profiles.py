@@ -11,6 +11,7 @@ Web articles never consult the map — ingest_web sizes them with
 """
 
 from enum import Enum
+from typing import TypedDict
 
 
 class SourceProfile(Enum):
@@ -22,8 +23,14 @@ class SourceProfile(Enum):
     WEB_ARTICLE = "web_article"             # Catalyst website, SBS, JTS
 
 
+class ChunkProfile(TypedDict):
+    chunk_size: int
+    chunk_overlap: int
+    description: str
+
+
 # Chunk size and overlap per source profile
-CHUNK_PROFILES = {
+CHUNK_PROFILES: dict[SourceProfile, ChunkProfile] = {
     SourceProfile.THEORY_HEAVY: {
         "chunk_size": 1100,
         "chunk_overlap": 250,

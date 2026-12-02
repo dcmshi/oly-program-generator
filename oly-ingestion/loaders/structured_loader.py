@@ -31,7 +31,7 @@ class StructuredLoader:
 
     # ── Sources ───────────────────────────────────────────────
 
-    def upsert_source(self, title: str, author: str, source_type: str, url: str | None = None) -> int | None:
+    def upsert_source(self, title: str, author: str, source_type: str, url: str | None = None) -> int:
         # ING-M6: sources.title is VARCHAR(300), author 200, url 500 — an EPUB
         # with a paragraph-length <title> used to fail the INSERT after extraction.
         if len(title) > 300:
@@ -551,7 +551,7 @@ class StructuredLoader:
         cursor.close()
         logger.error(f"  Ingestion run #{run_id} marked failed: {error_message}")
 
-    def find_resumable_run(self, file_hash: str) -> tuple[int, int] | None:
+    def find_resumable_run(self, file_hash: str | None) -> tuple[int, int] | None:
         """Find a resumable failed run for the same file.
 
         Returns (run_id, sections_already_processed) or None. The second element

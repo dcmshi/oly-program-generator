@@ -7,6 +7,9 @@ Flow: AthleteContext -> ProgramPlan -> RetrievalContext
 """
 
 from dataclasses import dataclass, field
+from typing import Literal
+
+Trend = Literal["ascending", "stable", "descending"]
 
 
 @dataclass
@@ -163,8 +166,8 @@ class ProgramOutcome:
 
     # Volume signals for next program
     avg_weekly_reps: float = 0.0
-    rpe_trend: str = "stable"           # "ascending", "stable", "descending"
-    make_rate_trend: str = "stable"
+    rpe_trend: Trend = "stable"
+    make_rate_trend: Trend = "stable"
 
     athlete_feedback: str | None = None  # free text from training_logs
 

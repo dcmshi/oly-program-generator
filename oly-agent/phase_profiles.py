@@ -10,10 +10,29 @@ absolute percentages resolved via intensity_reference.
 """
 
 import math
+from typing import Any, Literal, TypedDict
 
 from shared.constants import BLOCK_WAVE_STEP_PCT, CLASSIC_LIFT_REPS_PER_SET, VARIANT_LIFT_REPS_PER_SET
 
-PHASE_PROFILES = {
+
+class WeekProfile(TypedDict):
+    intensity_floor: int
+    intensity_ceiling: int
+    volume_modifier: float
+    reps_per_set_range: list[int]
+
+
+class PhaseProfile(TypedDict):
+    description: str
+    default_weeks: int
+    deload_week: int | None
+    includes_max_test: bool
+    weeks: dict[int, WeekProfile]
+    intensity_progression: str
+    volume_trend: str
+
+
+PHASE_PROFILES: dict[str, PhaseProfile] = {
     "accumulation": {
         "description": "Build work capacity with moderate loads. Volume is primary driver.",
         "default_weeks": 4,
@@ -148,7 +167,7 @@ def _round_half_up(x: float) -> int:
     return int(math.floor(x + 0.5))
 
 
-def _stretch_working_weeks(working: list[dict], n: int, shift: int = 0) -> list[dict]:
+def _stretch_working_weeks(working: list[WeekProfile], n: int, shift: int = 0) -> list[WeekProfile]:
     """The profile's working weeks interpolated onto `n` weeks.
 
     Piecewise-linear through the profile points, first working week → last, so
@@ -158,14 +177,14 @@ def _stretch_working_weeks(working: list[dict], n: int, shift: int = 0) -> list[
     ramp's first week.
     """
     last = len(working) - 1
-    out = []
+    out: list[WeekProfile] = []
     for i in range(n):
         x = i * last / (n - 1) if n > 1 and last > 0 else 0.0
         lo = min(int(math.floor(x)), last)
         hi = min(lo + 1, last)
         frac = x - lo
 
-        def lerp(key: str, lo: int = lo, hi: int = hi, frac: float = frac) -> float:
+        def lerp(key: Literal["intensity_floor", "intensity_ceiling", "volume_modifier"], lo: int = lo, hi: int = hi, frac: float = frac) -> float:
             return working[lo][key] + frac * (working[hi][key] - working[lo][key])
 
         out.append({
@@ -213,7 +232,7 @@ def wave_anchor_weeks(weekly_targets: list) -> dict[int, int]:
 
 
 def build_weekly_targets(phase: str, duration_weeks: int, athlete_level: str,
-                         deload_every_weeks: int | None = None, deload_style: str = "volume") -> list[dict]:
+                         deload_every_weeks: int | None = None, deload_style: str = "volume") -> list[dict[str, Any]]:
     """Build WeekTarget dicts from a phase profile.
 
     Adjustments by athlete level:
@@ -283,7 +302,7 @@ def build_weekly_targets(phase: str, duration_weeks: int, athlete_level: str,
     over = LEVEL_PHASE_OVERRIDES.get(level, {}).get(phase, {})
 
     profile_deload = profile["weeks"].get(profile.get("deload_week")) if profile.get("deload_week") else None
-    targets = []
+    targets: list[dict[str, Any]] = []
     for week_num, week_data in base_weeks:
         if week_num > duration_weeks:
             break

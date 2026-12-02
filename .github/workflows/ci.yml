@@ -28,6 +28,10 @@ jobs:
       - name: Install dependencies
         working-directory: oly-agent
         run: uv sync --extra dev --extra web
+      - name: ty
+        # keep in sync with TY_VERSION in the Makefile; config is [tool.ty] in oly-agent/pyproject.toml
+        working-directory: oly-agent
+        run: uvx ty@1.0.0 check --python .venv --output-format github
       - name: Run agent tests
         run: make test-agent
 
@@ -41,5 +45,9 @@ jobs:
       - name: Install dependencies
         working-directory: oly-ingestion
         run: uv sync --extra dev
+      - name: ty
+        # keep in sync with TY_VERSION in the Makefile; config is [tool.ty] in oly-ingestion/pyproject.toml
+        working-directory: oly-ingestion
+        run: uvx ty@1.0.0 check --python .venv --output-format github
       - name: Run ingestion tests
         run: make test-ingestion

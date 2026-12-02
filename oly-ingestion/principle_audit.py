@@ -87,7 +87,7 @@ class Claim:
     value: float
 
 
-def _key(v: float) -> float:
+def _key(v: float | str) -> float:
     return round(float(v), 2)
 
 
