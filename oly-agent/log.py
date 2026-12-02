@@ -11,14 +11,16 @@ Usage:
 """
 
 import argparse
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
+from typing import Any
 
 from shared.config import Settings
 from shared.db import execute, execute_returning, fetch_all, fetch_one, get_connection
 
 # ── Helpers ─────────────────────────────────────────────────────
 
-def _prompt(label: str, default=None, cast=str) -> str | None:
+def _prompt(label: str, default: Any = None, cast: Callable[[str], Any] = str) -> Any:
     """Prompt user for input with optional default and type casting."""
     suffix = f" [{default}]" if default is not None else ""
     raw = input(f"  {label}{suffix}: ").strip()

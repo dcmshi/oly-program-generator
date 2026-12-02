@@ -451,9 +451,9 @@ def test_vision_model_is_required():
     provider and would key the OCR cache to the wrong model (AUD-6)."""
     import pytest
     with pytest.raises(TypeError):
-        PDFExtractor(anthropic_client=None)
+        PDFExtractor(anthropic_client=None)  # ty: ignore[missing-argument]
     with pytest.raises(TypeError):
-        PDFExtractor(None, "claude-sonnet-5")          # keyword-only
+        PDFExtractor(None, "claude-sonnet-5")  # ty: ignore[missing-argument, too-many-positional-arguments] — keyword-only
     assert PDFExtractor(vision_model="moonshotai/kimi-k3")._vision_model == "moonshotai/kimi-k3"
 
 

@@ -231,7 +231,8 @@ def md_rationale(program: ParsedProgram, source_name: str, title_weeks: int | No
     lines = [f"# Imported Program\nCoach-written program imported from `{source_name}`; "
              f"{len(program.weeks)} weeks, {len(program.sessions)} sessions "
              f"({min(len(w.days) for w in program.weeks)}–{program.sessions_per_week} per week)."]
-    optional = sorted({d.label for _, d in program.sessions if "optional" in getattr(d, "label", "")})
+    # MdDay carries the label; ParsedProgram is typed with the CSV importer's Day
+    optional = sorted({label for _, d in program.sessions if "optional" in (label := getattr(d, "label", ""))})
     if optional:
         lines.append(f"Optional sessions: {', '.join(optional)}.")
     if title_weeks and title_weeks != len(program.weeks):

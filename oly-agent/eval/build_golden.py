@@ -25,6 +25,7 @@ import re
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 _HERE = Path(__file__).resolve().parent
 _AGENT = _HERE.parent
@@ -121,7 +122,7 @@ def parse_grades(raw_text: str, allowed_ids: set[int]) -> dict[int, int]:
     data" after the JSON is salvaged item by item instead of raising — one
     such reply aborted a 45-query build on 2026-09-16."""
     try:
-        items = parse_llm_json(raw_text)
+        items: Any = parse_llm_json(raw_text)   # untrusted model JSON, shape-checked below
     except (ValueError, TypeError):
         items = [{"id": int(i), "grade": int(g)} for i, g in _GRADE_ITEM_RE.findall(raw_text)]
     if isinstance(items, dict):
@@ -133,8 +134,8 @@ def parse_grades(raw_text: str, allowed_ids: set[int]) -> dict[int, int]:
         if not isinstance(item, dict):
             continue
         try:
-            cid, g = int(item.get("id")), int(item.get("grade"))
-        except (TypeError, ValueError):
+            cid, g = int(item["id"]), int(item["grade"])
+        except (KeyError, TypeError, ValueError):
             continue
         if cid in allowed_ids and g in (0, 1, 2):
             grades[cid] = g
@@ -219,6 +220,7 @@ def main(argv=None) -> int:
             if args.dry_run:
                 print(f"{q['id']:44s} pool={len(pool):3d} ungraded={len(new):3d}  {q['query'][:60]}")
                 continue
+            assert checkpoint is not None   # set whenever not a dry run
             grades = {**prior.get("grades", {}),
                       **{str(cid): g for cid, g in grade_candidates(client, model, q["query"], new).items()}}
             graded.append({
@@ -243,6 +245,7 @@ def main(argv=None) -> int:
         "queries": graded,
     }
     args.out.write_text(json.dumps(out, indent=1), encoding="utf-8")
+    assert checkpoint is not None   # dry runs returned above
     checkpoint.finish()
     print(f"\ngolden set written: {args.out} ({len(graded)} queries)")
     return 0

@@ -91,6 +91,8 @@ async def submit_generation(athlete_id: int, dry_run: bool = False, request_id: 
         job = await _arq_pool.enqueue_job("run_generation", athlete_id, dry_run=dry_run, request_id=request_id,
                                           duration_weeks=duration_weeks, macrocycle=macrocycle, coach=coach,
                                           resume_program_id=resume_program_id)
+        if job is None:   # arq returns None only for a duplicate _job_id, which this never passes
+            raise RuntimeError("ARQ did not enqueue the generation job")
     except BaseException:
         # No job exists to release the guard via the status poll — without this
         # the athlete is locked out for the full TTL (audit2-L5). BaseException:

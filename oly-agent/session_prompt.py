@@ -642,7 +642,7 @@ def _already_prescribed_section(already_prescribed: list[dict], week_target: Wee
         acc_days = Counter(
             ex.get("exercise_name") for ex in already_prescribed if is_accessory(ex.get("exercise_name"))
         )
-        saturated = sorted(n for n, c in acc_days.items() if c >= MAX_ACCESSORY_SESSIONS_PER_WEEK)
+        saturated = sorted(n for n, c in acc_days.items() if n and c >= MAX_ACCESSORY_SESSIONS_PER_WEEK)
         already_block = "\n".join(
             f"  D{ex.get('day_number', '?')}: {ex.get('exercise_name')} "
             f"{ex.get('sets')}x{ex.get('reps')} @ {ex.get('intensity_pct')}%"

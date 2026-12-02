@@ -7,6 +7,8 @@ fault slugs stop matching retrieve.py's fault→exercise mapping. Registered as
 Jinja globals in web.app so every template sees the same lists.
 """
 
+from typing import TypedDict
+
 # (form/DB value ordering: display label first to mirror the original setup lists)
 EQUIPMENT_OPTIONS = [
     ("Barbell",       "barbell"),
@@ -74,7 +76,13 @@ WEIGHT_CLASSES = {
 # disagreed on every one of them (bodyweight 250 vs 300, height step 0.1 vs 0.5,
 # duration 240 vs 300, training age 40 vs 50). sessions_per_week and
 # session_duration_minutes are also enforced server-side in the query modules.
-FIELD_BOUNDS = {
+class FieldBounds(TypedDict):
+    min: int
+    max: int
+    step: str
+
+
+FIELD_BOUNDS: dict[str, FieldBounds] = {
     "bodyweight_kg":            {"min": 30,  "max": 300, "step": "0.1"},
     "height_cm":                {"min": 100, "max": 250, "step": "0.5"},
     "training_age_years":       {"min": 0,   "max": 50,  "step": "0.5"},

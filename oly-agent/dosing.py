@@ -141,7 +141,7 @@ def dose_session(exercises: list[dict], week_target: dict, session_rep_target: i
                     reasons.append(f"{cat} band {band['floor']}–{band['ceiling']}%")
                 r_lo, r_hi = band.get("reps") or (None, None)
                 reps = _int(ex.get("reps"), 1)
-                if r_lo is not None and not r_lo <= reps <= r_hi:
+                if r_lo is not None and r_hi is not None and not r_lo <= reps <= r_hi:
                     ex["reps"] = min(max(reps, r_lo), r_hi)
                     reasons.append(f"{cat} reps {r_lo}–{r_hi}")
 
@@ -188,11 +188,11 @@ def _fit_session_volume(exercises: list[dict], week_target: dict, target: int | 
             pick["sets"] = _int(pick.get("sets"), 1) + 1
 
     if (week_target.get("volume_table") or "prilepin") == "prilepin":
-        zones: dict[str, list[dict]] = {}
+        zones: dict[str | None, list[dict]] = {}   # None = below the lowest zone
         for ex in rows:
-            zones.setdefault(get_prilepin_zone(_pct(ex)), []).append(ex)
+            zones.setdefault(get_prilepin_zone(_pct(ex) or 0.0), []).append(ex)
         for zone, zrows in zones.items():
-            data = get_prilepin_data(zone) or {}
+            data = (get_prilepin_data(zone) if zone else None) or {}
             cap = data.get("total_reps_range_high")
             if not cap:
                 continue

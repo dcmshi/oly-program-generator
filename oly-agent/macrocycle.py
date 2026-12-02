@@ -24,6 +24,7 @@ Block status is not stored: a block with a generated_programs row
 import json
 import logging
 from datetime import date
+from typing import Any
 
 from phase_profiles import PHASE_PROFILES
 
@@ -70,13 +71,13 @@ def macrocycle_weeks(weeks_to_competition: int | None, requested: int | None) ->
 def plan_blocks(level: str, total_weeks: int, *, competition: bool) -> list[dict]:
     """Lay `total_weeks` out backward from the end. Returns [{phase, weeks, note}]."""
     top = BLOCK_WEEKS_MAX_BY_LEVEL[_level(level)]
-    real = {"phase": "realization", "weeks": min(block_weeks(level, "realization"), total_weeks),
+    real: dict[str, Any] = {"phase": "realization", "weeks": min(block_weeks(level, "realization"), total_weeks),
             "note": "peak for the meet" if competition else "max-test block"}
     rest = total_weeks - real["weeks"]
     if rest < BLOCK_WEEKS_MIN:
         real["weeks"] = min(top, real["weeks"] + rest)
         return [real]
-    inten = {"phase": "intensification", "weeks": min(block_weeks(level, "intensification"), rest), "note": ""}
+    inten: dict[str, Any] = {"phase": "intensification", "weeks": min(block_weeks(level, "intensification"), rest), "note": ""}
     prep_weeks = rest - inten["weeks"]
     if prep_weeks < BLOCK_WEEKS_MIN:
         # a week or so short of a block: lengthen the later blocks, never a 1-week block

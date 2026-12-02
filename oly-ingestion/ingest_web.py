@@ -43,8 +43,9 @@ import logging
 import re
 import time
 from pathlib import Path
+from typing import Any
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from config import Settings
 from extractors.html_extractor import block_text
 from loaders.structured_loader import StructuredLoader
@@ -85,7 +86,7 @@ _CATALYST_PAGE_SIZE = 10  # Catalyst article listings paginate by 10 (?start=)
 
 # Categories selected for relevance — skipping Editorial, Mental/Emotional,
 # Equipment, Interviews, and paywalled Training Programs
-CATALYST_CATEGORIES = {
+CATALYST_CATEGORIES: dict[str, dict[str, Any]] = {
     "technique": {
         "section": 17,
         "name": "Olympic Weightlifting Technique",
@@ -137,7 +138,7 @@ WAYBACK_RAW_FMT = "https://web.archive.org/web/{timestamp}id_/{original}"
 # before the full run — the exact theme class may differ. Fetch e.g.
 #   http://web.archive.org/web/2020id_/https://www.sportivnypress.com/2016/russian-training-part-2/
 # and inspect the container that wraps the article body.
-CHARNIGA_CONTENT_SELECTORS = [
+CHARNIGA_CONTENT_SELECTORS: list[dict[str, Any]] = [
     {"name": "div", "class_": re.compile(r"entry[-_]content", re.I)},
     {"name": "div", "class_": re.compile(r"post[-_]content", re.I)},
     {"name": "article"},
@@ -189,8 +190,8 @@ def collect_category_urls(section_id: int, section_name: str) -> list[str]:
         soup = BeautifulSoup(resp.text, "lxml")
         # Article links follow /article/{id}/{slug}/
         page_links = [
-            a["href"] for a in soup.find_all("a", href=True)
-            if re.search(r"/article/\d+/", a["href"])
+            _href(a) for a in soup.find_all("a", href=True)
+            if re.search(r"/article/\d+/", _href(a))
         ]
         # Normalise to absolute URLs, deduplicate
         page_links = list(dict.fromkeys(
@@ -208,7 +209,7 @@ def collect_category_urls(section_id: int, section_name: str) -> list[str]:
         # matching any larger offset (not exactly start+page_size) so a change in
         # the site's step doesn't silently truncate crawling (I-L10).
         has_next = any(
-            (m := re.search(r"[?&]start=(\d+)", a.get("href") or "")) and int(m.group(1)) > start
+            (m := re.search(r"[?&]start=(\d+)", _href(a))) and int(m.group(1)) > start
             for a in soup.find_all("a", href=True)
         )
         if not has_next:
@@ -232,6 +233,11 @@ CATALYST_INDEX_URL = f"{BASE_URL}/articles/"
 NEW_ONLY_MAX_INDEX_PAGES = 10
 _ARTICLE_ID_RE = re.compile(r"/article/(\d+)/")
 _CATALYST_TITLE_CATEGORY_RE = re.compile(r" - ((?:(?! - ).)*?)\s*-\s+Catalyst Athletics", re.S)
+
+
+def _href(a: Tag) -> str:
+    """An <a>'s href as a string (bs4 types attribute values as str | list | None)."""
+    return str(a.get("href") or "")
 
 
 def catalyst_article_id(url: str) -> int | None:
@@ -263,14 +269,15 @@ def collect_new_catalyst_urls(known_urls: set[str], category_names: set[str]) ->
             raise RuntimeError("Catalyst article index unavailable — nothing collected, re-run later")
         links = list(dict.fromkeys(
             href if href.startswith("http") else BASE_URL + href
-            for href in (a["href"] for a in BeautifulSoup(resp.text, "lxml").find_all("a", href=True))
+            for href in (_href(a) for a in BeautifulSoup(resp.text, "lxml").find_all("a", href=True))
             if _ARTICLE_ID_RE.search(href)
         ))
         if not links or links == previous:        # the end, or an index that ignores ?start=
             break
         newer = [u for u in links if (catalyst_article_id(u) or 0) > newest]
         for u in newer:
-            candidates.setdefault(catalyst_article_id(u), u)
+            if (aid := catalyst_article_id(u)) is not None:
+                candidates.setdefault(aid, u)
         if not newer:
             break
         previous = links
@@ -513,8 +520,8 @@ def fetch_generic_article(url: str, author: str = "", html: str | None = None) -
         title = _SITE_TITLE_SUFFIX_RE.sub("", soup.title.get_text(strip=True))
     if not author:
         meta = soup.find("meta", attrs={"name": "author"})
-        byline = soup.find(attrs={"rel": "author"}) or soup.find(class_=re.compile(r"author[-_]?name|byline", re.I))
-        candidate = (meta.get("content") or "").strip() if meta else (byline.get_text(" ", strip=True) if byline else "")
+        byline = soup.find(None, {"rel": "author"}) or soup.find(class_=re.compile(r"author[-_]?name|byline", re.I))
+        candidate = str(meta.get("content") or "").strip() if meta else (byline.get_text(" ", strip=True) if byline else "")
         candidate = re.sub(r"^(written\s+)?by\s+", "", candidate, flags=re.I)
         if re.match(r"^[A-Z][a-zA-Z\s\-.']{3,40}$", candidate):
             author = candidate
@@ -551,8 +558,8 @@ def fetch_generic_article(url: str, author: str = "", html: str | None = None) -
     for teaser in main.find_all("article"):     # nested teaser cards (related-post grids)
         if len(teaser.get_text(" ", strip=True)) < 0.05 * main_len:
             teaser.decompose()
-    if main.find("h1") is not None:
-        main.find("h1").decompose()       # the title is stored on the source, not in the text
+    if (h1 := main.find("h1")) is not None:
+        h1.decompose()       # the title is stored on the source, not in the text
 
     text, author = _strip_generic_chrome(block_text(main), title, author)
     text = strip_article_header(text, title, author)

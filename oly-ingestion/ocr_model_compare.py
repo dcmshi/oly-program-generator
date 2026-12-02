@@ -40,6 +40,7 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -235,7 +236,7 @@ def main() -> None:
     checkpoint = Checkpoint(args.out, resume=args.resume, signature=signature)
 
     books = scanned_books()
-    plan = []
+    plan: list[dict[str, Any]] = []
     for pdf, cache in books:
         for kind, start in pick_groups(cache["pages"]):
             plan.append({"book": pdf.name, "label": f"{pdf.name.split(' - ')[0]}:{kind}:p{start + 1}-{start + GROUP}",

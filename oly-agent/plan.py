@@ -9,6 +9,7 @@ and session structure. All deterministic — no LLM involved at this step.
 import dataclasses
 import json
 import logging
+from typing import Any
 
 from models import AthleteContext, ProgramPlan, SessionTemplate, WeekTarget
 from phase_profiles import build_weekly_targets, classic_reps_range, strength_targets, variant_reps_range
@@ -87,7 +88,7 @@ def plan(athlete_context: AthleteContext, conn, settings, duration_weeks: int | 
     prefs = training_preferences(athlete_context.athlete)
 
     # ── Build weekly targets ───────────────────────────────────
-    raw_targets = build_weekly_targets(phase, duration_weeks, athlete_context.level,
+    raw_targets: list[dict[str, Any]] = build_weekly_targets(phase, duration_weeks, athlete_context.level,
                                        deload_every_weeks=prefs.get("deload_every_weeks"),
                                        deload_style=prefs["deload_style"])
 

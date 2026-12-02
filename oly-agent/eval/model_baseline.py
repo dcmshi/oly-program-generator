@@ -38,6 +38,7 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 _HERE = Path(__file__).resolve().parent
@@ -84,7 +85,7 @@ class BaselineConfig:
 
     def settings(self, base: Settings | None = None, **overrides) -> Settings:
         """A Settings whose generation and explanation roles both use this config."""
-        kwargs = dict(
+        kwargs: dict[str, Any] = dict(
             generation_model=self.model,
             explanation_model=self.model,
             generation_thinking=self.thinking,
@@ -400,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
     from shared.checkpoint import Checkpoint
     checkpoint = Checkpoint(args.out_dir / "model_baseline.json", resume=args.resume, signature={
         "athlete_id": args.athlete_id, "sessions": args.sessions, "cost_limit": args.cost_limit})
-    results = []
+    results: list[dict[str, Any]] = []
     for cfg in configs:
         if cfg.label in checkpoint:              # RESUME-1: a finished config is not regenerated
             results.append(checkpoint.get(cfg.label))

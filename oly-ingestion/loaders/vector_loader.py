@@ -223,11 +223,13 @@ class VectorLoader:
             if loaded % self.batch_size == 0:
                 self.conn.commit()
                 logger.info(f"  Committed batch: {loaded} chunks loaded so far")
-                # Log committed chunks now that the FK exists
-                for entry in pending_log:
-                    structured_loader.log_chunk(run_id=run_id, chunk_id=entry[0],
-                                                page_number=entry[1], section_title=entry[2],
-                                                classification=entry[3])
+                # Log committed chunks now that the FK exists (pending_log only
+                # fills when structured_loader is set)
+                if structured_loader is not None:
+                    for entry in pending_log:
+                        structured_loader.log_chunk(run_id=run_id, chunk_id=entry[0],
+                                                    page_number=entry[1], section_title=entry[2],
+                                                    classification=entry[3])
                 pending_log.clear()
 
         self.conn.commit()

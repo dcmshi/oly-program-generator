@@ -18,7 +18,9 @@ Each session template specifies:
   and left the hinge / core / carry rows of the catalogue unused.
 """
 
-SESSION_DISTRIBUTIONS = {
+from typing import Any
+
+SESSION_DISTRIBUTIONS: dict[int, dict[str, Any]] = {
     2: {
         "description": "2-day: both lifts each session, one squat variant each; strength-maintenance frequency",
         "sessions": [
@@ -268,7 +270,7 @@ def get_session_templates(sessions_per_week: int, lift_emphasis: str | None = No
         min(SESSION_DISTRIBUTIONS.keys(), key=lambda k: abs(k - sessions_per_week))
     sessions = [dict(s) for s in SESSION_DISTRIBUTIONS[key]["sessions"]]
     flip_day = EMPHASIS_FLIP.get(lift_emphasis or "balanced", {}).get(key)
-    if flip_day is not None:
+    if flip_day is not None and lift_emphasis is not None:
         for s in sessions:
             if s["day_number"] == flip_day:
                 s.update(_FLIPPED_DAY[lift_emphasis])

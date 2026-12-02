@@ -6,6 +6,7 @@ import sys
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 # Make shared/ and oly-agent/ importable
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -59,7 +60,8 @@ app = FastAPI(title="Oly Agent", lifespan=lifespan)
 
 # ── Rate limiting ──────────────────────────────────────────────
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+# slowapi types its handler for RateLimitExceeded only; Starlette dispatches by class, so it gets nothing else
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # ty: ignore[invalid-argument-type]
 app.add_middleware(SlowAPIMiddleware)
 
 
@@ -308,12 +310,15 @@ def _option_label(value) -> str:
 
 templates.env.filters["resumable"] = is_resumable   # RESUME-1: the "Resume generation" button
 templates.env.filters["option_label"] = _option_label   # the coach brief on the program page (COACH-1)
-templates.env.globals["equipment_options"] = EQUIPMENT_OPTIONS
-templates.env.globals["fault_options"]     = FAULT_OPTIONS
-templates.env.globals["limiter_options"]   = STRENGTH_LIMITER_OPTIONS
-templates.env.globals["goal_options"]      = GOAL_OPTIONS
-templates.env.globals["weight_classes"]    = WEIGHT_CLASSES
-templates.env.globals["bounds"]            = FIELD_BOUNDS
+# jinja2 leaves Environment.globals unannotated, so its type is inferred from the
+# defaults (range, dict, lipsum, ...); widen it rather than fight that inference.
+_template_globals: dict[str, Any] = templates.env.globals
+_template_globals["equipment_options"] = EQUIPMENT_OPTIONS
+_template_globals["fault_options"]     = FAULT_OPTIONS
+_template_globals["limiter_options"]   = STRENGTH_LIMITER_OPTIONS
+_template_globals["goal_options"]      = GOAL_OPTIONS
+_template_globals["weight_classes"]    = WEIGHT_CLASSES
+_template_globals["bounds"]            = FIELD_BOUNDS
 
 # ── Error pages ───────────────────────────────────────────────
 # HTMX requests get a small text fragment (a full page would be swapped into

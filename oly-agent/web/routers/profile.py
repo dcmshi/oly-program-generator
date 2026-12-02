@@ -16,6 +16,7 @@ from web.auth import (
     verify_password,
 )
 from web.deps import get_db, limiter
+from web.formparse import text_fields
 from web.options import parse_list_text
 from web.queries import profile as q
 
@@ -69,9 +70,11 @@ async def update_profile(
     from web.app import templates
     # Collect checkbox lists
     form = await request.form()
+    fields = text_fields(form)
     available_equipment = form.getlist("available_equipment")
     technical_faults = form.getlist("technical_faults")
     strength_limiters = form.getlist("strength_limiters")
+    deload_raw = fields.get("pref_deload_every_weeks", "")
 
     data = {
         "name": name.strip(),
@@ -97,11 +100,10 @@ async def update_profile(
         # PLAN-2 training preferences → exercise_preferences["prefs"]; out-of-vocabulary
         # values fall back to the default rather than 500 (the JSONB has no CHECK).
         "prefs": {
-            **{k: (form.get(f"pref_{k}") if form.get(f"pref_{k}") in opts else TRAINING_PREFERENCE_DEFAULTS[k])
+            **{k: (fields.get(f"pref_{k}") if fields.get(f"pref_{k}") in opts else TRAINING_PREFERENCE_DEFAULTS[k])
                for k, opts in TRAINING_PREFERENCE_OPTIONS.items()},
-            "deload_every_weeks": (int(form.get("pref_deload_every_weeks"))
-                                   if (form.get("pref_deload_every_weeks") or "").isdigit()
-                                   and int(form.get("pref_deload_every_weeks")) in DELOAD_EVERY_WEEKS_OPTIONS else None),
+            "deload_every_weeks": (int(deload_raw)
+                                   if deload_raw.isdigit() and int(deload_raw) in DELOAD_EVERY_WEEKS_OPTIONS else None),
         },
     }
 

@@ -1,10 +1,12 @@
 # web/routers/setup.py
 import logging
+from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from web.auth import hash_password, password_too_long
 from web.deps import get_db, limiter
+from web.formparse import text_fields
 from web.queries import setup as q
 
 logger = logging.getLogger(__name__)
@@ -46,7 +48,7 @@ async def setup_page(request: Request):
 async def setup_submit(request: Request, conn=Depends(get_db)):
     from web.app import templates
     raw_form = await request.form()
-    form = dict(raw_form)
+    form = text_fields(raw_form)
 
     errors = []
 
@@ -101,13 +103,16 @@ async def setup_submit(request: Request, conn=Depends(get_db)):
         errors.append(tz_error)
 
     if errors:
-        # Multi-select fields collapse to their last value in dict(raw_form);
+        # Multi-select fields collapse to their last value in text_fields();
         # the template needs the full list to re-check every selected box, and
         # calling .getlist on the plain dict crashed the re-render (WEB-H2).
-        for field in ("available_equipment", "technical_faults", "strength_limiters"):
-            form[field] = raw_form.getlist(field)
+        rerender: dict[str, Any] = {
+            **form,
+            **{field: raw_form.getlist(field)
+               for field in ("available_equipment", "technical_faults", "strength_limiters")},
+        }
         return templates.TemplateResponse(request,
-            "setup.html", _template_ctx(request, errors, form), status_code=422
+            "setup.html", _template_ctx(request, errors, rerender), status_code=422
         )
 
     # ── Collect equipment + faults ────────────────────────────

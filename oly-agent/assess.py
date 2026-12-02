@@ -8,6 +8,7 @@ and recent training logs to build an AthleteContext object.
 
 import logging
 from datetime import date, timedelta
+from typing import TypedDict
 
 # Make shared/ importable when running from oly-agent/ or the repo root
 from demographics import age_band, age_from_dob
@@ -24,7 +25,12 @@ logger = logging.getLogger(__name__)
 
 # Typical ratios for estimating missing maxes from competition lifts.
 # Stored as max_type='estimated'; replaced by real data as athlete logs.
-MAX_ESTIMATION_RATIOS = {
+class EstimationRatio(TypedDict):
+    reference: str
+    ratio: float
+
+
+MAX_ESTIMATION_RATIOS: dict[str, EstimationRatio] = {
     "front_squat":     {"reference": "clean_and_jerk", "ratio": 1.10},
     "back_squat":      {"reference": "clean_and_jerk", "ratio": 1.30},
     "clean_pull":      {"reference": "clean_and_jerk", "ratio": 1.10},

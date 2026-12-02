@@ -244,7 +244,7 @@ class PDFExtractor:
         if self._ocr_cache:
             from extractors.ocr_cache import OcrCache
             cache = OcrCache(path, self._vision_model)
-        pages: dict[int, str] = {i: cache.get(i) for i in range(n_pages) if cache and cache.has(i)}
+        pages: dict[int, str] = {i: text for i in range(n_pages) if cache and (text := cache.get(i)) is not None}
         groups = [
             (start, min(start + _VISION_BATCH_SIZE, n_pages))
             for start in range(0, n_pages, _VISION_BATCH_SIZE)
@@ -477,6 +477,8 @@ class PDFExtractor:
         """LLM OCR post-correction with an acceptance guard (see __init__)."""
         from processors.ocr_quality import garbled_ratio
         model = self._postcorrect_model or self._vision_model
+        if self._client is None:   # only reached on the vision path, which needs a client
+            return None
         try:
             response = self._client.messages.create(
                 model=model, max_tokens=OCR_POSTCORRECT_MAX_TOKENS,

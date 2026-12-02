@@ -101,7 +101,7 @@ def _robots_for(url: str) -> RobotFileParser | None:
         resp = SESSION.get(f"{parts.scheme}://{parts.netloc}/robots.txt", timeout=15)
         if resp.status_code >= 500 or resp.status_code == 429:
             # 429 is a rate limit, not "no robots.txt" — back off like a 5xx
-            rp.disallow_all = True
+            rp.disallow_all = True   # ty: ignore[missing-attribute] — set in __init__, missing from typeshed
             if resp.status_code == 429:
                 logger.warning(f"robots.txt rate-limited (429) for {host} — no requests to it this run")
                 _policy.down_hosts.add(host)
@@ -112,7 +112,7 @@ def _robots_for(url: str) -> RobotFileParser | None:
     except requests.RequestException as e:
         logger.warning(f"robots.txt unreachable for {host} ({e}) — no requests to it this run")
         _policy.down_hosts.add(host)
-        rp.disallow_all = True
+        rp.disallow_all = True   # ty: ignore[missing-attribute] — set in __init__, missing from typeshed
     _policy.robots[host] = rp
     return rp
 

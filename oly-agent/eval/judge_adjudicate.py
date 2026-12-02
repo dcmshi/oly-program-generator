@@ -24,6 +24,7 @@ import logging
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -105,7 +106,7 @@ def main(argv=None) -> int:
         if key in checkpoint:                              # RESUME-1
             adjudicated[q] = checkpoint.get(key)
             continue
-        cands = [{"id": int(c), "raw_content": text.get(int(c), "")} for c in chunks]
+        cands: list[dict[str, Any]] = [{"id": int(c), "raw_content": text.get(int(c), "")} for c in chunks]
         got = grade_candidates(client, args.adjudicator, query_text[q], cands)
         adjudicated[q] = {str(k): int(v) for k, v in got.items()}
         checkpoint.put(key, adjudicated[q])

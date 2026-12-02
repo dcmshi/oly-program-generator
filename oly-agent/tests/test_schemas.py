@@ -27,7 +27,7 @@ def test_phase_check_valid():
 
 def test_phase_check_rejects_missing_field():
     with pytest.raises(ValidationError):
-        PhaseCheck(metric="Adherence", display="85%", threshold="≥ 70%", passed=True)
+        PhaseCheck(metric="Adherence", display="85%", threshold="≥ 70%", passed=True)  # ty: ignore[missing-argument]
         # missing value
 
 

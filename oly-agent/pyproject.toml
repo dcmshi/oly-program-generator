@@ -75,6 +75,33 @@ exclude_lines = [
     "\\.\\.\\.",
 ]
 
+[tool.ty.environment]
+python-version = "3.11"
+# Mirrors the runtime sys.path setup ty can't follow: `shared` is an editable
+# setuptools install (an import hook, invisible to static analysis), the
+# orchestrator and eval scripts import oly-ingestion's loaders/eval_queries, and
+# tests import migrations/db_url and each other.
+extra-paths = ["..", "../oly-ingestion", "migrations", "tests"]
+
+[tool.ty.analysis]
+# local-embed extra only (torch-sized); imported lazily by oly-ingestion's
+# loaders/local_embedder.py, which the orchestrator pulls in.
+allowed-unresolved-imports = ["sentence_transformers"]
+
+[[tool.ty.overrides]]
+# Tests pass MagicMock cursors/connections/clients and dict literals where typed
+# objects are expected, and poke at Optional values they have just set up;
+# type-check them for names, imports and call signatures only.
+include = ["tests/**"]
+
+[tool.ty.overrides.rules]
+invalid-argument-type = "ignore"
+invalid-assignment = "ignore"
+missing-attribute = "ignore"
+missing-union-attribute = "ignore"
+not-subscriptable = "ignore"
+unsupported-operator = "ignore"
+
 [tool.uv]
 package = false
 

@@ -14,7 +14,7 @@ async def get_athlete_timezone(conn, athlete_id: int) -> str:
     row = await async_fetch_one(
         conn, "SELECT timezone FROM athletes WHERE id = $1", athlete_id
     )
-    return (row and row["timezone"]) or "UTC"
+    return (row["timezone"] if row else None) or "UTC"
 
 
 async def get_active_program(conn, athlete_id: int) -> dict | None:
