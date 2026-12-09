@@ -553,9 +553,9 @@ _REFUSAL_TOPIC_RE = re.compile(r"copyright|transcri|reproduc|verbatim|word[- ]fo
 def is_refusal(response=None, text: str | None = None) -> bool:
     """True when a reply declines the task instead of doing it: stop_reason
     'refusal', or text that opens with a decline ("I can't transcribe these
-    pages …") and is about copying the source. Some models answer a request
-    to transcribe a published book this way with stop_reason 'end_turn'
-    (Sonnet 5.5, MODEL-4) — stored as page text, it would enter the corpus."""
+    pages …") and is about copying the source. Some models answer transcription
+    requests this way with stop_reason 'end_turn' — stored as page text, the
+    decline would enter the corpus."""
     if response is not None and getattr(response, "stop_reason", None) == "refusal":
         return True
     if text is None:

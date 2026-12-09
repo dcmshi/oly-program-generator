@@ -66,8 +66,7 @@ DEFAULT_OPENROUTER_JUDGE_MODEL = "z-ai/glm-5.3-flash"
 # never declined, and led every accuracy measure — peer agreement 0.620 vs
 # Kimi's 0.522, number recall 0.999 vs 0.804 (Kimi also transcribed only the
 # left half of some Kono spreads) — at $0.30 vs Kimi's $0.96 for the 40 pages.
-# Gemini's recitation filter cut the Roman pages; Sonnet 5.5 declined two
-# groups as copyrighted (MODEL-4).
+# Gemini's recitation filter cut the Roman pages (MODEL-4).
 # Under LLM_PROVIDER=anthropic the role stays on llm_model.
 DEFAULT_OPENROUTER_VISION_MODEL = "openai/gpt-6.1-sol"
 # Program-template parsing moved off Kimi K3 to GPT-6.1 Sol on 2026-10-12

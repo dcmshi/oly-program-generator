@@ -540,8 +540,8 @@ class IngestionPipeline:
                     self.pdf_extractor.heartbeat = None
                     ocr_report = getattr(self.pdf_extractor, "last_ocr_report", None)
                     if ocr_report:
-                        # OCR-QA: the page-level verdicts travel with the run so
-                        # `ingestion_runs.result` says which pages to check by hand.
+                        # OCR-QA: the page-level verdicts travel with the run stats
+                        # so success / failure records say which pages to check by hand.
                         stats["ocr_pages"] = ocr_report["pages"]
                         stats["ocr_pages_suspect"] = ocr_report["pages_suspect"]
                         stats["ocr_pages_unresolved"] = ocr_report["pages_unresolved"]
@@ -563,6 +563,19 @@ class IngestionPipeline:
                 f"Extracted {len(pages)} page(s) / {total_chars:,} characters "
                 f"from {source.path.name}"
             )
+
+            if source.path.suffix == ".pdf":
+                unresolved = stats.get("ocr_pages_unresolved", [])
+                if isinstance(unresolved, list) and unresolved:
+                    raise ValueError(
+                        f"OCR left {len(unresolved)} page(s) unresolved: {unresolved}. "
+                        "Run failed before classification; check the scan or OCR settings, then re-run to resume."
+                    )
+                if not any(p.strip() for p in pages):
+                    raise ValueError(
+                        f"No text extracted from {source.path.name}. "
+                        "For a scanned PDF, re-run with --vision."
+                    )
 
             # Update run with page count (the checkpoint stays where a resume found it)
             self._checkpoint(run_id, pages_processed=0, last_processed_page=resume_from)
@@ -653,7 +666,7 @@ class IngestionPipeline:
             self.structured_loader.fail_run(
                 run_id,
                 error_message=str(e) or type(e).__name__,
-                error_details={"traceback": traceback.format_exc()},
+                error_details={"traceback": traceback.format_exc(), "result": stats},
             )
             raise
 

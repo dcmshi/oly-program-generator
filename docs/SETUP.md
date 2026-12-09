@@ -160,6 +160,8 @@ file stays empty until the process exits.
 | `--batch` | `pipeline.py`, `relabel_chunk_types.py` | Sends principle extraction, vision OCR (and the relabel calls) through the Message Batches API at half price — `LLM_PROVIDER=anthropic` only; under OpenRouter it degrades to synchronous with a warning. Principle sections are queued and flushed as one batch after the section loop; a batch takes minutes to hours, so not for smoke tests (COST-1) |
 | `--contextualize` | `pipeline.py`, `ingest_web.py` | Writes an LLM retrieval-context prefix (1–2 sentences) into each chunk before embedding and into `knowledge_chunks.context_prefix`; one short call per chunk, opt-in (RAG-M3) |
 | `--context-model MODEL` | `pipeline.py`, `ingest_web.py` | Model for `--contextualize` (default: the light model) |
+
+PDF ingestion fails before classification when extraction yields no text or OCR leaves pages unresolved. The run is marked failed and resumable rather than completed with missing content; correct the source or OCR settings and re-run the same command.
 | `--categories technique` | `ingest_web.py` | Restrict to one category instead of all priority categories |
 | `--site charniga` | `ingest_web.py` | Crawl Charniga via the Wayback CDX index instead of Catalyst |
 | `--site urls --url-file sources/url_lists/<name>.json` | `ingest_web.py` | Ingest a curated URL list from any site (SBS, JTS, Pendlay); generic WordPress-style extraction, progress in `sources/urls_progress.json` |

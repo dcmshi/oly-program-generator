@@ -55,6 +55,20 @@ def _doc(tmp_path, text="Deloading practices in strength sports.", title="Deload
     return SourceDocument(path=f, title=title, author="David Rogerson", doc_type="article")
 
 
+def _pdf_doc(tmp_path):
+    f = tmp_path / "scan.pdf"
+    f.write_bytes(b"%PDF-1.4 fake")
+    return SourceDocument(path=f, title="Scanned Book", author="Author", doc_type="book")
+
+
+def _pdf_pipeline(pages, ocr_report=None):
+    p = _pipeline([], principle_audit=False, quarantine=False)
+    p.pdf_extractor = MagicMock()
+    p.pdf_extractor.extract.return_value = pages
+    p.pdf_extractor.last_ocr_report = ocr_report
+    return p
+
+
 def test_ingest_routes_every_section_and_completes_the_run(tmp_path):
     p = _pipeline(_sections(3) + _sections(1, ContentType.MIXED))
     with patch("principle_audit.run_audit_pass", return_value={"claims": 2}) as audit, \
@@ -123,6 +137,38 @@ def test_ingest_failure_marks_the_run_failed_and_reraises(tmp_path):
     run_id, kwargs = p.structured_loader.fail_run.call_args.args[0], p.structured_loader.fail_run.call_args.kwargs
     assert run_id == 77 and kwargs["error_message"] == "classifier down" and "Traceback" in kwargs["error_details"]["traceback"]
     p.structured_loader.complete_run.assert_not_called()
+
+
+def test_unresolved_ocr_pages_fail_before_classification_and_keep_stats(tmp_path):
+    report = {"pages": 10, "pages_suspect": 2, "pages_unresolved": [4, 9],
+              "pages_refused": [4], "verdicts": {4: "disagree (0.10)", 9: "disagree (0.20)"}}
+    p = _pdf_pipeline(["Recovered page text"], report)
+    with pytest.raises(ValueError, match=r"2 page\(s\) unresolved: \[4, 9\]"):
+        p.ingest(_pdf_doc(tmp_path))
+    p.classifier.classify_sections.assert_not_called()
+    p.structured_loader.complete_run.assert_not_called()
+    kwargs = p.structured_loader.fail_run.call_args.kwargs
+    assert kwargs["error_details"]["result"]["ocr_pages_unresolved"] == [4, 9]
+    assert kwargs["error_details"]["result"]["ocr_pages_refused"] == [4]
+
+
+def test_empty_pdf_extraction_fails_with_vision_hint(tmp_path):
+    p = _pdf_pipeline(["", "  \n"])
+    with pytest.raises(ValueError, match="No text extracted.*--vision"):
+        p.ingest(_pdf_doc(tmp_path))
+    p.classifier.classify_sections.assert_not_called()
+    p.structured_loader.complete_run.assert_not_called()
+    p.structured_loader.fail_run.assert_called_once()
+
+
+def test_recovered_ocr_pages_do_not_fail_ingest(tmp_path):
+    report = {"pages": 2, "pages_suspect": 1, "pages_unresolved": [],
+              "pages_refused": [2], "verdicts": {2: "recovered (0.95)"}}
+    p = _pdf_pipeline(["Recovered page text"], report)
+    stats = p.ingest(_pdf_doc(tmp_path))
+    assert stats["ocr_pages_refused"] == [2] and stats["ocr_pages_unresolved"] == []
+    p.structured_loader.fail_run.assert_not_called()
+    p.structured_loader.complete_run.assert_called_once()
 
 
 def test_json_seed_files_go_straight_to_the_structured_loader(tmp_path):

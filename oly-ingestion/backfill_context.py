@@ -16,8 +16,9 @@ chunks came from, with its headings:
   heading paragraph classes publishers use instead (`chapter-title`,
   `heading-a`, `head-1` …). The ingest extractor flattened both to plain text.
 - TXT (the Europe PMC JATS renders): `#` heading lines.
-- PDF: the text layer, joined as the ingest joins it. No OCR is ever called (no
-  client is passed); headings are numbered single-line ones and the usual paper
+- PDF: the text layer, joined as the ingest joins it. No OCR or OCR cache is
+  read (no client is passed); a scan without a usable text layer falls back to
+  its stored chunks. Headings are numbered single-line ones and the usual paper
   section names.
 - Anything without a file (web articles): the source's own chunks in order, no
   headings.
@@ -194,7 +195,7 @@ def pdf_segments(path: Path, settings) -> list[Segment]:
     from extractors.pdf_extractor import PDFExtractor
     from pipeline import IngestionPipeline
 
-    # no client: the text layer and the OCR cache only — never a paid OCR call
+    # no client: the text layer only — neither paid OCR nor the OCR cache
     pages = PDFExtractor(None, vision_model=settings.vision_model or settings.llm_model).extract(path)
     joined = IngestionPipeline._prepare_pdf_pages(pages)
     return text_segments(joined[0], markdown=False) if joined else []

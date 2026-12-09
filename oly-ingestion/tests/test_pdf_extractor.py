@@ -507,8 +507,7 @@ def test_declined_ocr_group_becomes_blank_pages_not_text():
         return SimpleNamespace(stop_reason=stop, content=[SimpleNamespace(type="text", text=text)] if text else [])
 
     ex = PDFExtractor(anthropic_client=MagicMock(), vision_model="m")
-    decline = ("I can't transcribe these pages. They look like scanned pages from a published weightlifting "
-               "training text, and reproducing their full text would mean copying a copyrighted work at length.")
+    decline = "I can't transcribe these pages or reproduce their full text verbatim."
     assert ex._ocr_response_pages(reply(decline), 0, 3) == ["", "", ""]
     assert ex.refused_pages == {1, 2, 3}
     assert ex._ocr_response_pages(reply("", stop="refusal"), 5, 7) == ["", ""]      # empty refusal
