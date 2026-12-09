@@ -320,3 +320,44 @@ def test_run_audit_pass_never_raises():
 
     with patch("psycopg2.connect", side_effect=RuntimeError("no db")):
         assert run_audit_pass(1, SimpleNamespace(database_url="db")) is None
+
+
+def test_text_numbers_reads_the_number_after_a_times_sign():
+    """BUG-20: the lookbehind hid the reps in "5x3", so a correct
+    recommendation of 3 was stripped as unsupported."""
+    for text, expected in (("Squat 5x3 at 80%", {5, 3, 80}), ("5X3", {5, 3}), ("5 × 3", {5, 3}), ("5×3", {5, 3}),
+                           ("80%x2", {80, 2}), ("snatch x3 singles", {3}), ("3x2x1", {3, 2, 1}),
+                           ("3/5 sessions", {3, 5}), ("5@80", {5, 80}), ("(80%)x2", {80, 2}),
+                           ("2.5x3", {2.5, 3})):
+        assert expected <= text_numbers(text), text
+    assert 3 not in text_numbers("box3")                  # a word ending in x stays a word
+    _, unsup = audit_principle({"sessions_per_week_max": 3}, {}, text_numbers("Clean pulls 4x3 twice a week"))
+    assert not unsup
+
+
+def test_add_web_texts_caches_none_only_for_a_permanent_failure(tmp_path):
+    """BUG-21: a transient fetch failure was cached as "no text" forever."""
+    import json
+    from unittest.mock import MagicMock, patch
+
+    import principle_audit as pa
+
+    cur = MagicMock()
+    cur.fetchall.return_value = [(1, "http://a/ok"), (2, "http://a/gone"), (3, "http://a/timeout"), (4, "http://a/boom")]
+    replies = {"http://a/ok": ("article text", True), "http://a/gone": (None, True), "http://a/timeout": (None, False)}
+
+    def fetch(url):
+        if url == "http://a/boom":
+            raise ConnectionError("reset")
+        return replies[url]
+    cache_path = tmp_path / "web.json"
+    texts: dict[int, str] = {}
+    with patch.object(pa, "fetch_web_article", side_effect=fetch) as f:
+        assert pa.add_web_texts(cur, texts, {1, 2, 3, 4}, cache_path) == 1
+    assert f.call_count == 4
+    assert json.loads(cache_path.read_text(encoding="utf-8")) == {"1": "article text", "2": None}
+    assert "article text" in texts[1] and set(texts) == {1}
+    # the next run asks again only for the transient ones
+    with patch.object(pa, "fetch_web_article", return_value=("late text", True)) as f:
+        assert pa.add_web_texts(cur, {}, {1, 2, 3, 4}, cache_path) == 3
+    assert sorted(c.args[0] for c in f.call_args_list) == ["http://a/boom", "http://a/timeout"]

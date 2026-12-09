@@ -245,11 +245,18 @@ class PrincipleExtractor:
     @staticmethod
     def _windows(text: str) -> list[str]:
         """Split text into overlapping windows so nothing past the first window
-        is silently dropped (I-M8)."""
+        is silently dropped (I-M8). Stops at the first window that reaches the
+        end: one more would sit inside it and pay a call for a few characters
+        (BUG-21 — 15,001 chars gave windows of 8,000 / 7,501 / 1)."""
         if len(text) <= _PRINCIPLE_WINDOW:
             return [text]
         step = _PRINCIPLE_WINDOW - _PRINCIPLE_OVERLAP
-        return [text[i:i + _PRINCIPLE_WINDOW] for i in range(0, len(text), step)]
+        windows = []
+        for i in range(0, len(text), step):
+            windows.append(text[i:i + _PRINCIPLE_WINDOW])
+            if i + _PRINCIPLE_WINDOW >= len(text):
+                break
+        return windows
 
     def extract(self, text: str, source_title: str, source_id: int) -> list[ExtractedPrinciple]:
         """Extract structured principles from prose text using LLM.

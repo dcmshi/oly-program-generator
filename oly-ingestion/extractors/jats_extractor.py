@@ -43,12 +43,20 @@ def fetch_jats(pmcid: str, timeout: int = 120, attempts: int = 4) -> str:
     return resp.text
 
 
-def _text(el: ET.Element) -> str:
-    """Inline text of an element, xrefs (citation markers) removed."""
+# Block elements JATS allows inside a <p> / <list-item>. They are rendered as
+# their own lines after the paragraph's text; inlining them glued a table's
+# label and cells onto the sentence and then printed the table again (BUG-18).
+_BLOCK_TAGS = {"table-wrap", "list", "fig"}
+
+
+def _text(el: ET.Element, skip_blocks: bool = False) -> str:
+    """Inline text of an element, xrefs (citation markers) removed.
+    skip_blocks leaves out nested tables / lists / figures (paragraphs and list
+    items render those separately; a table cell keeps everything on its line)."""
     parts = [el.text or ""]
     for child in el:
-        if child.tag not in _DROP_TAGS:
-            parts.append(_text(child))
+        if child.tag not in _DROP_TAGS and not (skip_blocks and child.tag in _BLOCK_TAGS):
+            parts.append(_text(child, skip_blocks))
         parts.append(child.tail or "")
     text = re.sub(r"[ \t\r\n]+", " ", "".join(parts))
     # citation markers were xrefs: "[1,2]" leaves "[,]" / "[]" / "[–]" behind
@@ -72,6 +80,36 @@ def _table(tw: ET.Element) -> list[str]:
     return out
 
 
+def _blocks(el: ET.Element):
+    """The block elements inside `el`, in document order, not descending into
+    a block (its own renderer handles what it contains)."""
+    for child in el:
+        if child.tag in _BLOCK_TAGS:
+            yield child
+        elif child.tag not in _DROP_TAGS:
+            yield from _blocks(child)
+
+
+def _list(lst: ET.Element, out: list[str]) -> None:
+    for item in lst.findall("list-item"):
+        t = _text(item, skip_blocks=True)
+        if t:
+            out.append(f"- {t}")
+        for block in _blocks(item):                # a nested list, or a table in an item
+            _render_block(block, out)
+
+
+def _render_block(block: ET.Element, out: list[str]) -> None:
+    if block.tag == "table-wrap":
+        out.extend(_table(block))
+    elif block.tag == "list":
+        _list(block, out)
+    elif block.tag == "fig":
+        cap = block.find("caption")
+        if cap is not None and _text(cap):
+            out.append(_text(cap))
+
+
 def _walk(el: ET.Element, depth: int, out: list[str]) -> None:
     for child in el:
         tag = child.tag
@@ -85,23 +123,14 @@ def _walk(el: ET.Element, depth: int, out: list[str]) -> None:
         elif tag == "title" and depth == 1:
             continue
         elif tag == "p":
-            # a paragraph may embed a table or list; render those after the text
-            txt = _text(child)
+            # a paragraph may embed a table, list or figure; render those after the text
+            txt = _text(child, skip_blocks=True)
             if txt:
                 out.append(txt)
-            for tw in child.iter("table-wrap"):
-                out.extend(_table(tw))
-        elif tag == "table-wrap":
-            out.extend(_table(child))
-        elif tag == "list":
-            for item in child.iter("list-item"):
-                t = _text(item)
-                if t:
-                    out.append(f"- {t}")
-        elif tag == "fig":
-            cap = child.find("caption")
-            if cap is not None and _text(cap):
-                out.append(_text(cap))
+            for block in _blocks(child):
+                _render_block(block, out)
+        elif tag in _BLOCK_TAGS:
+            _render_block(child, out)
         elif tag in ("boxed-text", "disp-quote", "abstract", "body", "front", "article-meta"):
             _walk(child, depth, out)
 

@@ -31,6 +31,7 @@ def _integration_only():
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
+import pytest
 from models import (
     AthleteContext,
     GenerationResult,
@@ -42,6 +43,16 @@ from models import (
 )
 
 from shared.config import Settings
+
+
+@pytest.fixture(autouse=True)
+def _no_audit_repair():
+    """GEN-2's repair round re-generates the sessions behind audit errors; the
+    mocked DB here reads back no sessions, so every run would look broken.
+    Repair is tested on its own (test_audit_repair.py); a test that wants it
+    patches it back on."""
+    with patch("orchestrator.AUDIT_REPAIR_ENABLED", False):
+        yield
 
 
 def _settings():
@@ -213,6 +224,9 @@ def _full_mock_stack(stack: ExitStack, overrides: dict | None = None) -> dict:
     # CLEAN-2: program_store reads the exercise catalogue with its own fetch_all;
     # share the mock so the call order and routing stay as before
     stack.enter_context(patch("program_store.fetch_all", mocks["fetch_all"]))
+    # REFAC-1: the resume helpers moved to program_resume; same shared mocks
+    stack.enter_context(patch("program_resume.fetch_all", mocks["fetch_all"]))
+    stack.enter_context(patch("program_resume.execute", mocks["execute"]))
     # get_connection returns the conn object directly
     mocks["get_connection"].return_value = mock_conn
     mocks["conn"] = mock_conn
@@ -850,7 +864,7 @@ def test_summarize_block_template_merges_and_caps():
 
 
 def test_block_template_section_renders_below_the_static_marker():
-    from generate import build_session_prompt
+    from session_prompt import build_session_prompt
 
     from shared.constants import PROMPT_STATIC_DYNAMIC_MARKER
     retrieval = _retrieval_context()
@@ -1027,15 +1041,15 @@ def test_resume_generates_only_the_missing_sessions_and_explains_the_whole_progr
 def test_resume_refuses_another_athletes_or_a_non_draft_program():
     from orchestrator import ResumeError, _load_resume
     conn = MagicMock()
-    with patch("orchestrator.fetch_all", return_value=[{"athlete_id": 2, "status": "draft",
+    with patch("program_resume.fetch_all", return_value=[{"athlete_id": 2, "status": "draft",
                                                        "generation_params": {"resume": {"x": 1}}}]):
         with pytest.raises(ResumeError):
             _load_resume(conn, 5, athlete_id=1)
-    with patch("orchestrator.fetch_all", return_value=[{"athlete_id": 1, "status": "active",
+    with patch("program_resume.fetch_all", return_value=[{"athlete_id": 1, "status": "active",
                                                        "generation_params": {"resume": {"x": 1}}}]):
         with pytest.raises(ResumeError):
             _load_resume(conn, 5, athlete_id=1)
-    with patch("orchestrator.fetch_all", return_value=[{"athlete_id": 1, "status": "draft",
+    with patch("program_resume.fetch_all", return_value=[{"athlete_id": 1, "status": "draft",
                                                        "generation_params": '{"model": "m"}'}]):
         with pytest.raises(ResumeError, match="before resume support"):
             _load_resume(conn, 5, athlete_id=1)
@@ -1121,7 +1135,7 @@ def test_waves_split_the_schedule_at_each_anchor():
 
 
 def test_block_template_rotation_wording_only_on_a_new_wave():
-    from generate import _block_template_section, build_session_prompt
+    from session_prompt import _block_template_section, build_session_prompt
     retrieval = _retrieval_context()
     retrieval.available_exercises = [{"name": "Snatch", "id": 1, "movement_family": "snatch"}]
     kwargs = dict(
@@ -1283,7 +1297,7 @@ def test_reopen_draft_detaches_a_log_from_an_empty_session_and_deletes_it():
         raise AssertionError(sql)
 
     conn = MagicMock()
-    with patch("orchestrator.fetch_all", side_effect=_fetch_all), patch("orchestrator.execute") as execute:
+    with patch("program_resume.fetch_all", side_effect=_fetch_all), patch("program_resume.execute") as execute:
         saved, max_test, spent = _reopen_draft(conn, 55)
     assert list(saved) == [(1, 1)] and max_test is None and spent == 0.02
     sqls = [(c.args[1], c.args[2]) for c in execute.call_args_list]
@@ -1316,6 +1330,35 @@ def test_program_audit_is_stored_and_passed_to_explain():
     assert audit["counts"]["error"] >= 1
     stored = [c for c in mocks["execute"].call_args_list if "'audit'" in str(c.args[1])]
     assert len(stored) == 1
+    # RAGX-6: the uncited-session count rides beside the report
+    assert "'sessions_without_context'" in stored[0].args[1]
+    assert stored[0].args[2][1] == audit["sessions_without_context"] == 0
+
+
+def test_explain_is_skipped_past_the_deadline_and_the_note_heads_the_rationale():
+    """BUG-7: EXPLAIN ran after the deadline (checked only before a session),
+    so the job timed out while the thread finished the program. Past the
+    deadline the resumable "Rationale Skipped" note is stored instead, ahead of
+    any flagged-session banner so is_resumable still sees it."""
+    import time as _time
+
+    deadline = _time.monotonic() + 0.2
+
+    def _slow_generate(**kwargs):
+        assert kwargs["deadline"] == deadline              # the session's own calls are bounded too
+        _time.sleep(0.3)
+        return GenerationResult(**{**_generation_result().__dict__, "status": "flagged"})
+
+    with ExitStack() as stack:
+        mocks = _full_mock_stack(stack)
+        mocks["generate"].side_effect = _slow_generate
+        result = run(1, _settings(), deadline=deadline)
+    assert result == 42
+    mocks["explain"].assert_not_called()
+    rationale = next(c.args[2][0] for c in mocks["execute"].call_args_list
+                     if "SET rationale" in c.args[1])
+    assert rationale.startswith("# Rationale Skipped — Time Limit\n")
+    assert "# Review Before Activating" in rationale
 
 
 def test_a_failing_audit_never_fails_the_program():

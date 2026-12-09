@@ -1,11 +1,12 @@
 # web/routers/log_session.py
 import logging
+from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from web.auth import get_current_athlete_id
 from web.deps import get_db, limiter
-from web.formparse import parse_float
+from web.formparse import parse_float, text_fields
 from web.queries import log_session as q
 from web.queries.dashboard import get_athlete_timezone
 
@@ -13,6 +14,22 @@ from shared.timeutil import today_in_tz
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/log")
+
+
+def _log_date(log: dict) -> date:
+    """The training log's own date — a promoted max is dated when it was
+    lifted, not when the server happened to receive the form (BUG-12)."""
+    value = log.get("log_date")
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value))
+
+
+def _stored_make_rate(tle: dict | None) -> float | None:
+    """The logged entry's make rate as a 0–1 float (asyncpg returns Decimal)."""
+    if not tle or tle.get("make_rate") is None:
+        return None
+    return float(tle["make_rate"])
 
 
 async def _get_owned_session(conn, session_id: int, athlete_id: int) -> dict:
@@ -75,10 +92,10 @@ async def submit_session_log(
     existing = await q.get_existing_log(conn, session_id)
     if existing:
         log_id = existing["id"]
-        await q.update_session_log(conn, log_id, dict(form), today=local_today)
+        await q.update_session_log(conn, log_id, text_fields(form), today=local_today)
         logger.info(f"Session {session_id} log updated (log_id={log_id})")
     else:
-        log_id = await q.create_session_log(conn, athlete_id, session_id, dict(form), today=local_today)
+        log_id = await q.create_session_log(conn, athlete_id, session_id, text_fields(form), today=local_today)
         logger.info(f"Session {session_id} logged for athlete {athlete_id} (log_id={log_id})")
 
     log = await q.get_existing_log(conn, session_id)
@@ -100,12 +117,10 @@ async def submit_exercise_log(
     conn=Depends(get_db),
     athlete_id: int = Depends(get_current_athlete_id),
 ):
-    from datetime import date as _date
-
     from web.app import templates
     log = await _get_owned_log(conn, log_id, athlete_id)
     form = await request.form()
-    tle_id = await q.create_exercise_log(conn, log_id, dict(form))
+    tle_id = await q.create_exercise_log(conn, log_id, text_fields(form))
     exercise_name = form.get("exercise_name", "Exercise")
     weight_kg_raw = form.get("weight_kg", "")
     rpe = form.get("rpe", "")
@@ -116,12 +131,14 @@ async def submit_exercise_log(
     # log's session, unlike the raw form value (WEB-L9). parse_float, not bare
     # float(): nan/inf is truthy and beats any stored max, poisoning
     # athlete_maxes — the exact harm WEB-L4 removed one layer down (audit2-M1).
+    # The stored make rate (bounded) and the log's own date go along (BUG-12).
     try:
         tle = await q.get_exercise_log_entry(conn, tle_id, log_id)
         se_id = tle["session_exercise_id"] if tle else None
         weight_kg = parse_float(weight_kg_raw)
         if se_id and weight_kg:
-            promoted = await q.maybe_promote_max(conn, athlete_id, se_id, weight_kg, _date.today())
+            promoted = await q.maybe_promote_max(conn, athlete_id, se_id, weight_kg, _log_date(log),
+                                                 make_rate=_stored_make_rate(tle))
             if promoted:
                 logger.info(
                     f"New max auto-promoted: athlete={athlete_id}, "
@@ -174,12 +191,10 @@ async def update_exercise_log(
     conn=Depends(get_db),
     athlete_id: int = Depends(get_current_athlete_id),
 ):
-    from datetime import date as _date
-
     from web.app import templates
     log = await _get_owned_log(conn, log_id, athlete_id)
     form = await request.form()
-    await q.update_exercise_log(conn, tle_id, dict(form), log_id)
+    await q.update_exercise_log(conn, tle_id, text_fields(form), log_id)
     logger.info(f"Exercise updated: tle_id={tle_id}, log_id={log_id}")
 
     # Auto-promote new max if this is a max attempt exercise. parse_float, not
@@ -189,7 +204,8 @@ async def update_exercise_log(
         tle = await q.get_exercise_log_entry(conn, tle_id, log_id)
         if tle and tle["session_exercise_id"] and weight_kg:
             promoted = await q.maybe_promote_max(
-                conn, athlete_id, tle["session_exercise_id"], weight_kg, _date.today()
+                conn, athlete_id, tle["session_exercise_id"], weight_kg, _log_date(log),
+                make_rate=_stored_make_rate(tle),
             )
             if promoted:
                 logger.info(f"New max auto-promoted on edit: athlete={athlete_id}, {weight_kg}kg")

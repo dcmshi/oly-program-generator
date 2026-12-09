@@ -22,7 +22,8 @@ async def get_active_program(conn, athlete_id: int) -> dict | None:
     return await async_fetch_one(
         conn,
         """
-        SELECT id, name, phase, status, start_date, duration_weeks, sessions_per_week
+        SELECT id, name, phase, status, start_date, duration_weeks, sessions_per_week,
+               rationale, generation_params
         FROM generated_programs
         WHERE athlete_id = $1 AND status IN ('active', 'draft')
         ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END,
@@ -34,6 +35,21 @@ async def get_active_program(conn, athlete_id: int) -> dict | None:
         """,
         athlete_id,
     )
+
+
+async def get_saved_session_count(conn, program_id: int) -> int:
+    """Sessions stored with at least one exercise — a draft's progress (UX-15)."""
+    from web.async_db import async_fetch_one
+    row = await async_fetch_one(
+        conn,
+        """
+        SELECT COUNT(DISTINCT ps.id) AS n FROM program_sessions ps
+        JOIN session_exercises se ON se.session_id = ps.id
+        WHERE ps.program_id = $1
+        """,
+        program_id,
+    )
+    return int(row["n"]) if row else 0
 
 
 async def get_current_week_sessions(conn, program_id: int, week_number: int) -> list[dict]:
@@ -105,6 +121,8 @@ async def get_lift_ratios(conn, athlete_id: int) -> list[dict]:
     front_squat = _f(row["front_squat"])
     clean       = _f(row["clean"]) or cj  # fall back to C&J if clean not recorded separately
 
+    from shared.constants import LIFT_RATIO_NEAR_TOLERANCE
+
     # bar_min/max define the visual scale; target_low/high are the expected range
     _CHECKS = [
         ("Snatch / C&J",        snatch,      cj,         0.80, 0.83, 0.60, 1.00,
@@ -129,10 +147,14 @@ async def get_lift_ratios(conn, athlete_id: int) -> list[dict]:
         if num is None or den is None or den == 0:
             continue
         value = round(num / den, 2)
-        if value < t_lo:
+        if value < t_lo * (1 - LIFT_RATIO_NEAR_TOLERANCE):
             status, message = "low", low_msg
-        elif value > t_hi:
+        elif value < t_lo:
+            status, message = "near_low", "Just below the expected range"
+        elif value > t_hi * (1 + LIFT_RATIO_NEAR_TOLERANCE):
             status, message = "high", high_msg
+        elif value > t_hi:
+            status, message = "near_high", "Just above the expected range"
         else:
             status, message = "ok", "Within the expected range"
         results.append({
@@ -151,8 +173,18 @@ async def get_lift_ratios(conn, athlete_id: int) -> list[dict]:
     return results
 
 
-async def get_goal_progress(conn, athlete_id: int) -> dict | None:
-    """Return goal + current maxes merged into a single progress dict, or None."""
+async def _athlete_today(conn, athlete_id: int, today: date | None) -> date:
+    """`today` if the caller has it, else the athlete's local today — never
+    the server's calendar, which is a day off for anyone across midnight (BUG-22)."""
+    if today is not None:
+        return today
+    from shared.timeutil import today_in_tz
+    return today_in_tz(await get_athlete_timezone(conn, athlete_id))
+
+
+async def get_goal_progress(conn, athlete_id: int, today: date | None = None) -> dict | None:
+    """Return goal + current maxes merged into a single progress dict, or None.
+    `days_to_comp` counts from the athlete's local `today`."""
     from web.async_db import async_fetch_one
 
     goal = await async_fetch_one(
@@ -198,8 +230,8 @@ async def get_goal_progress(conn, athlete_id: int) -> dict | None:
 
     days_to_comp = None
     if goal["competition_date"]:
-        delta = (goal["competition_date"] - date.today()).days
-        days_to_comp = delta
+        today = await _athlete_today(conn, athlete_id, today)
+        days_to_comp = (goal["competition_date"] - today).days
 
     goal_labels = {
         "general_strength": "General Strength",
@@ -219,10 +251,11 @@ async def get_goal_progress(conn, athlete_id: int) -> dict | None:
     }
 
 
-async def get_warnings(conn, athlete_id: int) -> list[str]:
+async def get_warnings(conn, athlete_id: int, today: date | None = None) -> list[str]:
+    """Recent-load warnings over the last 14 days of the athlete's calendar."""
     from web.async_db import async_fetch_all
     warnings = []
-    cutoff = date.today() - timedelta(days=14)
+    cutoff = await _athlete_today(conn, athlete_id, today) - timedelta(days=14)
 
     recent_logs = await async_fetch_all(
         conn,

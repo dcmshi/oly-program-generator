@@ -139,7 +139,7 @@ def test_fetched_complexes_survive_generation_log_serialisation():
 
 
 def test_prompt_section_only_when_complexes_are_offered():
-    from generate import _available_complexes_section
+    from session_prompt import _available_complexes_section
     assert _available_complexes_section([]) == "" and _available_complexes_section(None) == ""
     text = _available_complexes_section([SNATCH_OHS])
     assert text.startswith("## Available Complexes") and "Snatch + Overhead Squat (1+2)" in text

@@ -1,0 +1,13 @@
+{# FEAT-1: status of one session's regenerate; polls until the job ends #}
+<div id="regen-{{ week }}-{{ day }}"
+     {% if job.status == 'running' %}
+     hx-get="/program/{{ program_id }}/session/{{ week }}/{{ day }}/regenerate/{{ job_id }}"
+     hx-trigger="every 3s" hx-swap="outerHTML"
+     {% endif %}
+     class="text-xs mt-2">
+  {% if job.status == 'running' %}
+    <span class="text-ink-sec">Regenerating week {{ week }} day {{ day }}… the other sessions are kept as they are.</span>
+  {% else %}
+    <span class="text-red-700">{{ job.error or 'The regenerate failed' }}. The session was not changed.</span>
+  {% endif %}
+</div>

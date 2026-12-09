@@ -71,8 +71,11 @@ def compute_outcome(program_id: int, athlete_id: int, conn) -> ProgramOutcome:
         """,
         (program_id,),
     )
+    # psycopg2 returns NUMERIC as Decimal, and float − Decimal raises in
+    # phase_progression.compute_load_deltas (BUG-11): convert every row value.
+    rpe_deviations = [float(r["deviation"]) for r in rpe_rows]
     avg_rpe_deviation = (
-        sum(r["deviation"] for r in rpe_rows) / len(rpe_rows) if rpe_rows else 0.0
+        sum(rpe_deviations) / len(rpe_deviations) if rpe_deviations else 0.0
     )
 
     # ── Make rate on competition lifts ────────────────────────
@@ -93,15 +96,15 @@ def compute_outcome(program_id: int, athlete_id: int, conn) -> ProgramOutcome:
     # No make rate logged → None, not 0.0: the field is optional in the log
     # form, and a 0 % reading would repeat the phase, cut the next ceiling and
     # hold the macrocycle. Readers skip the make-rate test on None (DOG-2h).
+    make_rates = [float(r["make_rate"]) for r in make_rows]
     avg_make_rate = (
-        sum(r["make_rate"] for r in make_rows) / len(make_rows) if make_rows else None
+        sum(make_rates) / len(make_rates) if make_rates else None
     )
 
     # Per-lift make rate breakdown
     lift_buckets: dict[str, list[float]] = {}
-    for r in make_rows:
-        ref = r["intensity_reference"]
-        lift_buckets.setdefault(ref, []).append(float(r["make_rate"]))
+    for r, rate in zip(make_rows, make_rates, strict=True):
+        lift_buckets.setdefault(r["intensity_reference"], []).append(rate)
     make_rate_by_lift = {
         ref: round(sum(vals) / len(vals), 2)
         for ref, vals in sorted(lift_buckets.items())
@@ -131,16 +134,14 @@ def compute_outcome(program_id: int, athlete_id: int, conn) -> ProgramOutcome:
         (program_id,),
     )
     avg_weekly_reps = (
-        sum(r["weekly_reps"] or 0 for r in weekly_reps_rows) / len(weekly_reps_rows)
+        sum(float(r["weekly_reps"] or 0) for r in weekly_reps_rows) / len(weekly_reps_rows)
         if weekly_reps_rows else 0.0
     )
 
     # ── RPE trend ─────────────────────────────────────────────
-    rpe_trend = _compute_trend(
-        [r["deviation"] for r in rpe_rows[-6:]] if rpe_rows else []
-    )
+    rpe_trend = _compute_trend(rpe_deviations[-6:])
     make_rate_trend = _compute_trend(
-        [float(r["make_rate"]) for r in make_rows[-6:]] if make_rows else [],
+        make_rates[-6:],
         invert=False,
         threshold=MAKE_RATE_TREND_THRESHOLD,
     )

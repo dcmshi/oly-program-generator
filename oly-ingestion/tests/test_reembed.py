@@ -113,6 +113,61 @@ def test_select_sql_source_and_limit():
     assert params == ["m", 51, 200]
 
 
+def _oversized_text() -> str:
+    return "snatch " * 10_000           # over EMBED_MAX_TOKENS by tiktoken and by the word fallback
+
+
+def _assert_capped(sent: list[str], original: str) -> None:
+    from processors.tokens import count_tokens
+
+    from shared.constants import EMBED_MAX_TOKENS
+    assert len(sent) == 1 and count_tokens(sent[0]) <= EMBED_MAX_TOKENS and len(sent[0]) < len(original)
+
+
+def test_reembed_caps_oversized_chunks_like_load_chunks():
+    """BUG-21: reembed.py embedded content without the EMBED_MAX_TOKENS cap
+    load_chunks applies — a model with a smaller input limit would 400."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import reembed
+
+    huge = _oversized_text()
+    cur = MagicMock()
+    cur.fetchall.return_value = [(1, huge)]
+    loader = MagicMock()
+    loader.conn.cursor.return_value = cur
+    sent: list[str] = []
+    loader._embed_batch.side_effect = lambda texts: sent.extend(texts) or [[0.1] * 4 for _ in texts]
+    settings = SimpleNamespace(embedding_model="m", embedding_dim=4)
+    with patch.object(reembed, "Settings", return_value=settings), \
+         patch("loaders.vector_loader.VectorLoader", return_value=loader):
+        assert reembed.reembed(None, dry_run=False) == 1
+    _assert_capped(sent, huge)
+
+
+def test_normalize_rep_notation_caps_oversized_chunks(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import normalize_rep_notation as nrn
+
+    huge = _oversized_text()
+    cur = MagicMock()
+    cur.fetchall.side_effect = [[(7, "old content", "old raw")], []]     # candidates, then no hash clash
+    cur.fetchone.return_value = ("oldhash", "m")
+    loader = MagicMock()
+    loader.conn.cursor.return_value = cur
+    sent: list[str] = []
+    loader._embed_batch.side_effect = lambda texts: sent.extend(texts) or [[0.1] * 4 for _ in texts]
+    with patch.object(nrn, "Settings", return_value=SimpleNamespace(embedding_model="m")), \
+         patch("loaders.vector_loader.VectorLoader", return_value=loader), \
+         patch.object(nrn, "rewrite", return_value=(huge, "new raw")), \
+         patch.object(nrn, "BACKUP", tmp_path / "backup.jsonl"):
+        assert nrn.run(apply=True) == 1
+    _assert_capped(sent, huge)
+
+
 def test_batches_split_evenly():
     rows = list(range(250))
     chunks = list(batches(rows, DEFAULT_BATCH_SIZE))

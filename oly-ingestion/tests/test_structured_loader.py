@@ -493,17 +493,18 @@ def test_find_resumable_run():
     loader.update_run_progress(run_id, pages_processed=20, last_processed_page=20)
     loader.fail_run(run_id, "Failed at section 42")
 
-    found = loader.find_resumable_run("resumehash999")
-    # Now returns (run_id, sections_already_processed) so the pipeline can skip
-    # completed work instead of restarting from section 0 (I-M1).
-    assert found == (run_id, 20), f"Expected ({run_id}, 20), got {found}"
+    found = loader.latest_unfinished_run("resumehash999", 30)
+    # The checkpoint survives so the pipeline can skip completed work (I-M1);
+    # the heartbeat written by update_run_progress keeps the run fresh (BUG-4).
+    assert found["id"] == run_id and found["status"] == "failed", found
+    assert found["last_processed_page"] == 20 and found["stale"] is False, found
 
-    # A completed run should not be resumable
+    # A completed run is not a candidate
     run_id2 = loader.create_run(sid, "/test/resume.pdf", "donehash000")
     loader.complete_run(run_id2, {})
-    assert loader.find_resumable_run("donehash000") is None
+    assert loader.latest_unfinished_run("donehash000", 30) is None
 
-    print(f"  find_resumable_run: found run #{found[0]} at section {found[1]} ✓")
+    print(f"  latest_unfinished_run: run #{found['id']} at section {found['last_processed_page']} ✓")
     cleanup(loader, sid)
     loader.close()
 

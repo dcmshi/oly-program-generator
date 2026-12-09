@@ -16,6 +16,8 @@ from datetime import UTC, date, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import web.jobs as jobs
@@ -331,6 +333,73 @@ def test_exercise_history_uses_left_joins():
         "unlinked logs must appear in per-exercise history"
 
 
+# ── GEN-4: a time-limited run continues itself ─────────────────────────────
+
+@pytest.fixture(autouse=True)
+def _no_continuation_lookup():
+    """Worker tests never reach Postgres for the GEN-4 check; the GEN-4 tests
+    below patch it again with what they need."""
+    with patch("web.worker._continuation_state", return_value=(False, 0)):
+        yield
+
+
+def _worker_ctx(job_id="j2"):
+    redis = MagicMock()
+    redis.enqueue_job = AsyncMock(return_value=MagicMock(job_id=job_id))
+    redis.set = AsyncMock()
+    return {"redis": redis}
+
+
+def test_a_time_limited_run_is_continued_on_the_same_draft():
+    import web.worker as worker
+    ctx = _worker_ctx()
+    with patch("orchestrator.run", return_value=42), \
+         patch("web.worker._continuation_state", return_value=(True, 9)):
+        result = asyncio.run(worker.run_generation(ctx, 1, request_id="r1"))
+    assert result["continued_job_id"] == "j2"
+    args, kwargs = ctx["redis"].enqueue_job.call_args
+    assert args == ("run_generation", 1)
+    assert kwargs == {"request_id": "r1", "resume_program_id": 42, "chain": 1, "progress": 9}
+    ctx["redis"].set.assert_awaited_with("gen_inflight:1", "j2", ex=jobs.INFLIGHT_TTL_SECONDS)   # guard handed over
+
+
+def test_continuation_stops_without_progress_at_the_cap_or_on_another_stop():
+    import web.worker as worker
+
+    from shared.constants import GENERATION_MAX_AUTO_RESUMES
+    for state, chain, progress in (((True, 9), 1, 9),                              # no new session saved
+                                   ((True, 12), GENERATION_MAX_AUTO_RESUMES, 9),   # chain exhausted
+                                   ((False, 12), 0, 0)):                           # finished, or a cost stop
+        ctx = _worker_ctx()
+        with patch("orchestrator.run", return_value=42), patch("web.worker._continuation_state", return_value=state):
+            result = asyncio.run(worker.run_generation(ctx, 1, resume_program_id=42, chain=chain, progress=progress))
+        assert "continued_job_id" not in result and result["program_id"] == 42
+        ctx["redis"].enqueue_job.assert_not_called()
+
+
+def test_a_dry_run_or_failed_run_is_never_continued():
+    import web.worker as worker
+    for run_result, dry in ((None, False), (None, True)):
+        ctx = _worker_ctx()
+        with patch("orchestrator.run", return_value=run_result), \
+             patch("web.worker._continuation_state", return_value=(True, 9)) as state:
+            asyncio.run(worker.run_generation(ctx, 1, dry_run=dry))
+        state.assert_not_called()
+
+
+def test_job_status_follows_a_continued_job():
+    from arq.jobs import JobStatus
+    job = _fake_job(args=[7], status=JobStatus.complete)
+    job.result = AsyncMock(return_value={"program_id": 42, "duration_seconds": 570.0, "continued_job_id": "j2"})
+    pool = MagicMock()
+    pool.get = AsyncMock(return_value=b"j2")   # the worker handed the guard to the new job
+    pool.delete = AsyncMock()
+    with patch.object(jobs, "_arq_pool", pool), patch("arq.jobs.Job", return_value=job):
+        result = asyncio.run(jobs.get_job_status("jid", 7))
+    assert result["status"] == "running" and result["job_id"] == "j2" and result["continued"]
+    pool.delete.assert_not_awaited()                                    # the new job keeps the guard
+
+
 # ── WEB-M8: worker passes a deadline so the job timeout is enforceable ───────
 
 def test_worker_passes_deadline_to_orchestrator():
@@ -642,6 +711,113 @@ def test_update_profile_nan_bodyweight_stored_as_null():
     assert captured["params"][5] is None, "NaN must be dropped, not stored (WEB-L4)"
 
 
+# ── BUG-12: a logged max attempt is promoted only when plausibly lifted ──────
+
+def _promote(weight_kg, make_rate=None, current=None, log_date=date(2030, 3, 4)):
+    """Run maybe_promote_max against a max-attempt session exercise; returns
+    (promoted, the _write_athlete_max call or None)."""
+    from web.queries import log_session as lsq
+
+    async def fake_fetch_one(conn, sql, *params):
+        if "FROM session_exercises" in sql:
+            return {"exercise_id": 3, "is_max_attempt": True}
+        return {"weight_kg": current} if current is not None else None
+
+    write = AsyncMock()
+    with patch("web.async_db.async_fetch_one", fake_fetch_one), \
+         patch("web.queries.program._write_athlete_max", write):
+        promoted = asyncio.run(lsq.maybe_promote_max(
+            MagicMock(), 1, 9, weight_kg, log_date, make_rate=make_rate))
+    return promoted, (write.call_args if write.called else None)
+
+
+def test_promote_max_dates_the_row_with_the_log_date():
+    promoted, call = _promote(105.0, make_rate=1.0, current=100.0)
+    assert promoted and call.args[3] == 105.0 and call.args[4] == date(2030, 3, 4)
+
+
+def test_promote_max_skips_a_missed_attempt():
+    promoted, call = _promote(110.0, make_rate=0.0, current=100.0)
+    assert not promoted and call is None, "a 0 % make rate is a miss, not a new max"
+    # not logged (None) still promotes, as before
+    assert _promote(110.0, make_rate=None, current=100.0)[0]
+
+
+def test_promote_max_skips_an_implausible_weight():
+    from web.options import MAX_KG
+    promoted, call = _promote(1050.0, make_rate=1.0)
+    assert not promoted and call is None, "1050 typed for 105.0 must not become the max"
+    assert _promote(float(MAX_KG), make_rate=1.0)[0]
+
+
+def test_log_bounds_mirror_the_form():
+    """BUG-22: a crafted rpe of 100 or make rate of 1000 % overflowed its NUMERIC
+    column into a 500; 101–999 % inflated avg_make_rate. Out of range stores NULL."""
+    from web.queries import log_session as lsq
+    captured, fake = _capture_async(ret=5)
+    form = {"exercise_name": "Snatch", "sets_completed": "3", "reps_per_set": "2",
+            "weight_kg": "80", "rpe": "100", "make_rate": "150", "prescribed_rpe": "9999"}
+    with patch("web.async_db.async_execute_returning", fake), \
+         patch("web.async_db.async_fetch_one", AsyncMock(return_value=None)):
+        asyncio.run(lsq.create_exercise_log(MagicMock(), 10, form))
+    params = captured["params"]
+    assert params[6] is None and params[7] is None and params[11] is None
+    form.update(rpe="8.5", make_rate="100", prescribed_rpe="8")
+    with patch("web.async_db.async_execute_returning", fake), \
+         patch("web.async_db.async_fetch_one", AsyncMock(return_value=None)):
+        asyncio.run(lsq.create_exercise_log(MagicMock(), 10, form))
+    assert captured["params"][6:8] == (8.5, 1.0) and captured["params"][11] == 0.5
+
+    captured, fake = _capture_async(ret=10)
+    with patch("web.async_db.async_execute_returning", fake):
+        asyncio.run(lsq.create_session_log(MagicMock(), 1, 2, {"overall_rpe": "75", "bodyweight": "9999.99"}))
+    assert captured["params"][3] is None and captured["params"][5] is None
+
+
+def test_update_exercise_log_bounds_rpe_and_make_rate():
+    from web.queries import log_session as lsq
+    captured, fake = _capture_async()
+    with patch("web.async_db.async_execute", fake), \
+         patch("web.async_db.async_fetch_one",
+               AsyncMock(return_value={"prescribed_weight_kg": None, "session_exercise_id": None})):
+        asyncio.run(lsq.update_exercise_log(MagicMock(), 5, {"rpe": "11", "make_rate": "999"}, 10))
+    assert captured["params"][3] is None and captured["params"][4] is None
+
+
+def test_dashboard_countdown_and_warnings_use_the_athletes_today():
+    """BUG-22: get_goal_progress / get_warnings used the server's date.today()."""
+    from web.queries import dashboard as dq
+    goal = {"goal": "competition_prep", "competition_date": date(2030, 1, 11), "competition_name": "Open",
+            "target_snatch_kg": None, "target_cj_kg": None}
+    with patch("web.async_db.async_fetch_one", AsyncMock(side_effect=[goal, None])):
+        out = asyncio.run(dq.get_goal_progress(MagicMock(), 1, today=date(2030, 1, 1)))
+    assert out["days_to_comp"] == 10
+
+    seen = []
+
+    async def fake_all(conn, sql, *params):
+        seen.append(params[1])
+        return []
+    # no `today` passed: resolved from the athlete's timezone
+    with patch("web.async_db.async_fetch_all", fake_all), \
+         patch.object(dq, "get_athlete_timezone", AsyncMock(return_value="Pacific/Kiritimati")):
+        asyncio.run(dq.get_warnings(MagicMock(), 1))
+    assert seen == [today_in_tz("Pacific/Kiritimati") - timedelta(days=14)] * 2
+
+
+def test_profile_vocabularies_match_the_coach_form_and_the_templates():
+    """BUG-22: setup / profile now validate lift emphasis and competition
+    experience server-side; the lists must be the ones the selects offer."""
+    import coach
+    from web.options import COMPETITION_EXPERIENCES, LIFT_EMPHASES, keep_known
+    assert LIFT_EMPHASES == coach.LIFT_EMPHASES
+    for name in ("setup.html", "profile.html"):
+        tpl = (Path(__file__).parent.parent / "web" / "templates" / name).read_text(encoding="utf-8")
+        for value in (*LIFT_EMPHASES, *COMPETITION_EXPERIENCES):
+            assert f'value="{value}"' in tpl, (name, value)
+    assert keep_known(["b", "x", "b", "a"], [("A", "a"), ("B", "b")]) == ["b", "a"]
+
+
 # ── WEB-L9: client-controlled session_exercise_id must be scoped ─────────────
 
 def _l9_form():
@@ -697,7 +873,7 @@ def test_activate_program_scoped_to_draft():
         captured.append(sql)
 
     with patch("web.async_db.async_execute", fake):
-        asyncio.run(pq.activate_program(MagicMock(), 1, 1))
+        asyncio.run(pq.activate_program(MagicMock(), 1, 1, date(2026, 12, 8)))
     activate_sql = next(s for s in captured if "status = 'active'" in s and "WHERE id" in s)
     assert "status IN ('draft'" in activate_sql or "status = 'draft'" in activate_sql, \
         f"activate must be scoped to draft status (audit5 web-L1): {activate_sql}"
@@ -739,6 +915,18 @@ def test_worker_settings_consumable_by_arq():
     kwargs = get_kwargs(worker.WorkerSettings)
     assert isinstance(kwargs["redis_settings"], RedisSettings), \
         f"arq got {type(kwargs['redis_settings']).__name__} instead of RedisSettings (audit5-H2)"
+
+
+def test_worker_never_retries_a_generation():
+    """BUG-1: arq's defaults (max_tries=5, retry_jobs=True) re-ran a generation
+    cancelled by a restart with its original arguments — a second paid program
+    (and a second macrocycle). The draft is resumable instead."""
+    import web.worker as worker
+    from arq.worker import get_kwargs
+
+    kwargs = get_kwargs(worker.WorkerSettings)
+    assert kwargs["max_tries"] == 1
+    assert kwargs["retry_jobs"] is False
 
 
 # ── W-INFO: prefillExercise uses data-* attributes ───────────────────────────
@@ -1218,13 +1406,20 @@ def test_share_sources_resolve_citation_labels_to_titles():
     async def fake_all(conn, sql, *params):
         calls.append(sql)
         if "FROM generation_log" in sql:
-            return [{"week_number": 1, "day_number": 2, "retrieval_set": [
-                {"label": "C1", "source_id": 7}, {"label": "C2", "source_id": 9}, {"label": "C3"}]}]
+            return [{"week_number": 1, "day_number": 2, "outcome": "success", "retrieval_set": [
+                {"label": "C1", "source_id": 7}, {"label": "C2", "source_id": 9}, {"label": "C3"}]},
+                    # BUG-6: a flagged session (kept validation_error attempt) keeps its sources
+                    {"week_number": 1, "day_number": 3, "outcome": "flagged", "retrieval_set": [
+                        {"label": "C1", "source_id": 7}]},
+                    {"week_number": 1, "day_number": 4, "outcome": "failed", "retrieval_set": [
+                        {"label": "C1", "source_id": 7}]}]
         return [{"id": 7, "title": "Olympic Weightlifting", "author": "Greg Everett", "source_type": "book"}]
     with patch("web.async_db.async_fetch_all", fake_all):
-        out = asyncio.run(qs._sources_by_session(MagicMock(), 40))
-    assert out == {"1-2": {"C1": {"title": "Olympic Weightlifting", "author": "Greg Everett", "type": "book"}}}
-    assert "DISTINCT ON" in calls[0] and "status = 'success'" in calls[0]
+        out = asyncio.run(qs.sources_by_session(MagicMock(), 40))
+    everett = {"title": "Olympic Weightlifting", "author": "Greg Everett", "type": "book"}
+    assert out == {"1-2": {"C1": everett}, "1-3": {"C1": everett}}
+    # the shared final-attempt query (REFAC-3), asyncpg placeholder
+    assert "DISTINCT ON" in calls[0] and "_kept" in calls[0] and "program_id = $1" in calls[0]
 
 
 def test_share_data_refuses_programs_of_another_athlete():
@@ -1236,3 +1431,29 @@ def test_share_data_refuses_programs_of_another_athlete():
     with patch("web.async_db.async_fetch_all", fake_all):
         assert asyncio.run(qs.build_share_data(MagicMock(), 1, [40, 99])) is None
         assert asyncio.run(qs.build_share_data(MagicMock(), 1, [])) is None
+
+
+def test_lift_ratios_separate_a_near_miss_from_a_wide_one():
+    """UX-16: Front Squat / Clean 1.21 against 1.10–1.20 is "slightly high",
+    Back Squat / Snatch 2.13 against 1.35–1.55 is "high"."""
+    from web.queries import dashboard as dq
+    row = {"snatch": 70.5, "cj": 92.0, "back_squat": 150.0, "front_squat": 111.0, "clean": 92.0}
+    with patch("web.async_db.async_fetch_one", AsyncMock(return_value=row)):
+        ratios = {r["label"]: r["status"] for r in asyncio.run(dq.get_lift_ratios(MagicMock(), 1))}
+    assert ratios["Front Squat / Clean"] == "near_high"
+    assert ratios["Back Squat / Snatch"] == "high"
+    assert ratios["Snatch / C&J"] == "low"                  # 0.77 is outside the 3 % band below 0.80
+
+
+def test_history_summary_reports_the_make_rate_over_logged_entries():
+    """FEAT-8: the average of the entries that recorded a make rate — a blank one isn't a miss."""
+    from decimal import Decimal
+
+    from web.queries.history import compute_history_summary
+    rows = [{"weight_kg": Decimal("80"), "make_rate": Decimal("1.00")},
+            {"weight_kg": Decimal("82"), "make_rate": Decimal("0.50")},
+            {"weight_kg": Decimal("78"), "make_rate": None}]
+    out = compute_history_summary(rows)
+    assert (out["make_rate_pct"], out["make_rate_n"]) == (75, 2)
+    assert compute_history_summary([{"weight_kg": None, "make_rate": None}])["make_rate_pct"] is None
+

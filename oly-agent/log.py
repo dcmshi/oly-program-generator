@@ -17,6 +17,7 @@ from typing import Any
 
 from shared.config import Settings
 from shared.db import execute, execute_returning, fetch_all, fetch_one, get_connection
+from shared.timeutil import today_in_tz
 
 # ── Helpers ─────────────────────────────────────────────────────
 
@@ -92,6 +93,14 @@ def _current_program(conn, athlete_id: int, columns: str) -> dict | None:
 
 # ── Command: show ────────────────────────────────────────────────
 
+def _athlete_today(conn, athlete_id: int) -> date:
+    """Today in the athlete's timezone, as the web app counts it (W-L5): the
+    current week, the log date default and the 14-day windows must agree with
+    the dashboard, not with the machine running the CLI."""
+    row = fetch_one(conn, "SELECT timezone FROM athletes WHERE id = %s", (athlete_id,))
+    return today_in_tz(row["timezone"] if row else None)
+
+
 def cmd_show(athlete_id: int, conn) -> None:
     """Display the current week's prescribed sessions for the active program."""
     program = _current_program(
@@ -107,7 +116,7 @@ def cmd_show(athlete_id: int, conn) -> None:
     if isinstance(start_date, str):
         start_date = date.fromisoformat(start_date)
 
-    today = date.today()
+    today = _athlete_today(conn, athlete_id)
     days_in = (today - start_date).days
     current_week = max(1, min(program["duration_weeks"], (days_in // 7) + 1))
 
@@ -175,6 +184,7 @@ def cmd_show(athlete_id: int, conn) -> None:
 
 def cmd_session(athlete_id: int, conn, session_id: int | None = None) -> int | None:
     """Interactively create a training_logs row for a completed session."""
+    today = _athlete_today(conn, athlete_id)
     print(f"\n{'─'*50}")
     print("Log a completed session")
     print(f"{'─'*50}")
@@ -188,7 +198,7 @@ def cmd_session(athlete_id: int, conn, session_id: int | None = None) -> int | N
             start_date = program["start_date"]
             if isinstance(start_date, str):
                 start_date = date.fromisoformat(start_date)
-            days_in = (date.today() - start_date).days
+            days_in = (today - start_date).days
             current_week = max(1, min(program["duration_weeks"], (days_in // 7) + 1))
 
             sessions = fetch_all(
@@ -214,11 +224,11 @@ def cmd_session(athlete_id: int, conn, session_id: int | None = None) -> int | N
                     print(f"  '{raw}' isn't one of the listed sessions — logging without a program link.")
 
     # Gather log details
-    log_date_str = _prompt("Log date", default=str(date.today()))
+    log_date_str = _prompt("Log date", default=str(today))
     try:
         log_date = date.fromisoformat(log_date_str)
     except ValueError:
-        log_date = date.today()
+        log_date = today
 
     overall_rpe = _prompt("Overall session RPE (1-10)", cast=float)
     duration = _prompt("Session duration (minutes)", cast=int)
@@ -392,6 +402,7 @@ def cmd_exercise(log_id: int, conn, session_id: int | None = None) -> None:
 
 def cmd_status(athlete_id: int, conn) -> None:
     """Surface warnings from the active program: RPE overshoot, low make rates."""
+    today = _athlete_today(conn, athlete_id)
     program = _current_program(
         conn, athlete_id, "id, name, phase, start_date, duration_weeks"
     )
@@ -418,7 +429,7 @@ def cmd_status(athlete_id: int, conn) -> None:
           AND tl.log_date >= %s
         ORDER BY tl.log_date DESC
         """,
-        (athlete_id, date.today() - timedelta(days=14)),
+        (athlete_id, today - timedelta(days=14)),
     )
 
     if not logs:
@@ -471,15 +482,17 @@ def cmd_status(athlete_id: int, conn) -> None:
             HAVING COUNT(tle.rpe) >= 2 OR COUNT(tle.make_rate) >= 2
             ORDER BY avg_rpe_dev DESC NULLS LAST
             """,
-            (athlete_id, date.today() - timedelta(days=14)),
+            (athlete_id, today - timedelta(days=14)),
         )
 
         if ex_stats:
             print("\n  Exercise summary (last 14 days):\n")
             for ex in ex_stats:
                 avg_rpe = f"{float(ex['avg_rpe']):.1f}" if ex["avg_rpe"] else "—"
-                avg_dev = f"{float(ex['avg_rpe_dev']):+.1f}" if ex["avg_rpe_dev"] else "—"
-                make = f"{float(ex['avg_make_rate'])*100:.0f}%" if ex["avg_make_rate"] else "—"
+                # `is not None`: a 0 % make rate (or a +0.0 deviation) is a
+                # reading, not a blank (BUG-22; the dashboard fixed it earlier)
+                avg_dev = f"{float(ex['avg_rpe_dev']):+.1f}" if ex["avg_rpe_dev"] is not None else "—"
+                make = f"{float(ex['avg_make_rate'])*100:.0f}%" if ex["avg_make_rate"] is not None else "—"
                 print(f"    {ex['exercise_name']:<35}  avg RPE {avg_rpe}  RPE dev {avg_dev}  make {make}")
 
                 if ex["rpe_samples"] >= 2 and ex["avg_rpe_dev"] and float(ex["avg_rpe_dev"]) > 1.5:
@@ -487,7 +500,8 @@ def cmd_status(athlete_id: int, conn) -> None:
                         f"{ex['exercise_name']}: avg RPE deviation +{float(ex['avg_rpe_dev']):.1f} "
                         f"(consistently harder than prescribed)"
                     )
-                if ex["make_rate_samples"] >= 2 and ex["avg_make_rate"] and float(ex["avg_make_rate"]) < 0.70:
+                if (ex["make_rate_samples"] >= 2 and ex["avg_make_rate"] is not None
+                        and float(ex["avg_make_rate"]) < 0.70):
                     warnings.append(
                         f"{ex['exercise_name']}: make rate {float(ex['avg_make_rate'])*100:.0f}% "
                         f"— consider reducing intensity"
@@ -504,7 +518,7 @@ def cmd_status(athlete_id: int, conn) -> None:
     start_date = program["start_date"]
     if isinstance(start_date, str):
         start_date = date.fromisoformat(start_date)
-    days_in = (date.today() - start_date).days
+    days_in = (today - start_date).days
     current_week = max(1, (days_in // 7) + 1)
 
     prescribed_count = fetch_one(
@@ -536,7 +550,8 @@ def cmd_status(athlete_id: int, conn) -> None:
 
 def cmd_history(athlete_id: int, conn, weeks: int = 2) -> None:
     """Show recent training log history."""
-    cutoff = date.today() - timedelta(weeks=weeks)
+    today = _athlete_today(conn, athlete_id)
+    cutoff = today - timedelta(weeks=weeks)
     logs = fetch_all(
         conn,
         """

@@ -123,8 +123,12 @@ def assess(athlete_id: int, conn) -> AthleteContext:
         # continue from — or deliberately move away from — what was trained.
         previous_program["structure"] = summarize_program_structure(conn, previous_program["id"])
 
+    # One "today" — the athlete's — for the log window, the meet countdown, age
+    # and max recency; the server's calendar is a day off across midnight (BUG-22).
+    today = today_in_tz(athlete.get("timezone"))
+
     # ── Recent training logs (last 14 days) ────────────────────
-    cutoff = date.today() - timedelta(days=14)
+    cutoff = today - timedelta(days=14)
     recent_logs = fetch_all(
         conn,
         """
@@ -141,7 +145,7 @@ def assess(athlete_id: int, conn) -> AthleteContext:
     # ── Weeks to competition ───────────────────────────────────
     weeks_to_competition = None
     if active_goal and active_goal.get("competition_date"):
-        delta = active_goal["competition_date"] - date.today()
+        delta = active_goal["competition_date"] - today
         if delta.days < 0:
             # A stale goal must not read as "competition this week" on every
             # generation forever (AGT-M2) — plan as if no competition is set.
@@ -159,7 +163,6 @@ def assess(athlete_id: int, conn) -> AthleteContext:
         f"weeks_to_comp={weeks_to_competition}"
     )
 
-    today = today_in_tz(athlete.get("timezone"))   # one "today" for age and max recency
     return AthleteContext(
         athlete=athlete,
         level=athlete["level"],

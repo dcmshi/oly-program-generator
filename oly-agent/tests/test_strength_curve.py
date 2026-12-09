@@ -46,8 +46,8 @@ def test_plan_attaches_bands_to_every_week():
 
 
 def test_program_plan_prompt_lines():
-    from generate import _strength_curve_lines
     from models import WeekTarget
+    from session_prompt import _strength_curve_lines
     wt = WeekTarget(week_number=1, volume_modifier=1.0, intensity_floor=70, intensity_ceiling=80,
                     total_competition_lift_reps=60, reps_per_set_range=[2, 4], is_deload=False,
                     strength_targets=STRENGTH_CURVE["accumulation"])

@@ -158,3 +158,18 @@ def test_relabel_jev_judge_labels_each_passage(monkeypatch):
     assert seen == [{1: "deload text", 2: "bar path text", 3: "x" * mod.PASSAGE_CHARS}]   # passages capped
     assert transitions == {("concept", "periodization"): 1}       # 0.55 is below min_confidence
     assert cur.execute.call_count == 1 + 1
+
+
+def test_request_params_disable_thinking_under_the_schema():
+    """BUG-21: the labelling request sent the schema without
+    thinking_kwargs(model, "disabled"), so a model that reasons by default
+    spent the label budget thinking. The thinking kwargs are the base of the
+    schema kwargs, so an OpenAI model keeps its effort beside the format."""
+    from relabel_chunk_types import request_params
+
+    params = request_params("claude-sonnet-5", "prompt")
+    assert params["thinking"] == {"type": "disabled"}
+    assert "format" in params["output_config"]
+    assert params["messages"] == [{"role": "user", "content": "prompt"}]
+    sol = request_params("openai/gpt-6.1-sol", "prompt")
+    assert sol["output_config"]["effort"] == "low" and "format" in sol["output_config"]

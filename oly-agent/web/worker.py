@@ -41,13 +41,75 @@ async def _on_startup(ctx) -> None:
     logger.info("ARQ worker started")
 
 
+# Rationales that mean "stopped by the job's time limit" — the cases GEN-4
+# continues automatically. A cost-limit stop is not continued (it would only
+# hit the same limit again), nor is any other failure.
+_TIME_LIMIT_MARKERS = ("# Generation Aborted — Time Limit", "# Rationale Skipped — Time Limit")
+
+
+def _continuation_state(program_id: int) -> tuple[bool, int]:
+    """(stopped by the time limit, sessions saved with exercises) for a draft."""
+    from shared.config import Settings
+    from shared.db import fetch_all, get_connection
+    conn = get_connection(Settings().database_url)
+    try:
+        rows = fetch_all(conn, """
+            SELECT gp.status, gp.rationale,
+                   (SELECT COUNT(DISTINCT ps.id) FROM program_sessions ps
+                      JOIN session_exercises se ON se.session_id = ps.id
+                     WHERE ps.program_id = gp.id) AS saved
+              FROM generated_programs gp WHERE gp.id = %s""", (program_id,))
+    finally:
+        conn.close()
+    if not rows:
+        return False, 0
+    row = rows[0]
+    stopped = row["status"] == "draft" and (row["rationale"] or "").startswith(_TIME_LIMIT_MARKERS)
+    return stopped, int(row["saved"] or 0)
+
+
+async def _continue_if_time_limited(ctx, athlete_id: int, program_id: int, request_id: str,
+                                    chain: int, progress: int) -> str | None:
+    """GEN-4: a 12-week, 5-day block can't finish inside one job, and the user
+    had to press Resume after every timeout. Enqueue a resume of the same draft
+    when the run stopped on the time limit, saved sessions this time, and the
+    chain is under GENERATION_MAX_AUTO_RESUMES; hand it the athlete's in-flight
+    guard so the old job's terminal poll can't free it. Returns the new job id."""
+    from web import jobs
+
+    from shared.constants import GENERATION_MAX_AUTO_RESUMES
+    loop = asyncio.get_running_loop()
+    stopped, saved = await loop.run_in_executor(_executor, _continuation_state, program_id)
+    if not stopped:
+        return None
+    if chain >= GENERATION_MAX_AUTO_RESUMES or saved <= progress:
+        logger.warning(f"Worker: program {program_id} stopped on the time limit; not continuing "
+                       f"(continuation {chain}, sessions saved {progress} → {saved}) — Resume is still available")
+        return None
+    redis = ctx["redis"]
+    job = await redis.enqueue_job("run_generation", athlete_id, request_id=request_id,
+                                  resume_program_id=program_id, chain=chain + 1, progress=saved)
+    if job is None:
+        return None
+    try:
+        await redis.set(jobs._inflight_key(athlete_id), job.job_id, ex=jobs.INFLIGHT_TTL_SECONDS)
+    except Exception as e:   # the TTL still bounds the guard
+        logger.warning(f"Could not hand the in-flight guard to job {job.job_id}: {e}")
+    logger.info(f"Worker: program {program_id} hit the time limit with {saved} session(s) saved — "
+                f"continuing as job {job.job_id} (continuation {chain + 1})")
+    return job.job_id
+
+
 async def run_generation(ctx, athlete_id: int, dry_run: bool = False, request_id: str = "-",
                          duration_weeks: int | None = None, macrocycle: dict | None = None,
-                         coach: dict | None = None, resume_program_id: int | None = None) -> dict:
+                         coach: dict | None = None, resume_program_id: int | None = None,
+                         chain: int = 0, progress: int = 0) -> dict:
     """Generate a program for the given athlete.
 
     Runs the synchronous orchestrator in a thread so the event loop stays free.
-    Return value is stored in Redis by ARQ for the web server to fetch.
+    Return value is stored in Redis by ARQ for the web server to fetch; when the
+    run was continued (GEN-4) it carries `continued_job_id`. `chain` / `progress`
+    are set only on a continuation: its number and the sessions saved before it.
     """
     token = request_id_var.set(request_id)
     start = datetime.now(UTC)
@@ -77,7 +139,44 @@ async def run_generation(ctx, athlete_id: int, dry_run: bool = False, request_id
             f"Worker: completed in {duration}s — program_id={program_id}",
             extra={"athlete_id": athlete_id, "program_id": program_id, "duration_seconds": duration},
         )
-        return {"program_id": program_id, "duration_seconds": duration, "athlete_id": athlete_id}
+        result = {"program_id": program_id, "duration_seconds": duration, "athlete_id": athlete_id}
+        if program_id is not None and not dry_run:
+            try:
+                continued = await _continue_if_time_limited(ctx, athlete_id, program_id, request_id,
+                                                            chain, progress)
+            except Exception as e:   # never fail a finished job over its continuation
+                logger.error(f"Worker: could not continue program {program_id}: {e}")
+                continued = None
+            if continued:
+                result["continued_job_id"] = continued
+        return result
+    finally:
+        request_id_var.reset(token)
+
+
+async def run_session_regeneration(ctx, athlete_id: int, program_id: int, week: int, day: int,
+                                   note: str | None = None, request_id: str = "-") -> dict:
+    """FEAT-1: regenerate one session (`session_regen.regenerate_session`).
+    The result carries `regen` — ok / status / error / cost — for the poll."""
+    token = request_id_var.set(request_id)
+    start = datetime.now(UTC)
+    deadline = time.monotonic() + JOB_TIMEOUT_SECONDS - _DEADLINE_MARGIN_SECONDS
+
+    def _sync():
+        import session_regen
+
+        from shared.config import Settings
+        return session_regen.regenerate_session(athlete_id, Settings(), program_id, week, day,
+                                                note=note, deadline=deadline)
+
+    try:
+        loop = asyncio.get_running_loop()
+        regen = await loop.run_in_executor(_executor, _sync)
+        duration = round((datetime.now(UTC) - start).total_seconds(), 1)
+        logger.info(f"Worker: regenerate W{week}D{day} of program {program_id}: {regen.get('status')} "
+                    f"in {duration}s", extra={"athlete_id": athlete_id, "program_id": program_id})
+        return {"program_id": program_id, "athlete_id": athlete_id, "duration_seconds": duration,
+                "regen": regen}
     finally:
         request_id_var.reset(token)
 
@@ -92,10 +191,18 @@ def _build_redis_settings() -> RedisSettings:
 
 class WorkerSettings:
     on_startup = _on_startup
-    functions = [run_generation]
+    functions = [run_generation, run_session_regeneration]
     max_jobs = 1          # one generation at a time
     job_timeout = JOB_TIMEOUT_SECONDS  # hard limit; orchestrator deadline sits 30s inside it
     keep_result = 86400   # keep results in Redis for 24 hours
+    # Never re-run a generation (BUG-1). arq's defaults (max_tries=5,
+    # retry_jobs=True) re-queue a job cancelled by a restart / Ctrl-C, and
+    # re-run one whose worker died, with the ORIGINAL arguments: a second paid
+    # program, and under macrocycle={"new": True} a second macrocycle that
+    # abandons the first. The interrupted draft is already resumable
+    # (RESUME-1, "Resume generation"), so a stopped job just fails.
+    max_tries = 1
+    retry_jobs = False
 
     # A plain attribute, NOT a classmethod: arq reads WorkerSettings.__dict__
     # verbatim, so a classmethod object reached Worker(redis_settings=...) raw

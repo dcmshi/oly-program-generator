@@ -15,7 +15,12 @@ Deleting:  UNLINK_LOG_EXERCISES, UNLINK_LOGS, DELETE_PROGRAMS — in that order,
            athlete's programs, so a caller can never detach another athlete's
            logs even if the router's ownership check is bypassed.
 Activating: SUPERSEDE_OTHER_ACTIVE then ACTIVATE_DRAFT. Params: ($1 athlete
-           id, $2 program id). Only a draft becomes active (audit5 web-L1).
+           id, $2 program id) and, for ACTIVATE_DRAFT, ($3 start date): the
+           athlete's local today, or an importer's own first-session date.
+           Only a draft becomes active (audit5 web-L1). The program's week
+           counts from start_date, which was the generation day, so a draft
+           activated three weeks later opened on week 3 (BUG-13); a planned
+           end_date moves with it.
 """
 
 import re
@@ -49,7 +54,10 @@ SUPERSEDE_OTHER_ACTIVE = """
     WHERE athlete_id = $1 AND status = 'active' AND id != $2"""
 
 ACTIVATE_DRAFT = """
-    UPDATE generated_programs SET status = 'active', updated_at = NOW()
+    UPDATE generated_programs
+    SET status = 'active', updated_at = NOW(), start_date = $3::date,
+        end_date = CASE WHEN end_date IS NULL THEN NULL
+                        ELSE $3::date + (duration_weeks * 7 - 1) END
     WHERE id = $2 AND athlete_id = $1 AND status = 'draft'"""
 
 _PLACEHOLDER = re.compile(r"\$(\d+)")

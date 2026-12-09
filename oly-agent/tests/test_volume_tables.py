@@ -73,8 +73,8 @@ def test_plan_sizes_weeks_by_the_chosen_table():
 
 
 def test_prompt_and_validator_follow_the_table():
-    from generate import _volume_table_section
     from models import WeekTarget
+    from session_prompt import _volume_table_section
     from validate import validate_session
     wt = WeekTarget(week_number=1, volume_modifier=1.0, intensity_floor=70, intensity_ceiling=80,
                     total_competition_lift_reps=120, reps_per_set_range=[2, 4], is_deload=False, volume_table="medvedev")

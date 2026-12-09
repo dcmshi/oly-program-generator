@@ -21,7 +21,7 @@
 
   <div class="grid grid-cols-3 gap-4 text-center mb-4">
     <div>
-      <p class="text-2xl font-bold text-blue-900">{{ outcome.adherence_pct }}%</p>
+      <p class="text-2xl font-bold text-blue-900">{{ outcome.adherence_pct | fmt_pct }}</p>
       <p class="text-xs text-blue-600 mt-0.5">Adherence</p>
       {% if outcome.sessions_prescribed %}
       <p class="text-xs text-ink-faint">{{ outcome.sessions_completed }}/{{ outcome.sessions_prescribed }} sessions</p>
@@ -69,7 +69,7 @@
       {% for name, delta in outcome.maxes_delta.items() %}
       <span class="text-xs px-2 py-1 rounded-full
                    {{ 'bg-green-100 text-green-800' if delta > 0 else 'bg-red-100 text-red-700' }}">
-        {{ name }}: {{ '+' if delta > 0 else '' }}{{ delta }} kg
+        {{ name }}: {{ delta | fmt_weight_delta }}
       </span>
       {% endfor %}
     </div>

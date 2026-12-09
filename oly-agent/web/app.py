@@ -27,15 +27,21 @@ from web.deps import get_settings, limiter
 from web.jobs import close_arq_pool, init_arq_pool
 from web.logging_config import configure_logging, request_id_var
 from web.queries.program import is_resumable
+from web.queries.share import exercise_why
 from web.routers import admin as admin_router
 from web.routers import auth as auth_router
 from web.routers import coach as coach_router
+from web.routers import competition as competition_router
 from web.routers import dashboard, generate, log_session, program
 from web.routers import export as export_router
 from web.routers import health as health_router
 from web.routers import history as history_router
+from web.routers import import_program as import_router
+from web.routers import labels as labels_router
 from web.routers import profile as profile_router
+from web.routers import session_edit as session_edit_router
 from web.routers import setup as setup_router
+from web.units import fmt_plates, fmt_weight, fmt_weight_delta
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +190,15 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 # Tell HTMX to do a full-page redirect instead of swapping content
                 return StarletteResponse("", status_code=200, headers={"HX-Redirect": "/login"})
             return RedirectResponse("/login")
-        return await call_next(request)
+        # UX-5: the viewer's display unit / bar for the weight filters
+        from web.units import bar_kg_var, display_unit_var, unit_prefs
+        unit, bar = unit_prefs({"display_unit": request.session.get("unit"), "bar_kg": request.session.get("bar_kg")})
+        unit_token, bar_token = display_unit_var.set(unit), bar_kg_var.set(bar)
+        try:
+            return await call_next(request)
+        finally:
+            display_unit_var.reset(unit_token)
+            bar_kg_var.reset(bar_token)
 
 
 app.add_middleware(AuthMiddleware)
@@ -222,10 +236,6 @@ app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), na
 templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
 
 
-def _fmt_weight(kg) -> str:
-    if kg is None:
-        return "—"
-    return f"{kg:g} kg"
 
 def _fmt_rpe(rpe) -> str:
     if rpe is None:
@@ -279,7 +289,9 @@ def _parse_rationale(text: str) -> list[dict]:
 from urllib.parse import quote_plus
 
 templates.env.filters["urlencode"]        = quote_plus
-templates.env.filters["fmt_weight"]       = _fmt_weight
+templates.env.filters["fmt_weight"]       = fmt_weight         # UX-5: kg or lb, per viewer
+templates.env.filters["fmt_weight_delta"] = fmt_weight_delta
+templates.env.filters["plates"]           = fmt_plates         # UX-5: per-side plates once a bar is chosen
 templates.env.filters["fmt_rpe"]          = _fmt_rpe
 templates.env.filters["fmt_pct"]          = _fmt_pct
 templates.env.filters["reps_list"]        = _reps_list
@@ -287,6 +299,7 @@ templates.env.filters["status_color"]     = _status_color
 templates.env.filters["phase_color"]      = _phase_color
 templates.env.filters["parse_rationale"]  = _parse_rationale
 templates.env.filters["prescription"]     = prescription_label   # "4×(1+2)" for complexes (PLAN-3a)
+templates.env.filters["exercise_why"]     = exercise_why         # FEAT-2: the program page's "Why"
 
 # Canonical option vocabularies as template globals so setup and profile can
 # never drift apart again (WEB-M3). Values come from web/options.py.
@@ -368,6 +381,10 @@ app.include_router(setup_router.router)
 app.include_router(profile_router.router)
 app.include_router(dashboard.router)
 app.include_router(program.router)
+app.include_router(session_edit_router.router)
+app.include_router(import_router.router)
+app.include_router(labels_router.router)
+app.include_router(competition_router.router)
 app.include_router(log_session.router)
 app.include_router(generate.router)
 app.include_router(export_router.router)

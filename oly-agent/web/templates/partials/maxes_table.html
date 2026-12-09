@@ -17,6 +17,11 @@
   </div>
   {% elif success %}
   <p class="text-xs text-green-700 mb-2">✓ {{ success }}</p>
+  {% if redose_link %}
+  <p class="text-xs text-ink-sec mb-2">Your active program has {{ redose_link.sets }} set{{ 's' if redose_link.sets != 1 }}
+    in {{ redose_link.sessions }} unlogged session{{ 's' if redose_link.sessions != 1 }} at the old max —
+    <a href="/program/{{ redose_link.program_id }}" class="text-navy-700 underline">review and update them</a>.</p>
+  {% endif %}
   {% endif %}
   {% if error %}
   <p class="text-xs text-red-600 mb-2">{{ error }}</p>
@@ -29,7 +34,7 @@
         <th class="text-left py-1 font-medium">Exercise</th>
         <th class="text-right py-1 font-medium">Max</th>
         <th class="text-right py-1 font-medium">Date</th>
-        <th class="py-1 w-6"></th>
+        <th class="py-1 w-10"><span class="sr-only">Remove</span></th>
       </tr>
     </thead>
     <tbody class="divide-y divide-line-faint">
@@ -53,7 +58,8 @@
                 hx-confirm="Remove {{ m.exercise_name }} max? The agent will use an estimated value instead."
                 class="inline">
             <input type="hidden" name="exercise_name" value="{{ m.exercise_name }}">
-            <button type="submit" class="icon-btn text-ink-ghost hover:text-red-400 transition-colors text-xs px-1" title="Remove max">✕</button>
+            {# UX-12: a 40 px tap target; the negative margins keep the row height #}
+            <button type="submit" class="icon-btn inline-flex items-center justify-center w-10 h-10 -my-2.5 -mr-2 text-ink-ghost hover:text-red-400 transition-colors text-xs" title="Remove max" aria-label="Remove {{ m.exercise_name }} max">✕</button>
           </form>
           {% endif %}
         </td>

@@ -122,9 +122,36 @@
       <div>
         <label class="block text-xs font-medium text-ink-sec mb-1" for="timezone">Timezone</label>
         <input type="text" name="timezone" id="timezone" value="{{ athlete.timezone or 'UTC' }}"
-               placeholder="e.g. America/New_York"
+               placeholder="e.g. America/New_York" list="timezone-options" autocomplete="off"
                class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+        <datalist id="timezone-options"></datalist>
         <p class="text-xs text-ink-faint mt-1">IANA name — used for week &amp; log-date math.</p>
+        {# UX-11: offer the browser's zone when the stored one differs (the server validates it) #}
+        <p id="timezone-hint" class="hidden text-xs text-amber-700 mt-1">
+          This device is on a different timezone.
+          <button type="button" id="timezone-use" class="font-medium underline hover:text-ink py-1"></button>
+        </p>
+        <script>
+          (function () {
+            var input = document.getElementById("timezone");
+            var tz;
+            try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (e) { return; }
+            try {
+              var list = document.getElementById("timezone-options");
+              (Intl.supportedValuesOf ? Intl.supportedValuesOf("timeZone") : []).forEach(function (z) {
+                var o = document.createElement("option"); o.value = z; list.appendChild(o);
+              });
+            } catch (e) { /* no picker, free text still works */ }
+            if (!tz || input.value === tz) return;
+            var hint = document.getElementById("timezone-hint");
+            document.getElementById("timezone-use").textContent = "Use " + tz;
+            document.getElementById("timezone-use").addEventListener("click", function () {
+              input.value = tz;
+              hint.textContent = "Save the profile to keep it.";
+            });
+            hint.classList.remove("hidden");
+          })();
+        </script>
       </div>
 
     </div>
@@ -145,8 +172,9 @@
       </div>
     </div>
 
-    <!-- Lift emphasis + competition experience -->
-    <div class="grid grid-cols-2 gap-4">
+    <!-- Lift emphasis + competition experience. UX-13: one column on a phone,
+         where two cut the option text off ("Balanced (snatc"). -->
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
       <div>
         <label class="block text-xs font-medium text-ink-sec mb-1" for="lift_emphasis">Lift emphasis</label>
         <select name="lift_emphasis" id="lift_emphasis" class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
@@ -164,11 +192,13 @@
           <option value="international" {% if athlete.competition_experience == 'international' %}selected{% endif %}>International / elite</option>
         </select>
       </div>
-      <div class="flex items-end">
-        <label class="flex items-center gap-2 text-sm text-ink-700">
+      <div class="sm:col-span-2">
+        {# UX-13: the hint goes under the label; as two flex items they split into narrow columns #}
+        <label class="flex items-start gap-2 text-sm text-ink-700">
           <input type="checkbox" name="olympic_lifting_experience" {% if athlete.olympic_lifting_experience %}checked{% endif %}
-                 class="rounded border-line-dark text-ink">
-          Has done Olympic lifting before <span class="text-ink-faint text-xs">(trained the snatch and clean &amp; jerk)</span>
+                 class="mt-0.5 rounded border-line-dark text-ink">
+          <span>Has done Olympic lifting before
+            <span class="block text-ink-faint text-xs">Trained the snatch and clean &amp; jerk</span></span>
         </label>
       </div>
     </div>
@@ -216,6 +246,23 @@
           <option value="auto"   {% if (prefs.get('max_test') or 'auto') == 'auto' %}selected{% endif %}>Phase decides</option>
           <option value="always" {% if prefs.get('max_test') == 'always' %}selected{% endif %}>Always</option>
           <option value="never"  {% if prefs.get('max_test') == 'never' %}selected{% endif %}>Never</option>
+        </select>
+      </div>
+      {# UX-5: display only — loads are stored and planned in kg #}
+      <div>
+        <label class="block text-xs font-medium text-ink-sec mb-1" for="pref_display_unit">Show weights in</label>
+        <select name="pref_display_unit" id="pref_display_unit" class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+          <option value="kg" {% if (prefs.get('display_unit') or 'kg') == 'kg' %}selected{% endif %}>Kilograms</option>
+          <option value="lb" {% if prefs.get('display_unit') == 'lb' %}selected{% endif %}>Pounds</option>
+        </select>
+      </div>
+      <div>
+        <label class="block text-xs font-medium text-ink-sec mb-1" for="pref_bar_kg">Plate loading</label>
+        <select name="pref_bar_kg" id="pref_bar_kg" class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+          <option value="" {% if not prefs.get('bar_kg') %}selected{% endif %}>Don't show</option>
+          {% for b in [20, 15, 10] %}
+          <option value="{{ b }}" {% if prefs.get('bar_kg') == b %}selected{% endif %}>Show plates for a {{ b }} kg bar</option>
+          {% endfor %}
         </select>
       </div>
     </div>

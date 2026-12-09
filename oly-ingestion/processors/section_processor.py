@@ -26,6 +26,7 @@ Error policy stays with the caller: `process` raises, the caller logs, calls
 `rollback()` and moves on to the next section.
 """
 
+import hashlib
 import logging
 import re
 from collections.abc import Callable
@@ -185,6 +186,9 @@ class SectionProcessor:
             text=section.content,
             metadata={
                 "chapter": section.metadata.get("chapter", ""),
+                # the heading the classifier split on — the chunk's preamble and
+                # `section` column (BUG-16)
+                "section_title": str(section.metadata.get("title", "") or "").strip(),
                 "chunk_type": infer_chunk_type(section),
             },
             source_title=target.title,
@@ -192,11 +196,19 @@ class SectionProcessor:
         )
 
         if self.contextualize and chunks:
-            from processors.contextualizer import contextualize
-            chunks = contextualize(
-                chunks, section.content, target.title,
-                self.principle_extractor._get_client(), light_model_for(self.settings, self.context_model),
-            )
+            # Only chunks the hash dedup will store: re-ingesting a stored source
+            # paid one context call per chunk and changed nothing, since
+            # load_chunks then skips them (BUG-21). The hash is of raw_content,
+            # which the context prefix never touches.
+            fresh = self.unstored_chunks(chunks)
+            if fresh:
+                from processors.contextualizer import contextualize
+                contextualize(
+                    fresh, section.content, target.title,
+                    self.principle_extractor._get_client(), light_model_for(self.settings, self.context_model),
+                )                                   # mutates the fresh chunks in place
+            if len(fresh) < len(chunks):
+                logger.info(f"  Contextualize: {len(chunks) - len(fresh)} chunk(s) already stored — no context call")
 
         valid_chunks = []
         for chunk in chunks:
@@ -224,6 +236,24 @@ class SectionProcessor:
             stats.get("chunks_skipped_dedup", 0) + self.vector_loader.last_skipped_count
         )
         return stats
+
+    def unstored_chunks(self, chunks: list) -> list:
+        """The chunks `load_chunks` would insert: content hash (SHA-256 of
+        `raw_content`, the loader's dedup key) not yet in `knowledge_chunks`
+        and not repeated earlier in this list."""
+        hashes = [hashlib.sha256(c.raw_content.encode()).hexdigest() for c in chunks]
+        cur = self.vector_loader.conn.cursor()
+        try:
+            cur.execute("SELECT content_hash FROM knowledge_chunks WHERE content_hash = ANY(%s)", (hashes,))
+            seen = {row[0] for row in cur.fetchall()}
+        finally:
+            cur.close()
+        fresh = []
+        for chunk, h in zip(chunks, hashes, strict=True):
+            if h not in seen:
+                seen.add(h)
+                fresh.append(chunk)
+        return fresh
 
     def extract_principles(self, text: str, target: SectionTarget) -> int:
         """Synchronous principle extraction + load for one section; returns the count."""

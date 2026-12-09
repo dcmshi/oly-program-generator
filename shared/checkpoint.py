@@ -80,10 +80,26 @@ class Checkpoint:
         line = json.dumps({"key": key, "value": value}, ensure_ascii=False) + "\n"
         with self._lock:
             self._done[key] = value
+            # An abort can leave a torn last line; appending straight after it
+            # glues this item onto it and both are skipped on the next resume
+            # (BUG-21). Start on a fresh line when the file doesn't end in one.
+            prefix = "" if self._ends_with_newline() else "\n"
             with open(self.path, "a", encoding="utf-8") as f:
-                f.write(line)
+                f.write(prefix + line)
                 f.flush()
                 os.fsync(f.fileno())
+
+    def _ends_with_newline(self) -> bool:
+        """True for a missing or empty file, or one whose last byte is a newline."""
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                if f.tell() == 0:
+                    return True
+                f.seek(-1, os.SEEK_END)
+                return f.read(1) == b"\n"
+        except FileNotFoundError:
+            return True
 
     def finish(self) -> None:
         """The final result is written — the partial file is no longer needed."""

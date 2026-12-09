@@ -39,9 +39,13 @@ import psycopg2
 
 sys.path.insert(0, str(Path(__file__).parent))
 from config import Settings
-from loaders.vector_loader import VectorLoader
+from loaders.vector_loader import VectorLoader, cap_embedding_inputs
 
-from shared.constants import PRINCIPLE_DUPLICATE_MIN_COSINE, PRINCIPLE_DUPLICATE_THRESHOLD
+from shared.constants import (
+    PRINCIPLE_DUPLICATE_MIN_COSINE,
+    PRINCIPLE_DUPLICATE_THRESHOLD,
+    PROMPT_HIDDEN_RECOMMENDATION_KEYS,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -165,9 +169,29 @@ def judge_pairs(pairs: list[dict], **kwargs) -> dict[int, float]:
     return asyncio.run(judge_pairs_async(pairs, **kwargs))
 
 
-def canonical_map(ids: list[int], duplicate_pairs: list[tuple[int, int]]) -> dict[int, int]:
+_EMPTY_JSON_VALUES = (None, [], {}, "")
+
+
+def is_actionable(recommendation) -> bool:
+    """Whether a principle can reach a prompt: the mirror of
+    `plan._load_principles`' SQL (not NULL, `{}`, or an object whose every value
+    is null / empty) and of `principle_matcher.only_hidden_recommendation` (a
+    rule whose only values are under PROMPT_HIDDEN_RECOMMENDATION_KEYS is never
+    selected)."""
+    if isinstance(recommendation, dict):
+        shown = [k for k, v in recommendation.items() if v not in _EMPTY_JSON_VALUES]
+        return any(k not in PROMPT_HIDDEN_RECOMMENDATION_KEYS for k in shown)
+    return recommendation not in (None, "")
+
+
+def canonical_map(ids: list[int], duplicate_pairs: list[tuple[int, int]],
+                  actionable: set[int] | None = None) -> dict[int, int]:
     """Union-find over duplicate pairs → {id: canonical id} for non-canonical ids.
-    The canonical member of a group is its lowest id (the first extracted)."""
+
+    The canonical member of a group is its lowest *actionable* id (`actionable`;
+    None = every id), else its lowest id. `_load_principles` shows only
+    actionable rows with `duplicate_of IS NULL`, so a canonical emptied by a
+    PRIN-AUDIT strip used to hide every actionable duplicate (BUG-17)."""
     parent = {i: i for i in ids}
 
     def find(x):
@@ -181,7 +205,38 @@ def canonical_map(ids: list[int], duplicate_pairs: list[tuple[int, int]]) -> dic
         if ra != rb:
             lo, hi = sorted((ra, rb))
             parent[hi] = lo
-    return {i: find(i) for i in ids if find(i) != i}
+    groups: dict[int, list[int]] = {}
+    for i in ids:
+        groups.setdefault(find(i), []).append(i)
+    mapping: dict[int, int] = {}
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        usable = [m for m in members if actionable is None or m in actionable]
+        canon = min(usable or members)
+        mapping.update({m: canon for m in members if m != canon})
+    return mapping
+
+
+def plan_links(rows: list[dict], pairs: list[tuple[int, int, float]], probs: dict[int, float],
+               threshold: float) -> tuple[list[tuple[int, int]], dict[int, int], dict[int, float]]:
+    """(duplicate id pairs, {duplicate id: canonical id}, {principle id: best
+    P(same rule) over its duplicate pairs}) from the judged candidate pairs.
+    An unscored pair (absent from `probs`) counts as distinct here; the caller
+    refuses to write when there is one."""
+    dup_pairs: list[tuple[int, int]] = []
+    prob_by_id: dict[int, float] = {}
+    for k, (i, j, _c) in enumerate(pairs):
+        p = probs.get(k)
+        if p is None or p < threshold:
+            continue
+        a, b = rows[i]["id"], rows[j]["id"]
+        dup_pairs.append((a, b))
+        for pid in (a, b):
+            prob_by_id[pid] = max(prob_by_id.get(pid, 0.0), p)
+    actionable = {r["id"] for r in rows if is_actionable(r["recommendation"])}
+    mapping = canonical_map([r["id"] for r in rows], dup_pairs, actionable)
+    return dup_pairs, mapping, prob_by_id
 
 
 def pair_state(a: dict, b: dict) -> dict:
@@ -219,7 +274,7 @@ def main(argv=None) -> int:
     import numpy as np
 
     loader = VectorLoader(settings)
-    vectors = np.array(loader._embed_batch([principle_text(r) for r in rows]), dtype=np.float32)
+    vectors = np.array(loader._embed_batch(cap_embedding_inputs([principle_text(r) for r in rows])), dtype=np.float32)
     vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
     loader.close()
     pairs = candidate_pairs(rows, vectors, args.min_cosine)
@@ -232,13 +287,8 @@ def main(argv=None) -> int:
     finally:
         if cache is not None:
             cache.close()
-    dup_pairs = [(rows[i]["id"], rows[j]["id"]) for k, (i, j, _c) in enumerate(pairs) if probs.get(k, 0.0) >= args.threshold]
-    prob_by_id: dict[int, float] = {}
-    for k, (i, j, _c) in enumerate(pairs):
-        if probs.get(k, 0.0) >= args.threshold:
-            hi = max(rows[i]["id"], rows[j]["id"])
-            prob_by_id[hi] = max(prob_by_id.get(hi, 0.0), probs[k])
-    mapping = canonical_map([r["id"] for r in rows], dup_pairs)
+    dup_pairs, mapping, prob_by_id = plan_links(rows, pairs, probs, args.threshold)
+    unscored = len(pairs) - sum(1 for k in range(len(pairs)) if k in probs)
     cross = sum(1 for a, b in dup_pairs if next(r for r in rows if r["id"] == a)["source_id"] != next(r for r in rows if r["id"] == b)["source_id"])
     print(f"{'DRY RUN — ' if args.dry_run else ''}{len(dup_pairs)} duplicate pairs at P >= {args.threshold} "
           f"({cross} cross-source) → {len(mapping)} principles marked as duplicates of {len(set(mapping.values()))} canonical rows; "
@@ -246,6 +296,15 @@ def main(argv=None) -> int:
     by_id = {r["id"]: r for r in rows}
     for dup, canon in sorted(mapping.items(), key=lambda kv: -prob_by_id.get(kv[0], 0))[:8]:
         print(f"  {prob_by_id.get(dup, 0):.2f}  #{dup} {by_id[dup]['principle_name'][:60]!r}  →  #{canon} {by_id[canon]['principle_name'][:60]!r}")
+    if unscored:
+        # A failed Jev call counted as "not a duplicate", and the write below
+        # clears every link first — so an outage under --no-score-cache wiped
+        # the links (BUG-17). Leave them as they are; the scores that did land
+        # are cached, so a re-run pays only for the missing pairs.
+        print(f"{unscored} of {len(pairs)} pair(s) could not be scored — the counts above treat them as distinct. "
+              f"{'Nothing would be written.' if args.dry_run else 'Existing duplicate_of links left unchanged.'} "
+              "Re-run when the judge is reachable.")
+        return 0 if args.dry_run else 1
     if args.dry_run:
         return 0
     cur.execute("UPDATE programming_principles SET duplicate_of = NULL, duplicate_probability = NULL")

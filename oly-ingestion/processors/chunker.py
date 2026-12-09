@@ -21,7 +21,7 @@ from processors.topic_tags import (  # noqa: F401 — re-exported: chunker was t
     KEYWORD_TO_TOPIC,
     keyword_tag,
 )
-from shared.constants import WEEK_BOUNDARY_FLUSH_FRACTION
+from shared.constants import TABLE_MIN_ROW_SHARE, WEEK_BOUNDARY_FLUSH_FRACTION
 
 # ──────────────────────────────────────────────────────────────
 # Data classes
@@ -260,14 +260,24 @@ class SemanticChunker:
         # Step 1: Split on hard section boundaries
         sections = self._split_on_sections(text)
 
+        # The caller's section heading (the classifier already split on it and
+        # moved it into metadata, so this splitter finds none — BUG-16) unless
+        # the text holds headings of its own. A heading equal to the chapter
+        # isn't repeated.
+        chapter = metadata.get("chapter", "") or ""
+        outer_title = metadata.get("section_title", "") or ""
+
         chunks: list[Chunk] = []
         for section in sections:
+            section_title = section.get("title", "") or outer_title
+            if section_title.strip().casefold() == chapter.strip().casefold():
+                section_title = ""
             # Step 2: Build preamble from document structure
             preamble = self._build_preamble(
                 source_title=source_title,
                 author=author,
-                chapter=metadata.get("chapter", ""),
-                section_title=section.get("title", ""),
+                chapter=chapter,
+                section_title=section_title,
             )
 
             # Step 3: Chunk within the section
@@ -301,7 +311,7 @@ class SemanticChunker:
                     raw_content=raw_text.strip(),
                     metadata={
                         **metadata,
-                        "section_title": section.get("title", ""),
+                        "section_title": section_title,
                         "chunk_index": i,
                         "source_profile": self.source_profile.value,
                         "chunk_size_target": self.chunk_size,
@@ -511,6 +521,8 @@ class SemanticChunker:
         """
         if self._estimate_tokens(para) <= self.chunk_size:
             return [para]
+        if self._is_table(para):
+            return self._split_table(para)
 
         def _fit_words(sentence: str) -> list[str]:
             words, pieces, buf = sentence.split(), [], []
@@ -538,4 +550,49 @@ class SemanticChunker:
                     buf.append(unit)
         if buf:
             pieces.append(" ".join(buf))
+        return pieces
+
+    # ── Tables (RAGX-4) ───────────────────────────────────────
+
+    @staticmethod
+    def _is_table(para: str) -> bool:
+        """At least 3 lines, most of them tab- or pipe-delimited rows — the shape
+        the JATS / HTML / OCR extractors give a table."""
+        lines = [ln for ln in para.splitlines() if ln.strip()]
+        if len(lines) < 3:
+            return False
+        rows = sum(1 for ln in lines if "\t" in ln or ln.count("|") >= 2)
+        return rows >= TABLE_MIN_ROW_SHARE * len(lines)
+
+    def _split_table(self, para: str) -> list[str]:
+        """A table over chunk_size split by rows, the header row repeated in every
+        piece so each one still says what its columns are. The sentence split
+        joined a table's pieces with spaces, flattening every row into one line.
+        A single row over the budget is cut on whitespace."""
+        lines = [ln for ln in para.splitlines() if ln.strip()]
+        header, rows = lines[0], lines[1:]
+        budget = self.chunk_size - self._estimate_tokens(header)
+        pieces: list[str] = []
+        buf: list[str] = []
+        for row in rows:
+            if self._estimate_tokens(row) > budget:
+                if buf:
+                    pieces.append("\n".join([header, *buf]))
+                    buf = []
+                words, part = row.split(), []
+                for w in words:
+                    part.append(w)
+                    if self._estimate_tokens(" ".join(part)) > budget and len(part) > 1:
+                        part.pop()
+                        pieces.append(header + "\n" + " ".join(part))
+                        part = [w]
+                if part:
+                    buf = [" ".join(part)]
+                continue
+            if buf and self._estimate_tokens("\n".join([*buf, row])) > budget:
+                pieces.append("\n".join([header, *buf]))
+                buf = []
+            buf.append(row)
+        if buf:
+            pieces.append("\n".join([header, *buf]))
         return pieces

@@ -27,7 +27,7 @@ def _ctx(faults=None, injuries=None, level="intermediate", sessions_per_week=4,
          lift_emphasis="balanced", strength_limiters=None):
     return AthleteContext(
         athlete={
-            "name": "Test", "level": level,
+            "id": 1, "name": "Test", "level": level,
             "lift_emphasis": lift_emphasis,
             "strength_limiters": strength_limiters or [],
         },
@@ -395,7 +395,7 @@ def test_limiter_search_passes_min_similarity():
 
 def test_session_template_search_exception_caught():
     """similarity_search raising for a session is caught — the session gets an
-    empty context (and the failure is cached so it isn't retried 16 times)."""
+    empty context, and the failure is NOT cached (BUG-2)."""
     vl = _mock_vector_loader()
     vl.similarity_search.side_effect = RuntimeError("DB connection lost")
     with patch("retrieve.fetch_all", side_effect=[[], []]):
@@ -404,7 +404,86 @@ def test_session_template_search_exception_caught():
     plan, cache = _plan(), {}
     chunks = retrieve_session_context(vl, _ctx(), plan, plan.session_templates[0], plan.weekly_targets[0], result, cache=cache)
     queries = [k for k in cache if not k.startswith("\x00")]   # skip the AUD-3 state entry
-    assert chunks == [] and len(queries) == 1
+    assert chunks == [] and queries == []
+
+
+def test_failed_session_search_is_retried_by_the_next_session_sharing_the_query():
+    """BUG-2: a transient failure (embedding timeout) cached `[]` for the query,
+    so every later week sharing it was generated without knowledge context."""
+    vl = _mock_vector_loader()
+    vl.similarity_search.side_effect = [RuntimeError("embedding timeout"),
+                                        [_c(1, 10, 0.8), _c(2, 11, 0.7)]]
+    plan, cache = _plan(), {}
+    rc = MagicMock(fault_correction_chunks=[])
+    first = retrieve_session_context(vl, _ctx(), plan, plan.session_templates[0], plan.weekly_targets[0], rc,
+                                     cache=cache)
+    second = retrieve_session_context(vl, _ctx(), plan, plan.session_templates[0], plan.weekly_targets[0], rc,
+                                      cache=cache)
+    assert first == []
+    assert vl.similarity_search.call_count == 2, "the failed query must be searched again"
+    assert [c["id"] for c in second] == [1, 2]
+    # ...and the success is cached as before
+    retrieve_session_context(vl, _ctx(), plan, plan.session_templates[0], plan.weekly_targets[0], rc, cache=cache)
+    assert vl.similarity_search.call_count == 2
+
+
+def test_similar_programs_are_the_athletes_completed_programs():
+    """FIX-5: Path B reads only this athlete's completed programs — same phase
+    first, then frequency, length, recency — never the ingested templates."""
+    seen = {}
+
+    def capture(conn, sql, params):
+        assert "program_templates" not in sql
+        if "FROM generated_programs" in sql:
+            seen["sql"], seen["params"] = sql, params
+        return []
+
+    ctx = _ctx(sessions_per_week=4)
+    ctx.athlete["id"] = 7
+    with patch("retrieve.fetch_all", side_effect=capture):
+        result = retrieve(ctx, _plan(), conn=None, vector_loader=None)
+    sql = " ".join(seen["sql"].split())
+    assert "WHERE athlete_id = %s AND status = 'completed'" in sql
+    assert "ORDER BY (phase::text = %s) DESC" in sql
+    assert seen["params"][0] == 7 and seen["params"][2] == 4
+    assert sql.count("%s") == len(seen["params"])
+    assert result.template_references == []
+
+
+def test_completed_program_reference_shape_skips_warmups():
+    """The reference is template-shaped for render_template_reference, and a
+    competition-lift warm-up set is left out."""
+    from retrieve import completed_program_references
+    from session_prompt import render_template_reference
+
+    programs = [{"id": 11, "name": "General Strength", "phase": "accumulation",
+                 "duration_weeks": 4, "sessions_per_week": 3}]
+    rows = [
+        {"program_id": 11, "week_number": 1, "day_number": 1, "exercise_name": "Snatch",
+         "sets": 2, "reps": 3, "intensity_pct": 50, "intensity_reference": "snatch"},
+        {"program_id": 11, "week_number": 1, "day_number": 1, "exercise_name": "Snatch",
+         "sets": 5, "reps": 2, "intensity_pct": 80, "intensity_reference": "snatch"},
+        {"program_id": 11, "week_number": 1, "day_number": 2, "exercise_name": "Back Squat",
+         "sets": 4, "reps": 5, "intensity_pct": 75.0, "intensity_reference": "back_squat"},
+    ]
+    ctx = _ctx()
+    ctx.athlete["id"] = 1
+    with patch("retrieve.fetch_all", side_effect=[programs, rows]):
+        refs = completed_program_references(ctx, _plan(), conn=None)
+    assert len(refs) == 1
+    line = render_template_reference(refs[0], 1)
+    assert line.startswith("General Strength — your completed accumulation block, 4 wk × 3/wk (week 1)")
+    assert "Snatch 5×2@80%" in line and "Snatch 2×3" not in line
+    assert "Day 2: Back Squat 4×5@75%" in line
+
+
+def test_no_athlete_id_means_no_similar_programs():
+    from retrieve import completed_program_references
+    ctx = _ctx()
+    ctx.athlete.pop("id", None)
+    with patch("retrieve.fetch_all") as fa:
+        assert completed_program_references(ctx, _plan(), conn=None) == []
+    fa.assert_not_called()
 
 
 def test_fault_search_exception_caught():

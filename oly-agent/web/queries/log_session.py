@@ -6,8 +6,33 @@ from datetime import date, timedelta
 from web.formparse import parse_float as _float  # noqa: F401 (WEB-L4)
 from web.formparse import parse_int as _int
 from web.formparse import parse_text
+from web.options import FIELD_BOUNDS, LOG_MAKE_RATE_PCT_RANGE, LOG_RPE_RANGE, MAX_KG
 
 from shared.constants import EXERCISE_NAME_MAX_CHARS, MAX_LOG_BACKFILL_DAYS
+
+
+def _bounded(v, bounds) -> float | None:
+    """`parse_float`, then None outside the form's [lo, hi] (BUG-22): the log
+    form's min/max are client-side only, and a crafted rpe of 100 or make rate
+    of 1000 % overflowed its NUMERIC column into a 500."""
+    f = _float(v)
+    lo, hi = bounds
+    return f if f is not None and lo <= f <= hi else None
+
+
+def _rpe(v) -> float | None:
+    return _bounded(v, LOG_RPE_RANGE)
+
+
+def _make_rate(v) -> float | None:
+    """The form's 0–100 % as the 0–1 fraction the column stores."""
+    pct = _bounded(v, LOG_MAKE_RATE_PCT_RANGE)
+    return pct / 100.0 if pct is not None else None
+
+
+def _bodyweight(v) -> float | None:
+    b = FIELD_BOUNDS["bodyweight_kg"]
+    return _bounded(v, (b["min"], b["max"]))
 
 
 def _parse_reps(raw) -> list[int]:
@@ -116,9 +141,8 @@ async def update_exercise_log(conn, tle_id: int, form: dict, log_id: int):
     from web.async_db import async_execute, async_fetch_one
 
     weight_kg = _float(form.get("weight_kg"))
-    rpe = _float(form.get("rpe"))
-    make_rate_raw = _float(form.get("make_rate"))
-    make_rate = make_rate_raw / 100.0 if make_rate_raw is not None else None
+    rpe = _rpe(form.get("rpe"))
+    make_rate = _make_rate(form.get("make_rate"))
 
     reps_per_set = _parse_reps(form.get("reps_per_set"))
 
@@ -223,9 +247,9 @@ async def create_session_log(conn, athlete_id: int, session_id: int, form: dict,
         athlete_id,
         session_id,
         log_date,
-        _float(form.get("overall_rpe")),
+        _rpe(form.get("overall_rpe")),
         _int(form.get("duration"), lo=1),
-        _float(form.get("bodyweight")),
+        _bodyweight(form.get("bodyweight")),
         # CHECK (BETWEEN 1 AND 5) — out-of-range stores NULL, not a 500 (audit2-L3)
         _int(form.get("sleep_quality"), lo=1, hi=5),
         _int(form.get("stress_level"), lo=1, hi=5),
@@ -234,14 +258,25 @@ async def create_session_log(conn, athlete_id: int, session_id: int, form: dict,
 
 
 async def maybe_promote_max(
-    conn, athlete_id: int, session_exercise_id: int, weight_kg: float, log_date
+    conn, athlete_id: int, session_exercise_id: int, weight_kg: float, log_date: date,
+    make_rate: float | None = None,
 ) -> bool:
     """If this session exercise is a max attempt, upsert athlete_maxes when weight is a new PR.
 
-    Returns True if a new max was recorded.
+    Every later program's kg loads come from that row, so a weight is promoted
+    only when it was plausibly lifted (BUG-12): not when the logged make rate is
+    0 (a miss — None means "not logged" and still promotes), not above `MAX_KG`
+    (the bound the maxes form applies; the log form has none, so 1050 typed for
+    105.0 went in). `log_date` is the training log's date, not the server's
+    today. Returns True if a new max was recorded.
     """
     from web.async_db import async_fetch_one
     from web.queries.program import _write_athlete_max
+
+    if not weight_kg or weight_kg <= 0 or weight_kg > MAX_KG:
+        return False
+    if make_rate is not None and make_rate <= 0:
+        return False
 
     se = await async_fetch_one(
         conn,
@@ -284,9 +319,9 @@ async def update_session_log(conn, log_id: int, form: dict, today: date | None =
         WHERE id = $8
         """,
         log_date,
-        _float(form.get("overall_rpe")),
+        _rpe(form.get("overall_rpe")),
         _int(form.get("duration"), lo=1),
-        _float(form.get("bodyweight")),
+        _bodyweight(form.get("bodyweight")),
         _int(form.get("sleep_quality"), lo=1, hi=5),
         _int(form.get("stress_level"), lo=1, hi=5),
         form.get("notes") or None,
@@ -320,14 +355,15 @@ async def create_exercise_log(conn, log_id: int, form: dict) -> int:
     exercise_name = parse_text(form.get("exercise_name"), EXERCISE_NAME_MAX_CHARS,
                                default="Unnamed exercise")
     weight_kg = _float(form.get("weight_kg"))
-    rpe = _float(form.get("rpe"))
+    rpe = _rpe(form.get("rpe"))
     prescribed_weight = _float(form.get("prescribed_weight_kg"))
-    prescribed_rpe = _float(form.get("prescribed_rpe"))
+    # a hidden field the client fills — bounded like rpe, or the deviation
+    # overflows rpe_deviation NUMERIC(3,1)
+    prescribed_rpe = _rpe(form.get("prescribed_rpe"))
 
     reps_per_set = _parse_reps(form.get("reps_per_set"))
 
-    make_rate_raw = _float(form.get("make_rate"))
-    make_rate = make_rate_raw / 100.0 if make_rate_raw is not None else None
+    make_rate = _make_rate(form.get("make_rate"))
 
     weight_deviation = round(weight_kg - prescribed_weight, 2) if (weight_kg and prescribed_weight) else None
     rpe_deviation = round(rpe - prescribed_rpe, 1) if (rpe and prescribed_rpe) else None

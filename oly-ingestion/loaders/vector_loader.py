@@ -37,6 +37,22 @@ from shared.constants import (
 logger = logging.getLogger(__name__)
 
 
+def cap_embedding_inputs(texts: list[str]) -> list[str]:
+    """Each stored chunk's text capped at EMBED_MAX_TOKENS for embedding.
+
+    The cap is by TOKENS (RAG-M2) — the old 30k-char cap assumed ~4
+    chars/token, which numeric notation breaks. An oversized chunk loses its
+    tail but is still embedded — better than dropping it. Every path that writes
+    a chunk's embedding (load_chunks, reembed.py, normalize_rep_notation.py)
+    runs its texts through here before `_embed_batch` (BUG-21).
+    """
+    capped = [truncate_to_tokens(t, EMBED_MAX_TOKENS) for t in texts]
+    over = sum(1 for t, c in zip(texts, capped, strict=True) if c != t)
+    if over:
+        logger.warning(f"  Truncated {over} oversized chunk(s) to {EMBED_MAX_TOKENS} tokens for embedding")
+    return capped
+
+
 class VectorLoader:
     # OpenAI allows up to 2048 texts per embedding call.
     # We use a smaller batch to avoid context length issues with long chunks.
@@ -159,15 +175,8 @@ class VectorLoader:
             cursor.close()
             return 0
 
-        # Step 2: Batch embed all new chunks.
-        # Cap each text at the model's input limit by TOKENS (RAG-M2) — the old
-        # 30k-char cap assumed ~4 chars/token, which numeric notation breaks.
-        # Oversized chunks lose their tail but still get embedded — better than dropping them.
-        texts = [truncate_to_tokens(chunk.content, EMBED_MAX_TOKENS) for chunk, _ in new_chunks]
-        over = sum(1 for (chunk, _), t in zip(new_chunks, texts, strict=True) if t != chunk.content)
-        if over:
-            logger.warning(f"  Truncated {over} oversized chunk(s) to {EMBED_MAX_TOKENS} tokens for embedding")
-        all_embeddings = self._embed_batch(texts)
+        # Step 2: Batch embed all new chunks (capped at the model's input limit).
+        all_embeddings = self._embed_batch(cap_embedding_inputs([chunk.content for chunk, _ in new_chunks]))
 
         # Step 3: Insert chunks with their embeddings.
         # Collect log entries and write them after committing so the FK is satisfied.
@@ -285,9 +294,10 @@ class VectorLoader:
         ``iterative_scan = relaxed_order`` 59/60 returned the full top_k.
 
         ``set_config(..., is_local=true)`` is transaction-scoped, so this runs on
-        every search (the loader's connection commits between ingestion writes).
+        every search (each search's transaction is rolled back at its end).
         Wrapped in a SAVEPOINT: on pgvector < 0.8 the GUC doesn't exist and the
-        error would otherwise abort the transaction the SELECT runs in.
+        error would otherwise abort the transaction the SELECT runs in. Only that
+        error marks the settings unsupported; any other one propagates.
         """
         if self._hnsw_settings_supported is False:
             return
@@ -298,6 +308,11 @@ class VectorLoader:
             cursor.execute("RELEASE SAVEPOINT hnsw_cfg")
             self._hnsw_settings_supported = True
         except psycopg2.Error as e:
+            if not self._is_missing_guc_error(e):
+                # Anything else (an aborted transaction, a dropped connection)
+                # says nothing about pgvector: leave the flag alone and let the
+                # search fail; similarity_search rolls back (BUG-2).
+                raise
             self._hnsw_settings_supported = False
             logger.warning(
                 f"hnsw.iterative_scan/ef_search unavailable ({type(e).__name__}: {e}) — "
@@ -307,6 +322,20 @@ class VectorLoader:
                 cursor.execute("ROLLBACK TO SAVEPOINT hnsw_cfg")
             except psycopg2.Error as rb_err:
                 logger.debug(f"ROLLBACK TO SAVEPOINT hnsw_cfg failed (non-fatal): {rb_err}")
+
+    # 42704 undefined_object ("unrecognized configuration parameter"); 42602
+    # invalid_name (a GUC under an extension's reserved prefix that this
+    # pgvector version doesn't define).
+    _MISSING_GUC_PGCODES = frozenset({"42704", "42602"})
+
+    @classmethod
+    def _is_missing_guc_error(cls, exc: psycopg2.Error) -> bool:
+        """True only for "this server has no such setting" — the one error that
+        means pgvector predates iterative scan."""
+        if getattr(exc, "pgcode", None) in cls._MISSING_GUC_PGCODES:
+            return True
+        msg = str(exc).lower()
+        return "unrecognized configuration parameter" in msg or "invalid configuration parameter" in msg
 
     def similarity_search(
         self,
@@ -358,125 +387,142 @@ class VectorLoader:
         """
         query_embedding = self._embed(query)
         cursor = self.conn.cursor()
-        self._apply_hnsw_query_settings(cursor)
+        try:
+            self._apply_hnsw_query_settings(cursor)
 
-        # Only rows in the query's embedding space: a cosine distance between
-        # vectors from two models is meaningless, so a half-finished re-embed
-        # (reembed.py) must never mix into one ranking (RAG-M8).
-        # Quarantined rows (indexes, reference lists, TOCs — JEV-1a, migration
-        # 0015) stay in the table for provenance but never rank.
-        where_clauses = ["embedding_model = %s", "NOT quarantined"]
-        params: list[Any] = [self.settings.embedding_model]
+            # Only rows in the query's embedding space: a cosine distance between
+            # vectors from two models is meaningless, so a half-finished re-embed
+            # (reembed.py) must never mix into one ranking (RAG-M8).
+            # Quarantined rows (indexes, reference lists, TOCs — JEV-1a, migration
+            # 0015) stay in the table for provenance but never rank.
+            where_clauses = ["embedding_model = %s", "NOT quarantined"]
+            params: list[Any] = [self.settings.embedding_model]
 
-        if chunk_types:
-            where_clauses.append("chunk_type::text = ANY(%s)")
-            params.append(chunk_types)
+            if chunk_types:
+                where_clauses.append("chunk_type::text = ANY(%s)")
+                params.append(chunk_types)
 
-        if topics:
-            where_clauses.append("topics && %s")  # array overlap operator
-            params.append(topics)
+            if topics:
+                where_clauses.append("topics && %s")  # array overlap operator
+                params.append(topics)
 
-        # (the `athlete_level` filter was removed in RAG-M7: athlete_level_relevance
-        # was NULL on every row, so the predicate was always true)
+            # (the `athlete_level` filter was removed in RAG-M7: athlete_level_relevance
+            # was NULL on every row, so the predicate was always true)
 
-        if min_density:
-            density_order = {"low": 0, "medium": 1, "high": 2}
-            min_val = density_order.get(min_density, 0)
-            allowed = [k for k, v in density_order.items() if v >= min_val]
-            where_clauses.append("information_density = ANY(%s)")
-            params.append(allowed)
+            if min_density:
+                density_order = {"low": 0, "medium": 1, "high": 2}
+                min_val = density_order.get(min_density, 0)
+                allowed = [k for k, v in density_order.items() if v >= min_val]
+                where_clauses.append("information_density = ANY(%s)")
+                params.append(allowed)
 
-        if require_numbers:
-            where_clauses.append("contains_specific_numbers = TRUE")
+            if require_numbers:
+                where_clauses.append("contains_specific_numbers = TRUE")
 
-        # Metadata filters apply to both legs; the similarity floor only to the
-        # vector leg (a lexical-only hit is allowed to sit below it — RAG-M1).
-        filter_sql = " AND ".join(where_clauses) if where_clauses else "TRUE"
-        vec_where, vec_params = filter_sql, list(params)
-        if min_similarity is not None:
-            vec_where += " AND 1 - (embedding <=> %s::vector) >= %s"
-            vec_params += [query_embedding, min_similarity]
+            # Metadata filters apply to both legs; the similarity floor only to the
+            # vector leg (a lexical-only hit is allowed to sit below it — RAG-M1).
+            filter_sql = " AND ".join(where_clauses) if where_clauses else "TRUE"
+            vec_where, vec_params = filter_sql, list(params)
+            if min_similarity is not None:
+                vec_where += " AND 1 - (embedding <=> %s::vector) >= %s"
+                vec_params += [query_embedding, min_similarity]
 
-        w_lex = HYBRID_LEXICAL_WEIGHT if lexical_weight is None else float(lexical_weight)
-        k_rrf = RRF_K if rrf_k is None else int(rrf_k)
-        per_leg = HYBRID_CANDIDATES_PER_LEG if candidates_per_leg is None else int(candidates_per_leg)
-        lex_query = self._lexical_tsquery(query) if hybrid and w_lex > 0 else None
-        if lex_query:
-            cursor.execute(
-                f"""
-                WITH vec AS (
-                    SELECT id, 1 - (embedding <=> %s::vector) AS similarity,
-                           row_number() OVER (ORDER BY embedding <=> %s::vector) AS rnk
-                    FROM knowledge_chunks
-                    WHERE {vec_where}
-                    ORDER BY embedding <=> %s::vector
+            w_lex = HYBRID_LEXICAL_WEIGHT if lexical_weight is None else float(lexical_weight)
+            k_rrf = RRF_K if rrf_k is None else int(rrf_k)
+            per_leg = HYBRID_CANDIDATES_PER_LEG if candidates_per_leg is None else int(candidates_per_leg)
+            lex_query = self._lexical_tsquery(query) if hybrid and w_lex > 0 else None
+            if lex_query:
+                cursor.execute(
+                    f"""
+                    WITH vec AS (
+                        SELECT id, 1 - (embedding <=> %s::vector) AS similarity,
+                               row_number() OVER (ORDER BY embedding <=> %s::vector) AS rnk
+                        FROM knowledge_chunks
+                        WHERE {vec_where}
+                        ORDER BY embedding <=> %s::vector
+                        LIMIT %s
+                    ), lex AS (
+                        SELECT id, ts_rank_cd(tsv, q) AS lex_score,
+                               row_number() OVER (ORDER BY ts_rank_cd(tsv, q) DESC) AS rnk
+                        FROM knowledge_chunks, to_tsquery('english', %s) q
+                        WHERE tsv @@ q AND {filter_sql}
+                        ORDER BY lex_score DESC
+                        LIMIT %s
+                    ), fused AS (
+                        SELECT coalesce(v.id, l.id) AS id,
+                               (coalesce(1.0 / (%s + v.rnk), 0) + coalesce(%s / (%s + l.rnk), 0))::float8 AS rrf,
+                               v.similarity, l.lex_score::float8 AS lex_score
+                        FROM vec v FULL OUTER JOIN lex l ON v.id = l.id
+                    )
+                    SELECT k.id, k.content, k.raw_content, k.chapter, k.section,
+                           k.chunk_type, k.topics, k.information_density, k.source_id,
+                           coalesce(f.similarity, 1 - (k.embedding <=> %s::vector)) AS similarity,
+                           f.lex_score, f.rrf,
+                           (f.rrf + CASE WHEN k.chunk_type::text = ANY(%s) THEN %s ELSE 0 END)::float8 AS score
+                    FROM fused f JOIN knowledge_chunks k ON k.id = f.id
+                    ORDER BY score DESC, similarity DESC
                     LIMIT %s
-                ), lex AS (
-                    SELECT id, ts_rank_cd(tsv, q) AS lex_score,
-                           row_number() OVER (ORDER BY ts_rank_cd(tsv, q) DESC) AS rnk
-                    FROM knowledge_chunks, to_tsquery('english', %s) q
-                    WHERE tsv @@ q AND {filter_sql}
-                    ORDER BY lex_score DESC
-                    LIMIT %s
-                ), fused AS (
-                    SELECT coalesce(v.id, l.id) AS id,
-                           (coalesce(1.0 / (%s + v.rnk), 0) + coalesce(%s / (%s + l.rnk), 0))::float8 AS rrf,
-                           v.similarity, l.lex_score::float8 AS lex_score
-                    FROM vec v FULL OUTER JOIN lex l ON v.id = l.id
+                    """,
+                    [
+                        query_embedding, query_embedding, *vec_params, query_embedding, per_leg,
+                        lex_query, *params, per_leg,
+                        k_rrf, w_lex, k_rrf,
+                        query_embedding, list(preferred_chunk_types or []), CHUNK_TYPE_PREFERENCE_BOOST_RRF, top_k,
+                    ],
                 )
-                SELECT k.id, k.content, k.raw_content, k.chapter, k.section,
-                       k.chunk_type, k.topics, k.information_density, k.source_id,
-                       coalesce(f.similarity, 1 - (k.embedding <=> %s::vector)) AS similarity,
-                       f.lex_score, f.rrf,
-                       (f.rrf + CASE WHEN k.chunk_type::text = ANY(%s) THEN %s ELSE 0 END)::float8 AS score
-                FROM fused f JOIN knowledge_chunks k ON k.id = f.id
-                ORDER BY score DESC, similarity DESC
+                columns = [desc[0] for desc in cursor.description]
+                results = [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
+                return results
+
+            base_select = f"""
+                SELECT id, content, raw_content, chapter, section,
+                       chunk_type, topics, information_density,
+                       source_id,
+                       1 - (embedding <=> %s::vector) AS similarity
+                FROM knowledge_chunks
+                WHERE {vec_where}
+                ORDER BY embedding <=> %s::vector
                 LIMIT %s
-                """,
-                [
-                    query_embedding, query_embedding, *vec_params, query_embedding, per_leg,
-                    lex_query, *params, per_leg,
-                    k_rrf, w_lex, k_rrf,
-                    query_embedding, list(preferred_chunk_types or []), CHUNK_TYPE_PREFERENCE_BOOST_RRF, top_k,
-                ],
-            )
+            """
+
+            if preferred_chunk_types:
+                pool = max(top_k * VECTOR_SEARCH_CANDIDATE_MULTIPLIER, VECTOR_SEARCH_MIN_CANDIDATES)
+                cursor.execute(
+                    f"""
+                    WITH candidates AS ({base_select})
+                    SELECT *,
+                           similarity + CASE WHEN chunk_type::text = ANY(%s) THEN %s ELSE 0 END AS score
+                    FROM candidates
+                    ORDER BY score DESC, similarity DESC
+                    LIMIT %s
+                    """,
+                    [query_embedding, *vec_params, query_embedding, pool,
+                     list(preferred_chunk_types), CHUNK_TYPE_PREFERENCE_BOOST, top_k],
+                )
+            else:
+                cursor.execute(base_select, [query_embedding, *vec_params, query_embedding, top_k])
+
             columns = [desc[0] for desc in cursor.description]
             results = [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
-            cursor.close()
             return results
+        finally:
+            cursor.close()
+            self._end_read_transaction()
 
-        base_select = f"""
-            SELECT id, content, raw_content, chapter, section,
-                   chunk_type, topics, information_density,
-                   source_id,
-                   1 - (embedding <=> %s::vector) AS similarity
-            FROM knowledge_chunks
-            WHERE {vec_where}
-            ORDER BY embedding <=> %s::vector
-            LIMIT %s
+    def _end_read_transaction(self) -> None:
+        """Roll back the transaction a search opened (BUG-2).
+
+        The search only reads, and its HNSW settings are transaction-local, so
+        nothing is lost. Without it a failed SELECT left the connection in an
+        aborted transaction, every later search failed on ``SAVEPOINT hnsw_cfg``,
+        and a successful one held a PgBouncer server connection idle in
+        transaction for the whole run. Don't interleave a search with uncommitted
+        writes on the same loader: this discards them (no ingestion path does).
         """
-
-        if preferred_chunk_types:
-            pool = max(top_k * VECTOR_SEARCH_CANDIDATE_MULTIPLIER, VECTOR_SEARCH_MIN_CANDIDATES)
-            cursor.execute(
-                f"""
-                WITH candidates AS ({base_select})
-                SELECT *,
-                       similarity + CASE WHEN chunk_type::text = ANY(%s) THEN %s ELSE 0 END AS score
-                FROM candidates
-                ORDER BY score DESC, similarity DESC
-                LIMIT %s
-                """,
-                [query_embedding, *vec_params, query_embedding, pool,
-                 list(preferred_chunk_types), CHUNK_TYPE_PREFERENCE_BOOST, top_k],
-            )
-        else:
-            cursor.execute(base_select, [query_embedding, *vec_params, query_embedding, top_k])
-
-        columns = [desc[0] for desc in cursor.description]
-        results = [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
-        cursor.close()
-        return results
+        try:
+            self.conn.rollback()
+        except psycopg2.Error as e:
+            logger.warning(f"rollback after similarity_search failed: {type(e).__name__}: {e}")
 
     _LEX_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9]{2,}")
     # Domain boilerplate that appears in most chunks AND in every production

@@ -43,8 +43,13 @@ async def get_exercise_history(conn, athlete_id: int, exercise_name: str) -> lis
 def compute_history_summary(rows: list[dict]) -> dict:
     """Compute summary stats from history rows."""
     weights = [float(r["weight_kg"]) for r in rows if r["weight_kg"] is not None]
+    # FEAT-8: the make rate over the logged entries that recorded one (stored
+    # as a fraction; optional in the log form, so absent ≠ 0)
+    rates = [float(r["make_rate"]) for r in rows if r.get("make_rate") is not None]
+    make_rate_pct = round(sum(rates) / len(rates) * 100) if rates else None
     if not weights:
-        return {"total": len(rows), "best_kg": None, "latest_kg": None, "trend": None}
+        return {"total": len(rows), "best_kg": None, "latest_kg": None, "trend": None,
+                "make_rate_pct": make_rate_pct, "make_rate_n": len(rates)}
 
     # Trend: compare avg of 3 most recent vs next 3
     trend = None
@@ -64,4 +69,6 @@ def compute_history_summary(rows: list[dict]) -> dict:
         "best_kg":   max(weights),
         "latest_kg": weights[0] if weights else None,
         "trend":     trend,
+        "make_rate_pct": make_rate_pct,
+        "make_rate_n":   len(rates),
     }

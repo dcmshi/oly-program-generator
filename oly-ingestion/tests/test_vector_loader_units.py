@@ -142,6 +142,71 @@ def test_similarity_search_survives_missing_hnsw_gucs():
     assert any("FROM knowledge_chunks" in s for s in sql2)
 
 
+def test_failed_search_rolls_back_and_keeps_iterative_scan():
+    """BUG-2: a SELECT that raises once must not poison the connection or flip
+    `_hnsw_settings_supported` — every search ends with a rollback, and the next
+    one still sets the HNSW GUCs and runs its SELECT."""
+    import psycopg2
+
+    vl, cur = _loader_with_mock_cursor()
+    failures = iter([psycopg2.OperationalError("canceling statement due to statement timeout")])
+
+    def _execute(sql, *args, **kwargs):
+        if "FROM knowledge_chunks" in sql:
+            exc = next(failures, None)
+            if exc is not None:
+                raise exc
+    cur.execute.side_effect = _execute
+
+    try:
+        vl.similarity_search("q1", top_k=5)
+        raise AssertionError("expected the SQL error to propagate")
+    except psycopg2.OperationalError:
+        pass
+    assert vl.conn.rollback.call_count == 1 and cur.close.call_count == 1
+    assert vl._hnsw_settings_supported is True
+
+    cur.execute.reset_mock(side_effect=False)
+    assert vl.similarity_search("q2", top_k=5) == []
+    sql = _executed_sql(cur)
+    assert any("set_config('hnsw.iterative_scan'" in s for s in sql), sql
+    assert any("FROM knowledge_chunks" in s for s in sql), sql
+    assert vl.conn.rollback.call_count == 2            # a successful search ends its transaction too
+
+
+def test_aborted_transaction_does_not_mark_hnsw_settings_unsupported():
+    """BUG-2: only "unrecognized configuration parameter" means old pgvector. An
+    InFailedSqlTransaction on SAVEPOINT propagates, is rolled back, and leaves the
+    flag alone."""
+    import psycopg2
+
+    vl, cur = _loader_with_mock_cursor()
+    vl._hnsw_settings_supported = True
+
+    def _execute(sql, *args, **kwargs):
+        if sql.startswith("SAVEPOINT"):
+            raise psycopg2.InternalError("current transaction is aborted, commands ignored "
+                                         "until end of transaction block")
+    cur.execute.side_effect = _execute
+    try:
+        vl.similarity_search("q", top_k=5)
+        raise AssertionError("expected the error to propagate")
+    except psycopg2.InternalError:
+        pass
+    assert vl._hnsw_settings_supported is True
+    assert vl.conn.rollback.call_count == 1
+    assert not any("FROM knowledge_chunks" in s for s in _executed_sql(cur))
+
+
+def test_missing_guc_detection_by_pgcode_or_message():
+    import psycopg2
+
+    assert VectorLoader._is_missing_guc_error(psycopg2.Error('unrecognized configuration parameter "hnsw.x"'))
+    assert VectorLoader._is_missing_guc_error(psycopg2.Error('invalid configuration parameter name "hnsw.x"'))
+    assert not VectorLoader._is_missing_guc_error(psycopg2.Error("current transaction is aborted"))
+    assert not VectorLoader._is_missing_guc_error(psycopg2.OperationalError("server closed the connection"))
+
+
 # ── Hybrid lexical + vector search (RAG-M1) ──────────────────────────────────
 
 def test_lexical_tsquery_ors_deduped_alphanumeric_terms():

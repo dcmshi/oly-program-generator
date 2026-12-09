@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}Competition day — Oly Agent{% endblock %}
+
+{% block content %}
+<div class="max-w-3xl mx-auto space-y-6">
+  <div class="flex items-start justify-between gap-3">
+    <div>
+      <h1 class="text-xl font-semibold text-ink">Competition day</h1>
+      <p class="text-sm text-ink-muted mt-1">
+        {% if plan.competition_name %}{{ plan.competition_name }}{% if plan.competition_date %} · {% endif %}{% endif %}
+        {% if plan.competition_date %}{{ plan.competition_date.day }} {{ plan.competition_date.strftime('%b %Y') }}{% endif %}
+        {% if not plan.competition_name and not plan.competition_date %}Set a competition in your goal to plan for a date.{% endif %}
+      </p>
+    </div>
+    <button type="button" onclick="window.print()" class="print:hidden text-sm text-ink-sec hover:underline">Print</button>
+  </div>
+
+  {% if not plan.lifts %}
+  <p class="text-sm text-ink-sec">Enter a snatch and a clean &amp; jerk max on the <a href="/" class="text-blue-600 hover:underline">dashboard</a> first —
+    the attempts are planned from your best lifts.</p>
+  {% endif %}
+
+  {% for lift in plan.lifts %}
+  <section class="bg-paper rounded-xl border border-line shadow-sm p-5 space-y-4">
+    <div class="flex items-baseline justify-between gap-2">
+      <h2 class="font-semibold text-ink">{{ 'Snatch' if lift.lift == 'snatch' else 'Clean & Jerk' }}</h2>
+      <p class="text-xs text-ink-muted">best {{ lift.best | fmt_weight }}{% if lift.target %} · goal {{ lift.target | fmt_weight }}{% endif %}</p>
+    </div>
+
+    <div class="grid grid-cols-3 gap-2 text-center">
+      {% for n, kg in (('1st', lift.first), ('2nd', lift.second), ('3rd', lift.third)) %}
+      <div class="rounded-lg border border-line bg-paper-100 py-2">
+        <p class="text-xs text-ink-muted">{{ n }}</p>
+        <p class="text-lg font-semibold text-ink">{{ kg | fmt_weight }}</p>
+        <p class="text-xs text-ink-faint">{{ ((kg / lift.best) * 100) | round | int }}%</p>
+      </div>
+      {% endfor %}
+    </div>
+    <p class="text-xs text-ink-muted">Third attempt: {{ 'your goal' if lift.third_basis == 'goal' else 'your best' }}.
+      Jumps {{ lift.jumps[0] | fmt_weight }} then {{ lift.jumps[1] | fmt_weight }} — never bigger on the way up, and the
+      last one within {{ '5' if lift.lift == 'snatch' else '7.5' }} kg.
+      {% if lift.target and lift.third_basis != 'goal' %}The goal ({{ lift.target | fmt_weight }}) is out of reach of a
+      third attempt from your best, so the plan is built on the best.{% endif %}</p>
+
+    <div>
+      <h3 class="text-sm font-medium text-ink mb-1">Warm-up</h3>
+      <table class="w-full text-sm">
+        <thead><tr class="text-xs text-ink-faint border-b border-line-light">
+          <th class="text-left py-1 font-medium">Weight</th><th class="text-left py-1 font-medium">Reps</th>
+          <th class="text-right py-1 font-medium">Before your opener</th></tr></thead>
+        <tbody class="divide-y divide-line-faint">
+          {% for w in lift.warmups %}
+          <tr><td class="py-1.5">{{ w.kg | fmt_weight }}</td><td class="py-1.5">{{ w.reps }}</td>
+            <td class="py-1.5 text-right text-ink-sec">{{ w.attempts_out }} attempts · ~{{ w.minutes_out }} min</td></tr>
+          {% endfor %}
+          <tr class="font-medium"><td class="py-1.5">{{ lift.first | fmt_weight }}</td><td class="py-1.5">opener</td>
+            <td class="py-1.5 text-right">on the platform</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {% endfor %}
+
+  {% if plan.planned_total %}
+  <p class="text-sm text-ink-sec">Planned total if all six go: <span class="font-semibold text-ink">{{ plan.planned_total | fmt_weight }}</span>.</p>
+  {% endif %}
+  {% for lift in plan.missing %}
+  <p class="text-xs text-ink-muted">No {{ 'snatch' if lift == 'snatch' else 'clean & jerk' }} max on file — add one to plan that lift.</p>
+  {% endfor %}
+
+  <details class="text-xs text-ink-muted">
+    <summary class="cursor-pointer">How this is worked out</summary>
+    <ul class="list-disc pl-5 mt-2 space-y-1 max-w-prose">
+      <li>Attempts are planned back from the third with a series of jumps that never gets bigger (Catalyst Athletics),
+        the last jump at most 5 kg in the snatch and 7.5 kg in the clean &amp; jerk (<i>The Weightlifting Encyclopedia</i>).</li>
+      <li>Warm-ups start at no less than 50% of your best, five to seven sets, singles once the weight is real; the last
+        one about 90% of the opener in the snatch and about 94% in the clean &amp; jerk (<i>Encyclopedia</i>).</li>
+      <li>Count warm-ups by attempts on the platform, not the clock — about a minute per attempt — and leave two to
+        four attempts between your last warm-up and your opener (<i>Encyclopedia</i>). Recount as the session runs:
+        lifters open, pass and miss.</li>
+    </ul>
+  </details>
+</div>
+{% endblock %}

@@ -40,6 +40,7 @@ for p in (str(_AGENT),):     # shared/ is installed (CLEAN-5)
 from complexes import comp_reps_per_set  # noqa: E402
 from dosing import _counts_for_volume  # noqa: E402
 from eval.model_baseline import summarize_log_rows  # noqa: E402
+from program_audit import load_final_attempts  # noqa: E402
 
 from shared.config import Settings  # noqa: E402
 from shared.constants import DOSING_VOLUME_TOLERANCE  # noqa: E402
@@ -86,7 +87,7 @@ def _raw_exercises(raw: str | None) -> list[dict]:
 def program_report(conn, program_id: int) -> dict:
     rows = fetch_all(conn, """
         SELECT week_number, day_number, attempt_number, status, validation_errors,
-               input_tokens, output_tokens, estimated_cost_usd, prompt_text, raw_response, parsed_response
+               input_tokens, output_tokens, estimated_cost_usd, prompt_text
         FROM generation_log WHERE program_id = %s AND week_number IS NOT NULL
         ORDER BY week_number, day_number, attempt_number
     """, (program_id,))
@@ -94,18 +95,21 @@ def program_report(conn, program_id: int) -> dict:
     by_session: dict[tuple[int, int], list[dict]] = {}
     for r in rows:
         by_session.setdefault((r["week_number"], r["day_number"]), []).append(r)
+    prompt_lens = [len(attempts[0]["prompt_text"] or "") for attempts in by_session.values()]
+    # the attempt each session ended on: one shared reader (REFAC-3); a flagged
+    # session's kept candidate is a validation_error row, so filtering on
+    # status counted 0 flagged forever (BUG-6)
+    finals = load_final_attempts(conn, program_id, "week_number, day_number, prompt_text, raw_response, "
+                                 "parsed_response", fetch=fetch_all)
 
     edits_per_session, kinds = [], {k: 0 for k, _ in EDIT_KINDS}
     raw_delta, dosed_delta, raw_ok, dosed_ok = [], [], 0, 0
     deload_n, deload_over = 0, 0
-    deload_max_sets, flagged, prompt_lens = [], 0, []
-    for attempts in by_session.values():
-        first = attempts[0]
-        prompt_lens.append(len(first["prompt_text"] or ""))
-        final = next((a for a in reversed(attempts) if a["status"] in ("success", "flagged")), None)
-        if final is None:
+    deload_max_sets, flagged = [], 0
+    for final in finals:
+        if final["outcome"] == "failed":
             continue
-        flagged += final["status"] == "flagged"
+        flagged += final["outcome"] == "flagged"
         parsed = final["parsed_response"] or {}
         edits = parsed.get("_dosing_edits") or []
         edits_per_session.append(len(edits))

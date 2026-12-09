@@ -45,6 +45,7 @@ from shared.llm import (
     parse_llm_json,
     run_message_batch,
     supports_batches,
+    thinking_kwargs,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -151,6 +152,15 @@ def plan_updates(
     return updates
 
 
+def request_params(model: str, prompt: str) -> dict:
+    """One labelling request. Thinking is disabled and passed as the base of
+    the schema kwargs (CLAUDE.md, STRUCT-1): without it a model that reasons
+    by default spends the label budget thinking and the group is skipped
+    (BUG-21)."""
+    return dict(model=model, max_tokens=RELABEL_MAX_TOKENS, messages=[{"role": "user", "content": prompt}],
+                **json_schema_kwargs(RELABEL_SCHEMA, thinking_kwargs(model, "disabled")))
+
+
 def relabel(
     source_id: int | None,
     dry_run: bool,
@@ -208,9 +218,7 @@ def relabel(
 
     def _params(start: int) -> dict:
         batch = rows[start:start + batch_size]
-        prompt = build_prompt([(i, text) for i, (_id, _t, text) in enumerate(batch, start=1)])
-        return dict(model=model, max_tokens=RELABEL_MAX_TOKENS, messages=[{"role": "user", "content": prompt}],
-                    **json_schema_kwargs(RELABEL_SCHEMA))
+        return request_params(model, build_prompt([(i, text) for i, (_id, _t, text) in enumerate(batch, start=1)]))
 
     # COST-1: one Message Batch for the whole corpus at half price, instead of
     # one synchronous call per group of chunks.

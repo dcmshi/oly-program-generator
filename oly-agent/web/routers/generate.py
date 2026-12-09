@@ -78,6 +78,14 @@ async def run_generation(
             macrocycle = {"id": int(form["macrocycle_id"])}
         except ValueError:
             return HTMLResponse('<div class="text-red-700 text-sm">Unknown macrocycle.</div>', status_code=422)
+        # BUG-9: the page offers the next block only when every earlier one is
+        # completed or abandoned (`can_generate`); a direct POST is held to it too
+        view = await qp.get_macrocycle_view(conn, athlete_id, macrocycle["id"])
+        if view is None:
+            return HTMLResponse('<div class="text-red-700 text-sm">Unknown macrocycle.</div>', status_code=422)
+        if not view["can_generate"]:
+            return HTMLResponse('<div class="text-amber-700 text-sm">The next block can be generated when the '
+                                'current block is completed.</div>', status_code=409)
     elif form.get("macrocycle") == "on":
         macrocycle = {"new": True, "weeks": None}
         raw_total = (form.get("macrocycle_weeks") or "").strip()
@@ -126,10 +134,30 @@ async def run_generation(
 async def generation_status(
     job_id: str,
     request: Request,
+    conn=Depends(get_db),
     athlete_id: int = Depends(get_current_athlete_id),
 ):
     from web.app import templates
+
+    from shared.constants import STOPPED_DRAFT_LOOKBACK_MINUTES
     job = await jobs.get_job_status(job_id, athlete_id)
+    # UX-2: a run stopped by the cost limit (or anything but a clean finish)
+    # still returns its draft, and a failed job can leave one — say so and link
+    # it, instead of a green "generated" or a dead-end error.
+    if job["status"] == "done" and job.get("program_id"):
+        program = await qp.get_program(conn, job["program_id"])
+        if program and program["athlete_id"] == athlete_id and (reason := qp.stopped_reason(program)):
+            job = {**job, "status": "stopped", "reason": reason}
+    elif job["status"] == "running":
+        # UX-1: sessions land in the DB as they finish — show the count and spend
+        progress = await qp.generation_progress(conn, athlete_id, STOPPED_DRAFT_LOOKBACK_MINUTES)
+        if progress:
+            job = {**job, "progress": progress}
+    elif job["status"] == "failed" and job.get("error") != "Job not found":
+        draft = await qp.latest_stopped_draft(conn, athlete_id, STOPPED_DRAFT_LOOKBACK_MINUTES)
+        if draft:
+            job = {**job, "program_id": draft["id"], "reason": qp.stopped_reason(draft)}
     return templates.TemplateResponse(request, "partials/generate_result.html", {
-        "request": request, "job_id": job_id, "job": job,
+        # a continued run (GEN-4) is polled on its new job from here on
+        "request": request, "job_id": job.get("job_id") or job_id, "job": job,
     })

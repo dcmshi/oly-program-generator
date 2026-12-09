@@ -44,36 +44,52 @@ MODEL_PRICING_PER_MTOK: dict[str, tuple[float, float]] = {
     "claude-opus-4-7": (5.0, 25.0),
     "claude-opus-4-8": (5.0, 25.0),
     "claude-opus-5": (5.0, 25.0),
+    # Current Claude ids (BUG-5, list price 2026-12-08)
+    "claude-haiku-5-5": (0.10, 0.50),
+    "claude-opus-5-5": (4.0, 20.0),
     "claude-fable-5": (10.0, 50.0),
     "claude-fable-5-1": (10.0, 50.0),
+    "claude-fable-5-2": (8.0, 40.0),
     # Open models via OpenRouter (cheapest backend, 2026-09-20; MODEL-2 candidates)
     "z-ai/glm-5.3-flash": (0.09, 0.30),
     "deepseek/deepseek-v4.1-flash": (0.15, 0.60),
     "qwen/qwen3.8-flash": (0.15, 0.47),
-    # Kimi K3: the cheapest-input providers that price routing lands on (2026-10-11);
-    # it was 1.70 / 8.50 under OpenRouter's load balancing.
-    "moonshotai/kimi-k3": (0.80, 13.50),
+    # Kimi K3 / K3.1 Pro: OpenRouter list price, 2026-12-08 (BUG-5). The K3 entry
+    # was 0.80 / 13.50, the cheapest-input providers on 2026-10-11.
+    "moonshotai/kimi-k3": (0.19, 15.90),
+    "moonshotai/kimi-k3.1-pro": (0.25, 8.10),
     # OpenAI via OpenRouter, flex tier (MODEL-3, 2026-10-11; standard is 2 / 10 —
     # FLEX_STANDARD_MULTIPLIER, applied by estimate_cost(service_tier="standard"))
     "openai/gpt-6.1-sol": (1.00, 5.00),
+    "openai/gpt-6.2-sol": (1.00, 5.00),      # same price as 6.1 (BUG-5)
+    # GPT 6.1 Terra: $1 / $5 is its *standard* list price; whether flex halves it
+    # is unmeasured (MODEL-5a), so it sits in _STANDARD_RATE_PRICED and is never
+    # doubled — an estimate under flex can only overstate.
+    "openai/gpt-6.1-terra": (1.00, 5.00),
 }
+# _FLEX_TIER_PREFIXES models whose table entry is the standard rate, not flex.
+_STANDARD_RATE_PRICED = ("openai/gpt-6.1-terra",)
 DEFAULT_PRICING_PER_MTOK = MODEL_PRICING_PER_MTOK["claude-sonnet-4-6"]
 # Prompt-cache multipliers on the input rate (5-minute ephemeral cache).
 CACHE_READ_MULTIPLIER = 0.1
 CACHE_WRITE_MULTIPLIER = 1.25
 
 # Families that reject non-default `temperature` / `top_p` / `top_k` with a 400:
-# Opus 4.7+, Opus 5, Sonnet 5 and the Fable/Mythos tier. Sonnet 4.6, Opus 4.6
-# and Haiku 4.5 still accept one of them.
+# Opus 4.7+, Opus 5 / 5.5, Sonnet 5 / 5.5, Haiku 5.5 and the Fable/Mythos tier.
+# Sonnet 4.6, Opus 4.6 and Haiku 4.5 still accept one of them.
 _NO_SAMPLING_PARAMS_PREFIXES = (
     "claude-sonnet-5", "claude-opus-4-7", "claude-opus-4-8", "claude-opus-5",
-    "claude-fable-", "claude-mythos-",
+    "claude-haiku-5-5", "claude-fable-", "claude-mythos-",
     # OpenAI reasoning models list no `temperature`; with require_parameters
     # sending one leaves no endpoint ("No endpoints found", 404).
     "gpt-",
 )
 # Families where omitting `thinking` runs adaptive thinking (default-on) …
-_THINKING_DEFAULT_ON_PREFIXES = ("claude-sonnet-5", "claude-opus-5", "claude-fable-", "claude-mythos-")
+# Haiku 5.5 is one (effort medium by default) and accepts `disabled` at effort
+# high or below, like Sonnet 5 / Opus 5.
+_THINKING_DEFAULT_ON_PREFIXES = (
+    "claude-sonnet-5", "claude-opus-5", "claude-haiku-5-5", "claude-fable-", "claude-mythos-",
+)
 _THINKING_ALWAYS_ON_PREFIXES = ("claude-fable-", "claude-mythos-")
 # … and the wider set that understands `thinking={"type": "adaptive"}` and
 # `output_config={"effort": …}` at all (4.6 and later; Haiku 4.5 takes neither).
@@ -97,7 +113,9 @@ _EFFORT_CAP = "low"
 _NO_REASONING_PARAM_PREFIXES = ("mistralai/mistral-", "mistralai/ministral-")
 # Sonnet 5.5 400s on `disabled` the same way ("Reasoning is mandatory for this
 # endpoint and cannot be disabled", 2026-10-12) — the same adaptive + low cap.
-_CLAUDE_EFFORT_CAPPED_PREFIXES = ("claude-sonnet-5-5",)
+# Opus 5.5 400s on `disabled` at every effort level (BUG-5); its prefix would
+# otherwise match `claude-opus-5` and be sent `disabled`.
+_CLAUDE_EFFORT_CAPPED_PREFIXES = ("claude-sonnet-5-5", "claude-opus-5-5")
 # OpenAI's flex tier: half the standard rate for slower, best-effort serving.
 # OpenRouter's price sort doesn't pick it on its own; the request has to ask.
 _FLEX_TIER_PREFIXES = ("openai/",)
@@ -848,7 +866,8 @@ def estimate_cost(
         return billed_usd
     in_rate, out_rate = pricing_for(model)
     if (service_tier and service_tier != "flex" and model
-            and model.startswith(_FLEX_TIER_PREFIXES)):
+            and model.startswith(_FLEX_TIER_PREFIXES)
+            and not model.startswith(_STANDARD_RATE_PRICED)):
         in_rate, out_rate = in_rate * FLEX_STANDARD_MULTIPLIER, out_rate * FLEX_STANDARD_MULTIPLIER
     return (
         input_tokens * in_rate

@@ -18,10 +18,10 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from assess import assess, athlete_demographics
 from demographics import age_band, age_from_dob, demographics_line, query_qualifiers
-from generate import build_session_prompt
 from models import AthleteContext, ProgramPlan, RetrievalContext, SessionTemplate, WeekTarget
 from principle_matcher import KNOWN_CONDITION_KEYS, build_session_state
 from retrieve import build_session_query
+from session_prompt import build_session_prompt
 
 from shared.constants import PROMPT_STATIC_DYNAMIC_MARKER
 

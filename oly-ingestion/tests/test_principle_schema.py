@@ -128,3 +128,19 @@ def test_empty_reply_retries_are_bounded_and_short_text_is_not_retried():
     with patch("processors.principle_extractor.create_message_growing", return_value=_reply([])) as call:
         assert extractor._extract_window("short", "Book") == []
     assert call.call_count == 1
+
+
+def test_windows_never_emit_a_tail_the_previous_window_contains():
+    """BUG-21: 15,001 chars gave windows of 8,000 / 7,501 / 1 — the last one a
+    paid call on one character the second window already held."""
+    from processors.principle_extractor import _PRINCIPLE_OVERLAP, _PRINCIPLE_WINDOW
+
+    step = _PRINCIPLE_WINDOW - _PRINCIPLE_OVERLAP
+    for n in (step * 2 + 1, step * 2 + 500, step * 2 + 501, step + _PRINCIPLE_WINDOW, 40_123):
+        text = "".join(chr(65 + i % 26) for i in range(n))
+        windows = PrincipleExtractor._windows(text)
+        assert windows[-1] == text[(len(windows) - 1) * step:]        # still reaches the end
+        assert all(len(w) == _PRINCIPLE_WINDOW for w in windows[:-1])
+        if len(windows) > 1:                                          # the last one isn't inside the one before
+            assert (len(windows) - 2) * step + _PRINCIPLE_WINDOW < n
+    assert [len(w) for w in PrincipleExtractor._windows("a" * 15_001)] == [8_000, 7_501]

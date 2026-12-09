@@ -76,6 +76,13 @@ _NUMBER_WORDS = {
 }
 _NUM = r"\d+(?:\.\d+)?"
 _NUMBER_RE = re.compile(r"(?<![\w.])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?![\d])")
+# BUG-20: a sets × reps "x" is a word character, so the lookbehind above hid the
+# number after it ("5x3" read only 5, and a correct recommendation of 3 was
+# stripped). Before scanning, such an x (after a digit, a %, a closing bracket,
+# whitespace or line start, before a digit) and the ×, /, @ separators are
+# turned into spaces: "5x3", "5×3", "80%x2", "x3", "3/5", "5@80" each yield both
+# numbers. A word ending in x ("box3") is left alone.
+_TIMES_RE = re.compile(r"(?:(?<=[\d%)\]\s])|^)[xX](?=\s*\d)|[×/@]", re.MULTILINE)
 _RANGE_RE = re.compile(rf"({_NUM})\s*%?\s*(?:-|–|—|to)\s*({_NUM})")
 _WORD_RE = re.compile(r"\b(" + "|".join(_NUMBER_WORDS) + r")\b", re.IGNORECASE)
 
@@ -94,6 +101,7 @@ def _key(v: float | str) -> float:
 def text_numbers(text: str) -> set[float]:
     """Every number the text states, plus midpoints of stated ranges."""
     nums: set[float] = set()
+    text = _TIMES_RE.sub(" ", text)
     for m in _NUMBER_RE.finditer(text):
         nums.add(_key(m.group(1).replace(",", "")))
     for m in _RANGE_RE.finditer(text):
@@ -322,7 +330,13 @@ def fetch_web_text(url: str) -> str | None:
 
 def add_web_texts(cur, texts: dict[int, str], source_ids: set[int], cache_path: Path) -> int:
     """Append the fetched article text for these web sources (cached on disk,
-    so a re-run doesn't hit the sites again). Returns how many have text."""
+    so a re-run doesn't hit the sites again). Returns how many have text.
+
+    "No text" (None) is cached only when the fetcher said the failure is
+    permanent (404, robots disallow, too short to be an article). A transient
+    failure — timeout, 5xx, a host marked down for this run, an exception — is
+    not cached, so the next run tries again (BUG-21: it used to be cached as
+    None forever, leaving that source unverifiable)."""
     cache = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
     cur.execute("SELECT id, url FROM sources WHERE id = ANY(%s) AND url IS NOT NULL", (sorted(source_ids),))
     got = 0
@@ -330,10 +344,14 @@ def add_web_texts(cur, texts: dict[int, str], source_ids: set[int], cache_path: 
         key = str(sid)
         if key not in cache:
             try:
-                cache[key] = fetch_web_text(url)
+                text, permanent = fetch_web_article(url)
             except Exception as e:                       # noqa: BLE001 — audit, keep going
                 logger.warning(f"Fetch failed for source {sid} ({url}): {e}")
-                cache[key] = None
+                text, permanent = None, False
+            if text is None and not permanent:
+                logger.warning(f"Transient fetch failure for source {sid} ({url}) — not cached, retried next run")
+                continue
+            cache[key] = text
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             cache_path.write_text(json.dumps(cache), encoding="utf-8")
         if cache[key]:

@@ -449,6 +449,50 @@ def test_bot_check_capture_falls_back_to_an_earlier_capture(monkeypatch):
     assert article is None and permanent is True
 
 
+def test_bot_check_capture_stays_pending_when_the_fallback_never_ran(monkeypatch):
+    """BUG-15: a bot-check capture was marked permanent when the CDX lookup failed
+    (no alternates tried) or an alternate failed transiently. Only a CDX answer
+    whose captures all fail permanently — or that has none — is permanent."""
+    from types import SimpleNamespace
+
+    import ingest_web as mod
+
+    challenge = b"<html><body><h1>One moment, please...</h1><p>Please wait while your request is being verified...</p></body></html>"
+    url, stamp = "https://www.sportivnypress.com/2014/x/", "20240920003433"
+
+    def cdx_503(u, timeout=30, params=None, cache=False):
+        if params is not None:
+            return None, False                                   # CDX 503, transient
+        return SimpleNamespace(content=challenge), False
+    monkeypatch.setattr(mod, "_get_with_retry", cdx_503)
+    assert mod.fetch_charniga_snapshot(url, stamp) == (None, False)
+
+    def alternate_times_out(u, timeout=30, params=None, cache=False):
+        if params is not None:
+            return SimpleNamespace(json=lambda: [["timestamp"], ["20230101000000"], ["20220101000000"]]), False
+        if "20230101000000" in u:
+            return None, False                                   # transient on one alternate
+        return SimpleNamespace(content=challenge), False
+    monkeypatch.setattr(mod, "_get_with_retry", alternate_times_out)
+    assert mod.fetch_charniga_snapshot(url, stamp) == (None, False)
+
+    def cdx_bad_json(u, timeout=30, params=None, cache=False):
+        if params is not None:
+            def bad():
+                raise ValueError("not json")
+            return SimpleNamespace(json=bad), False
+        return SimpleNamespace(content=challenge), False
+    monkeypatch.setattr(mod, "_get_with_retry", cdx_bad_json)
+    assert mod.fetch_charniga_snapshot(url, stamp) == (None, False)
+
+    def no_earlier_capture(u, timeout=30, params=None, cache=False):
+        if params is not None:
+            return SimpleNamespace(json=lambda: [["timestamp"], [stamp]]), False
+        return SimpleNamespace(content=challenge), False
+    monkeypatch.setattr(mod, "_get_with_retry", no_earlier_capture)
+    assert mod.fetch_charniga_snapshot(url, stamp) == (None, True)
+
+
 def _wp_page(body_paragraphs: int, byline: bool = True) -> bytes:
     """A WordPress-shaped page: skip link, byline, article body, hidden
     related-post cards, teaser <article>s and a cookie banner."""
@@ -640,16 +684,33 @@ def test_web_path_runs_quarantine_pass_only_when_enabled():
         assert q.call_count == expected, enabled
 
 
-def test_web_section_error_rolls_back_and_continues():
-    """A failing section is rolled back and the next one still loads."""
+def test_web_section_error_rolls_back_continues_and_keeps_the_url_pending():
+    """A failing section is rolled back and the next one still loads; the
+    failure is counted, the run marked failed and the article reported
+    unsuccessful, so its URL stays out of the progress file (BUG-3)."""
     comps = _components()
     comps["settings"].validate_chunks = False
     comps["vector_loader"].load_chunks.side_effect = [RuntimeError("bad"), 1]
     comps["classifier"].classify_sections.return_value = [_prose_section(), _prose_section()]
+    run_stats, ok = ingest_article(_ARTICLE, comps, _stats())
+    assert ok is False
+    comps["vector_loader"].conn.rollback.assert_called_once()
+    sl = comps["structured_loader"]
+    sl.complete_run.assert_not_called()
+    details = sl.fail_run.call_args.kwargs["error_details"]
+    assert details["sections_failed"] == [{"index": 0, "title": details["sections_failed"][0]["title"],
+                                           "error": "RuntimeError: bad"}]
+    assert details["result"]["chunks_loaded"] == 1
+    assert run_stats["sections_failed"] == 1 and run_stats["articles_ingested"] == 0
+
+
+def test_web_clean_article_records_no_failed_sections():
+    comps = _components()
+    comps["settings"].validate_chunks = False
+    comps["classifier"].classify_sections.return_value = [_prose_section()]
     _, ok = ingest_article(_ARTICLE, comps, _stats())
     assert ok is True
-    comps["vector_loader"].conn.rollback.assert_called_once()
-    assert comps["structured_loader"].complete_run.call_args.args[1]["chunks_loaded"] == 1
+    assert comps["structured_loader"].complete_run.call_args.args[1]["sections_failed"] == []
 
 
 def test_principle_section_goes_to_extractor_not_vector_store():
@@ -827,6 +888,21 @@ def test_rate_limited_robots_marks_the_host_down(tmp_path):
     try:
         with patch.object(w.SESSION, "get", return_value=_mk_resp(status=429)) as get:
             assert w._get_with_retry("https://a.test/1") == (None, False)
+        assert [c.args[0] for c in get.call_args_list] == ["https://a.test/robots.txt"]
+    finally:
+        web_fetch._policy = web_fetch._WebPolicy()
+
+
+def test_robots_5xx_keeps_the_hosts_urls_pending_not_disallowed(tmp_path):
+    """BUG-14: a 503 on robots.txt set disallow_all without marking the host down,
+    so every URL came back (None, True) — "robots.txt disallows", which ingest_web
+    records as done forever. It must be transient, like a 429."""
+    import ingest_web as w
+    w.configure_web_fetching(cache_dir=tmp_path, min_interval_s=0)
+    try:
+        with patch.object(w.SESSION, "get", return_value=_mk_resp(status=503)) as get:
+            assert w._get_with_retry("https://a.test/1") == (None, False)
+            assert w._get_with_retry("https://a.test/2") == (None, False)
         assert [c.args[0] for c in get.call_args_list] == ["https://a.test/robots.txt"]
     finally:
         web_fetch._policy = web_fetch._WebPolicy()

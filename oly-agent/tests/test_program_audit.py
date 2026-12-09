@@ -172,6 +172,55 @@ def test_session_plan_read_back_from_a_logged_prompt():
     assert session_plan_from_prompt(1, 1, "").ceiling is None
 
 
+def test_sessions_without_context_are_counted_and_warned():
+    """RAGX-6: a session whose prompt showed no knowledge chunks (failed or
+    disabled vector search) is counted in the report and raises a warning; a
+    session with no log row (max test) or no exercises (failed) isn't counted."""
+    sessions = _clean_program(weeks=1, days=2) + [_session(1, 3, _ex("Snatch", 1, 1, 100, "snatch")),
+                                                    _session(1, 4)]
+    rsets = {(1, 1): [{"label": "C1", "id": 11}], (1, 2): [], (1, 4): []}
+    report = audit_program(sessions, _plans(weeks=1, days=2), retrieval_sets=rsets, chunk_texts={})
+    assert report["sessions_without_context"] == 1
+    ctx = [f for f in report["findings"] if f["check"] == "context"]
+    assert len(ctx) == 1 and ctx[0]["severity"] == "warning" and ctx[0]["message"].endswith(": W1D2")
+    # with every set present, nothing to report; without retrieval sets, unknown
+    full = audit_program(_clean_program(weeks=1, days=1), _plans(weeks=1, days=1),
+                         retrieval_sets={(1, 1): [{"label": "C1", "id": 11}]}, chunk_texts={})
+    assert full["sessions_without_context"] == 0 and "context" not in {c for c, _ in _checks(full)}
+    assert audit_program(_clean_program(), _plans())["sessions_without_context"] is None
+
+
+# ── REFAC-3 / BUG-6: one final-attempt-per-session reader ────────────────────
+
+def test_final_attempt_query_prefers_success_then_the_kept_candidate_then_the_newest_row():
+    from program_audit import final_attempts_sql
+    sql = " ".join(final_attempts_sql("week_number, day_number").split())
+    assert "SELECT DISTINCT ON (week_number, day_number) week_number, day_number," in sql
+    assert ("ORDER BY week_number, day_number, (status = 'success') DESC, "
+            "(parsed_response->>'_kept' = 'true') IS TRUE DESC, id DESC") in sql
+    assert "WHEN parsed_response->>'_kept' = 'true' THEN 'flagged'" in sql
+    assert "status IN" not in sql                       # no status filter: flagged rows are validation_error
+    assert "program_id = %s" in sql and "program_id = $1" in final_attempts_sql("week_number", "$1")
+
+
+def test_citation_context_reads_flagged_sessions_through_the_shared_query():
+    """BUG-6: load_citation_context filtered status IN ('success', 'flagged'),
+    and no row is ever 'flagged', so a flagged session's citations went unchecked."""
+    from program_audit import load_citation_context
+    seen = []
+
+    def fake_fetch(conn, sql, params):
+        seen.append(sql)
+        if "FROM generation_log" in sql:
+            return [{"week_number": 1, "day_number": 1, "outcome": "flagged",
+                     "retrieval_set": [{"label": "C1", "id": 11}]}]
+        return [{"id": 11, "raw_content": "The snatch."}]
+
+    sets, texts = load_citation_context(None, 5, fetch=fake_fetch)
+    assert sets == {(1, 1): [{"label": "C1", "id": 11}]} and texts == {11: "The snatch."}
+    assert "_kept" in seen[0] and "status IN" not in seen[0]
+
+
 def test_audit_summary_lists_errors_first_and_caps_the_list():
     sessions = _clean_program()
     sessions[0]["exercises"][1]["intensity_pct"] = 85

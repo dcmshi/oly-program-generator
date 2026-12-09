@@ -4,6 +4,7 @@ and run by both drivers — the web app (asyncpg) and the CLIs (psycopg2)."""
 
 import asyncio
 import sys
+from datetime import date
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -48,8 +49,18 @@ def test_web_delete_and_activate_run_the_shared_text():
     deleted = _captured_async(pq.delete_program, 7, 3)
     assert [sql for sql, _ in deleted] == list(DELETE_STATEMENTS)
     assert all(params == ([7], 3) for _, params in deleted)
-    activated = _captured_async(pq.activate_program, 7, 3)
-    assert activated == [(SUPERSEDE_OTHER_ACTIVE, (3, 7)), (ACTIVATE_DRAFT, (3, 7))]
+    activated = _captured_async(pq.activate_program, 7, 3, date(2026, 12, 8))
+    assert activated == [(SUPERSEDE_OTHER_ACTIVE, (3, 7)), (ACTIVATE_DRAFT, (3, 7, date(2026, 12, 8)))]
+
+
+def test_activation_restarts_the_program_on_the_given_date():
+    """BUG-13: start_date was the generation day, so a draft activated three
+    weeks later opened on week 3. Activation now sets it; a planned end_date
+    (the importers write one) moves with it, a NULL one stays NULL."""
+    assert "start_date = $3::date" in ACTIVATE_DRAFT
+    assert "WHEN end_date IS NULL THEN NULL" in ACTIVATE_DRAFT
+    assert "$3::date + (duration_weeks * 7 - 1)" in ACTIVATE_DRAFT
+    assert "$3" not in SUPERSEDE_OTHER_ACTIVE
 
 
 def test_cli_delete_and_activate_run_the_same_text_converted():
@@ -65,6 +76,6 @@ def test_cli_delete_and_activate_run_the_same_text_converted():
 
     with patch("import_program_md.fetch_all", return_value=[]), \
          patch("import_program_md.execute") as ex:
-        import_program_md.activate(MagicMock(), 7, 3)
+        import_program_md.activate(MagicMock(), 7, 3, date(2026, 1, 5))
     assert [c.args[1] for c in ex.call_args_list] == [psycopg(SUPERSEDE_OTHER_ACTIVE), psycopg(ACTIVATE_DRAFT)]
-    assert ex.call_args.args[2] == {"p1": 3, "p2": 7}
+    assert ex.call_args.args[2] == {"p1": 3, "p2": 7, "p3": date(2026, 1, 5)}

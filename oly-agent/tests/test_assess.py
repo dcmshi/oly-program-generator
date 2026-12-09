@@ -17,6 +17,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from assess import MAX_ESTIMATION_RATIOS, assess, estimate_missing_maxes
 
+from shared.timeutil import today_in_tz
+
 # ── Fixtures ────────────────────────────────────────────────────────────────
 
 def _athlete(**overrides):
@@ -28,9 +30,11 @@ def _athlete(**overrides):
     return {**base, **overrides}
 
 def _goal(days_out=None, goal_type="general_strength"):
+    # counted from the athlete's today (UTC for _athlete(), which has no timezone),
+    # not the server's — assess uses the athlete's (BUG-22)
     return {
         "goal": goal_type, "is_active": True, "priority": 1,
-        "competition_date": (date.today() + timedelta(days=days_out)) if days_out is not None else None,
+        "competition_date": (today_in_tz("UTC") + timedelta(days=days_out)) if days_out is not None else None,
     }
 
 
@@ -197,6 +201,28 @@ def test_future_competition_date_still_counts():
         with patch("assess.fetch_all", side_effect=[[], []]):
             ctx = assess(1, None)
     assert ctx.weeks_to_competition == 3, ctx.weeks_to_competition
+
+
+def test_log_window_and_meet_countdown_use_the_athletes_today():
+    """BUG-22: the recent-log cutoff and weeks_to_competition used the server's
+    date.today(); both now count from the athlete's local today."""
+    athlete_today = date(2030, 6, 15)
+    goal = {"goal": "competition_prep", "is_active": True, "priority": 1,
+            "competition_date": date(2030, 6, 29)}
+    seen = {}
+
+    def fake_fetch_all(conn, sql, params=None):
+        if "tl.log_date >= %s" in sql:
+            seen["cutoff"] = params[1]
+        return []
+
+    with patch("assess.today_in_tz", return_value=athlete_today) as tz, \
+         patch("assess.fetch_one", side_effect=[_athlete(timezone="Pacific/Kiritimati"), goal, None]), \
+         patch("assess.fetch_all", side_effect=fake_fetch_all):
+        ctx = assess(1, None)
+    tz.assert_called_with("Pacific/Kiritimati")
+    assert seen["cutoff"] == date(2030, 6, 1)
+    assert ctx.weeks_to_competition == 2
 
 
 # ── AGT-H2: previous-program lookup must not order by never-written end_date ─

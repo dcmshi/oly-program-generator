@@ -344,3 +344,26 @@ def test_validate_chunk_severity_is_the_worst_check_not_the_last():
               metadata={"chunk_type": "concept"}, token_count=10, topics=[])
     r = validate_chunk(c)
     assert not r.is_valid and r.severity == "warning"
+
+
+# ── RAGX-4: tables ───────────────────────────────────────────────
+
+def test_an_oversized_table_is_split_by_rows_with_its_header_repeated():
+    from processors.tokens import count_tokens
+    chunker = SemanticChunker()
+    header = "Week\tExercise\tSets\tReps\tIntensity"
+    rows = [f"{w}\tSnatch\t5\t2\t{70 + w}%" for w in range(1, 400)]
+    table = "\n".join([header, *rows])
+    assert count_tokens(table) > chunker.chunk_size
+    pieces = chunker._split_long_paragraph(table)
+    assert len(pieces) > 1
+    assert all(p.splitlines()[0] == header for p in pieces)                 # every piece keeps the header
+    assert all(count_tokens(p) <= chunker.chunk_size for p in pieces)
+    assert [r for p in pieces for r in p.splitlines()[1:]] == rows          # no row lost, none flattened
+
+
+def test_prose_is_not_mistaken_for_a_table():
+    chunker = SemanticChunker()
+    assert not chunker._is_table("One sentence.\nAnother line.\nA third line with | one pipe.")
+    assert chunker._is_table("A | B | C\n1 | 2 | 3\n4 | 5 | 6")
+

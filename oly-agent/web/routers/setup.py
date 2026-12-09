@@ -21,6 +21,8 @@ from web.options import (  # noqa: F401  (re-export)
     STRENGTH_LIMITER_OPTIONS,
     VALID_GOALS,
     VALID_SEXES,
+    athlete_field_errors,
+    keep_known,
     parse_list_text,
     timezone_error,
 )
@@ -102,6 +104,9 @@ async def setup_submit(request: Request, conn=Depends(get_db)):
     if tz_error:
         errors.append(tz_error)
 
+    # lift emphasis, competition experience, weight class, training age (BUG-22)
+    errors.extend(athlete_field_errors(form))
+
     if errors:
         # Multi-select fields collapse to their last value in text_fields();
         # the template needs the full list to re-check every selected box, and
@@ -119,10 +124,9 @@ async def setup_submit(request: Request, conn=Depends(get_db)):
     # Multi-value fields, matching profile (FE-M7). Still filtered against the
     # canonical vocabularies: these land in text[] columns, and a fault slug
     # outside FAULT_OPTIONS silently stops matching retrieve.py's fault mapping.
-    _valid_equipment = {val for _, val in EQUIPMENT_OPTIONS}
-    _valid_faults    = {val for _, val in FAULT_OPTIONS}
-    equipment = [v for v in raw_form.getlist("available_equipment") if v in _valid_equipment]
-    faults    = [v for v in raw_form.getlist("technical_faults")    if v in _valid_faults]
+    equipment = keep_known(raw_form.getlist("available_equipment"), EQUIPMENT_OPTIONS)
+    faults    = keep_known(raw_form.getlist("technical_faults"), FAULT_OPTIONS)
+    limiters  = keep_known(raw_form.getlist("strength_limiters"), STRENGTH_LIMITER_OPTIONS)
 
     athlete_data = {
         "name": name,
@@ -142,7 +146,7 @@ async def setup_submit(request: Request, conn=Depends(get_db)):
         "username": username,
         "notes": form.get("notes", "").strip() or None,
         "lift_emphasis": form.get("lift_emphasis") or "balanced",
-        "strength_limiters": raw_form.getlist("strength_limiters"),
+        "strength_limiters": limiters,
         "competition_experience": form.get("competition_experience") or "none",
         "olympic_lifting_experience": form.get("olympic_lifting_experience") == "on",
         "timezone": timezone,
@@ -158,7 +162,8 @@ async def setup_submit(request: Request, conn=Depends(get_db)):
         weight = parse_float(form.get(field, "").strip())  # finite + bounded (WEB-L4)
         if weight and weight > 0:
             maxes.append((exercise_name, weight))
-    await q.create_maxes(conn, athlete_id, maxes)
+    from shared.timeutil import today_in_tz
+    await q.create_maxes(conn, athlete_id, maxes, today=today_in_tz(timezone))
 
     # ── Goal ──────────────────────────────────────────────────
     goal_type = form.get("goal_type", "").strip()
@@ -174,6 +179,10 @@ async def setup_submit(request: Request, conn=Depends(get_db)):
 
     logger.info(f"New athlete created: id={athlete_id}, username={username}, level={level}")
 
+    # Start a fresh session, as login does: an admin (or a coach acting for an
+    # athlete) who creates an account while logged in otherwise handed the new
+    # account is_admin / the acting keys (BUG-22).
+    request.session.clear()
     request.session["athlete_id"] = athlete_id
     request.session["athlete_name"] = name
     return RedirectResponse("/", status_code=303)

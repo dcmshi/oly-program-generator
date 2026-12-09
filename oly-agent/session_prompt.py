@@ -1,7 +1,7 @@
 # oly-agent/session_prompt.py
 """
-The session prompt (CLEAN-4: split out of generate.py, which re-exports every
-name here — `from generate import build_session_prompt` keeps working).
+The session prompt (CLEAN-4: split out of generate.py; REFAC-2 dropped the
+re-export, so import these names from here, not from `generate`).
 
 `build_session_prompt` joins one `_*_section` helper per section with blank
 lines. Everything above PROMPT_STATIC_DYNAMIC_MARKER (`## Program Plan`) is
@@ -724,16 +724,24 @@ def _programming_context_section(chunks: list[dict]) -> str:
 
 
 def _templates_section(template_references: list[dict], week_number: int) -> str:
-    """The parsed program_structure (weeks → sessions → exercises) is rendered
-    for the week that matches this one — name + notes alone gave the model
-    nothing it could pattern on (RAG-M4)."""
+    """The athlete's own completed programs closest to this one (FIX-5), each
+    rendered for the week that matches this one — name + notes alone gave the
+    model nothing it could pattern on (RAG-M4)."""
     tmpl_lines = [
         f"  {render_template_reference(t, week_number)}"
         for t in template_references[:MAX_TEMPLATES_IN_PROMPT]
     ]
     if not tmpl_lines:
         return ""                                       # DOG-2n: no empty section
-    return "## Similar Program Templates\n" + "\n".join(tmpl_lines)
+    return "## Similar Completed Programs (this athlete)\n" + "\n".join(tmpl_lines)
+
+
+def _session_note_section(note: str | None) -> str:
+    """FEAT-1: the request behind a single-session regenerate. Below the
+    marker, so the cached prefix is untouched."""
+    if not note:
+        return ""
+    return "## Regenerate Request (this session only)\n" + note.strip()
 
 
 _INSTRUCTIONS_SECTION = """## Instructions
@@ -778,8 +786,13 @@ def build_session_prompt(
     active_principles: list[dict] | None = None,
     context_chunks: list[dict] | None = None,
     block_anchor: BlockAnchor | None = None,
+    session_note: str | None = None,
 ) -> str:
     """Assemble the full prompt for one session generation call.
+
+    session_note (FEAT-1) is a regenerate request for this one slot — the
+    version being replaced and the coach's change — rendered as the last
+    section before the instructions; None (every normal run) omits it.
 
     The prompt is the static sections (identical for every session of a
     program) + PROMPT_STATIC_DYNAMIC_MARKER + the week/session sections, each
@@ -846,6 +859,7 @@ def build_session_prompt(
         _programming_context_section(
             _select_context_chunks(athlete_context, retrieval_context, context_chunks)),
         _templates_section(retrieval_context.template_references, week_number),
+        _session_note_section(session_note),
         _INSTRUCTIONS_SECTION,
     ] if s)
     prompt = static + PROMPT_STATIC_DYNAMIC_MARKER + dynamic

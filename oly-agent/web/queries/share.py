@@ -4,6 +4,7 @@ page renders from — athlete card, each program's sessions, coach brief,
 macrocycle, model cost, and the sources each session's prompt cited, resolved
 from generation_log.retrieval_set to titles."""
 
+import re
 from decimal import Decimal
 
 from web.queries import program as pq
@@ -11,20 +12,16 @@ from web.queries import program as pq
 MAX_SHARED_PROGRAMS = 6
 
 
-async def _sources_by_session(conn, program_id: int) -> dict[str, dict]:
+async def sources_by_session(conn, program_id: int) -> dict[str, dict]:
     """{"<week>-<day>": {"C1": {title, author, type}, …}} from each session's
-    successful attempt (the labels its rationale cites)."""
+    final attempt (the labels its rationale cites). The attempt comes from the
+    shared final-attempt query (REFAC-3), so a flagged session — saved from a
+    validation_error attempt — shows its sources too (BUG-6)."""
+    from program_audit import final_attempts_sql
     from web.async_db import async_fetch_all
-    rows = await async_fetch_all(
-        conn,
-        """
-        SELECT DISTINCT ON (week_number, day_number) week_number, day_number, retrieval_set
-        FROM generation_log
-        WHERE program_id = $1 AND status = 'success' AND retrieval_set IS NOT NULL
-        ORDER BY week_number, day_number, attempt_number DESC
-        """,
-        program_id,
-    )
+    rows = [r for r in await async_fetch_all(
+        conn, final_attempts_sql("week_number, day_number, retrieval_set", "$1"), program_id)
+        if r["outcome"] != "failed" and r["retrieval_set"] is not None]
     source_ids = {item.get("source_id") for r in rows for item in (r["retrieval_set"] or [])
                   if isinstance(item, dict) and item.get("source_id")}
     titles = {}
@@ -38,6 +35,27 @@ async def _sources_by_session(conn, program_id: int) -> dict[str, dict]:
                   if isinstance(item, dict) and item.get("label") and item.get("source_id") in titles}
         out[f"{r['week_number']}-{r['day_number']}"] = labels
     return out
+
+
+_CITATION = re.compile(r"\s*\[((?:C?\d+)(?:\s*,\s*C?\d+)*)\]")
+
+
+def exercise_why(exercise: dict, session_sources: dict | None) -> dict | None:
+    """FEAT-2: an exercise's selection rationale with its `[Cn]` labels taken
+    out, and the sources those labels name — the program page's "Why" line,
+    the same reading the share page does in JS. None when there is no
+    rationale (imported programs, the max test)."""
+    text = (exercise.get("selection_rationale") or "").strip()
+    if not text:
+        return None
+    labels = [f"C{n.strip().lstrip('C')}" for m in _CITATION.finditer(text) for n in m.group(1).split(",")]
+    cited, seen = [], set()
+    for label in labels:
+        src = (session_sources or {}).get(label)
+        if src and src["title"] not in seen:
+            seen.add(src["title"])
+            cited.append(src)
+    return {"why": _CITATION.sub("", text).strip(), "sources": cited}
 
 
 def _num(v):
@@ -95,7 +113,7 @@ async def build_share_data(conn, athlete_id: int, program_ids: list[int]) -> dic
             macro = {"blocks": (m or {}).get("blocks") or []}
         cost = await async_fetch_one(
             conn, "SELECT SUM(estimated_cost_usd) AS cost FROM generation_log WHERE program_id = $1", pid)
-        sources = await _sources_by_session(conn, pid)
+        sources = await sources_by_session(conn, pid)
         sessions = []
         for week in await pq.get_program_weeks(conn, pid):
             for s in week["sessions"]:

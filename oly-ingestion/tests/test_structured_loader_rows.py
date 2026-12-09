@@ -182,15 +182,17 @@ def test_load_json_routes_by_target_table(tmp_path):
 # ── ingestion runs ───────────────────────────────────────────────
 
 def test_run_lifecycle_sql():
-    cur = Cursor(fetches=[(50,), (60, 12), None])
+    cur = Cursor(fetches=[(50,), (60, "failed", 12, {"m": 1}, True), None])
     ld = loader_with(cur)
     assert ld.create_run(3, "f.pdf", "abc", {"model": "m"}) == 50
     ld.update_run_status(50, "started")
     ld.update_run_progress(50, pages_processed=11, last_processed_page=11)
     ld.complete_run(50, {"chunks_loaded": 7, "principles": 2, "ocr_verdicts": {3: "ok"}})
     ld.fail_run(50, "boom", {"traceback": "tb"})
-    assert ld.find_resumable_run("abc") == (60, 12)
-    assert ld.find_resumable_run("abc") is None
+    assert ld.latest_unfinished_run("abc", 30) == {
+        "id": 60, "status": "failed", "last_processed_page": 12, "config_snapshot": {"m": 1}, "stale": True}
+    assert ld.latest_unfinished_run("abc", 30) is None
+    assert ld.latest_unfinished_run(None, 30) is None
     ld.log_chunk(50, 9, 1, "Chapter 1", "prose")
     ld.close()
     complete = cur.sql("SET status = 'completed'")[0][1]
@@ -198,6 +200,7 @@ def test_run_lifecycle_sql():
     assert json.loads(json.dumps(complete[-2].adapted))["ocr_verdicts"] == {"3": "ok"}    # int keys → str
     assert cur.sql("SET status = 'failed'")[0][1][0] == "boom"
     assert cur.sql("SET pages_processed")[0][1] == (11, 11, 50)
+    assert "heartbeat_at" in cur.sql("SET pages_processed")[0][0]                    # BUG-4
     assert cur.sql("INSERT INTO ingestion_chunk_log")[0][1] == (50, 9, 1, "Chapter 1", "prose")
     ld.conn.close.assert_called_once()
 

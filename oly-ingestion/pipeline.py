@@ -31,6 +31,7 @@ from processors.section_processor import (  # noqa: F401 — CHUNK_TYPE_KEYWORDS
     run_quarantine_pass,
 )
 
+from shared.constants import INGEST_STALE_RUN_MINUTES as STALE_RUN_MINUTES
 from shared.exercise_mapping import ACCESSORY_FAMILIES, infer_movement_family
 from shared.llm import (
     FlexUnavailable,
@@ -220,6 +221,48 @@ Respond ONLY with valid JSON, no other text."""
 _TEMPLATE_WINDOW_CHARS = 5000
 _TEMPLATE_WINDOW_OVERLAP = 500
 _TEMPLATE_MAX_EMPTY_WINDOWS = 2   # tolerate prose-only windows between week blocks
+
+# BUG-4: a `started` / `processing` run whose last heartbeat is older than
+# STALE_RUN_MINUTES (shared/constants.py) is resumed. A --batch principle flush
+# polls without a heartbeat, so a second ingest of the same file started during
+# a long flush would take the run over; chunks and principles are idempotent.
+#
+# config_snapshot keys that don't change what a section produces — a run may
+# resume across them. Every other key must match, and a missing `max_pages`
+# means 0 (a failed `--max-pages` test run must not donate its checkpoint to a
+# full run: its section list is a different document).
+RESUME_IGNORED_CONFIG_KEYS: frozenset[str] = frozenset({"batch", "batch_size"})
+
+
+def config_mismatch(stored: dict | None, current: dict) -> list[str]:
+    """The config_snapshot keys whose values differ between a stored run and
+    this one, as `key: old → new`. Keys absent from either side are ignored
+    (older runs recorded fewer), except `max_pages`, which defaults to 0."""
+    stored = dict(stored or {})
+    stored.setdefault("max_pages", 0)
+    return [
+        f"{k}: {stored[k]!r} → {v!r}"
+        for k, v in current.items()
+        if k not in RESUME_IGNORED_CONFIG_KEYS and k in stored and stored[k] != v
+    ]
+
+
+def resume_decision(run: dict | None, config_snapshot: dict) -> tuple[str, str]:
+    """What to do with the newest unfinished run of this file (BUG-4).
+
+    `run` is `{id, status, last_processed_page, config_snapshot, stale}` or None.
+    Returns `(action, reason)`: `resume` it, `abandon` it (a stale or failed run
+    whose config differs — a new run is created), or `new` (no run, or one that
+    another process is still driving, which is left alone)."""
+    if run is None:
+        return "new", ""
+    if run["status"] in ("started", "processing") and not run["stale"]:
+        return "new", (f"run #{run['id']} for this file checkpointed under {STALE_RUN_MINUTES} min ago "
+                       "and may still be running — starting a separate run")
+    diff = config_mismatch(run.get("config_snapshot"), config_snapshot)
+    if diff:
+        return "abandon", f"run #{run['id']} was made with other settings ({'; '.join(diff)})"
+    return "resume", ""
 
 
 def _merge_split_week(weeks: list, repeats: list) -> int:
@@ -438,6 +481,7 @@ class IngestionPipeline:
             "programs": 0,
             "exercises": 0,
             "tables_parsed": 0,
+            "sections_failed": [],     # {index, title, error} per section the loop dropped (BUG-3)
         }
 
         # ── Step 2: Hash the file for change detection / resumability ──
@@ -450,14 +494,19 @@ class IngestionPipeline:
             "batch_size": self.settings.batch_size,
             "validate_chunks": self.settings.validate_chunks,
             "batch": self.batch,
+            # these change the section list or what a section stores, so a run
+            # resumes only under the same values (BUG-4)
+            "max_pages": self.max_pages,
+            "classifier": self.classifier_name,
+            "contextualize": self.contextualize,
         }
 
-        # Check for a resumable failed run
+        # Resume a failed or crashed run of the same file under the same settings
         resume_from = 0
-        resumable = self.structured_loader.find_resumable_run(file_hash)
+        resumable = self._find_resumable_run(file_hash, config_snapshot)
         if resumable:
             run_id, resume_from = resumable
-            logger.info(f"Resuming failed run #{run_id} from section {resume_from}")
+            logger.info(f"Resuming run #{run_id} from section {resume_from}")
             self.structured_loader.update_run_status(run_id, "started")
         else:
             run_id = self.structured_loader.create_run(
@@ -482,8 +531,10 @@ class IngestionPipeline:
                 if source.path.suffix == ".pdf":
                     # OCR heartbeat: pages_processed ticks per group so `ingestion_runs`
                     # shows the run is alive; the section loop overwrites it afterwards.
-                    self.pdf_extractor.heartbeat = lambda done, total: self.structured_loader.update_run_progress(
-                        run_id, pages_processed=done, last_processed_page=0
+                    # last_processed_page stays at resume_from: 0 here made a resumed run that
+                    # crashed again during OCR start over from section 0.
+                    self.pdf_extractor.heartbeat = lambda done, total: self._checkpoint(
+                        run_id, pages_processed=done, last_processed_page=resume_from
                     )
                     pages = self.pdf_extractor.extract(source.path, max_pages=self.max_pages)
                     self.pdf_extractor.heartbeat = None
@@ -513,10 +564,8 @@ class IngestionPipeline:
                 f"from {source.path.name}"
             )
 
-            # Update run with page count
-            self.structured_loader.update_run_progress(
-                run_id, pages_processed=0, last_processed_page=0
-            )
+            # Update run with page count (the checkpoint stays where a resume found it)
+            self._checkpoint(run_id, pages_processed=0, last_processed_page=resume_from)
 
             # ── Step 4: Select chunker profile ────────────────
             chunker = self._select_chunker(source, pages)
@@ -554,61 +603,11 @@ class IngestionPipeline:
                 logger.info(f"Classified {len(all_sections)} sections across {len(pages)} page(s): "
                             + ", ".join(f"{k}={v}" for k, v in sorted(by_type.items(), key=lambda kv: -kv[1])))
 
-            pending_principles: list[tuple[int, str]] = []   # (section index, text) — batch mode
             target = SectionTarget(source_id=source_id, title=source.title, author=source.author,
                                    chunker=chunker, run_id=run_id)
-            def structured(sec, st):
-                return self._process_structured(sec, source, source_id, st)
-
-            route_stage = Stage("3/3 Route sections", logger, f"{len(all_sections) - resume_from} to process")
-            route_stage.__enter__()
-            route_progress = Progress(len(all_sections), logger, label="section", every=1)
-            for i, section in enumerate(all_sections):
-                if i < resume_from:
-                    continue  # already processed in the prior (failed) run — skip (I-M1)
-                if not section.content.strip():
-                    continue
-                route_progress.tick(
-                    i + 1,
-                    f"{section.content_type.value} '{str(section.metadata.get('title', ''))[:40]}' "
-                    f"({len(section.content):,} ch) · chunks={stats['chunks_loaded']} principles={stats['principles']} "
-                    f"programs={stats['programs']}",
-                )
-                try:
-                    stats = self.sections.process(
-                        section, target, stats,
-                        structured=structured,
-                        queue_principles=(lambda text, i=i: pending_principles.append((i, text))) if self.batch else None,
-                    )
-
-                    # Checkpoint after every section (RESUME-1 — every 10 re-paid up
-                    # to 9 sections' extraction / context / embedding on a resume).
-                    # Store the COUNT processed (i + 1), so a resume skips exactly
-                    # the done sections and the pre-loop 0 checkpoint doesn't skip
-                    # section 0 (I-M1). In --batch mode never past a section whose
-                    # principles are still queued: an abort before the flush would
-                    # otherwise skip them on resume.
-                    done = min((idx for idx, _ in pending_principles), default=i + 1)
-                    self.structured_loader.update_run_progress(
-                        run_id, pages_processed=done, last_processed_page=done
-                    )
-
-                except Exception as e:
-                    logger.error(
-                        f"Error processing section '{section.metadata.get('title', 'unknown')}': {e}"
-                    )
-                    self._rollback_connections()
-                    continue
-
-            if pending_principles:
-                stats["principles"] += self._flush_principle_batch(
-                    pending_principles, source, source_id, run_id, resume_from
-                )
-                # every section is done now — an abort in the post-passes resumes past them
-                self.structured_loader.update_run_progress(
-                    run_id, pages_processed=len(all_sections), last_processed_page=len(all_sections)
-                )
-            route_stage.__exit__(None, None, None)
+            with Stage("3/3 Route sections", logger, f"{len(all_sections) - resume_from} to process"):
+                stats = self._route_sections(all_sections, target, stats, source, run_id, resume_from)
+            failed = stats["sections_failed"]
 
             # ── Step 6a: strip principle numbers the text never states (PRIN-AUDIT) ─
             # Checked against the whole document just classified, so rules from
@@ -621,19 +620,130 @@ class IngestionPipeline:
             if self.quarantine and stats.get("chunks_loaded", 0):
                 stats["chunks_quarantined_jev"] = self._quarantine_source(source_id)
 
-            # ── Step 7: Mark complete ──────────────────────────
+            # ── Step 7: Mark complete — or failed, so the next run retries ─
+            # A dropped section used to leave the run `completed` with nothing
+            # in `result` to say so, and later checkpoints skipped it for good
+            # (BUG-3). The checkpoint never passed the first failed section, so
+            # marking the run failed makes the next run of this file resume there.
+            if failed:
+                first = min(f["index"] for f in failed)
+                logger.error(
+                    f"{len(failed)} of {len(all_sections)} section(s) failed — run #{run_id} marked failed; "
+                    f"the next run of this file resumes at section {first}: "
+                    + "; ".join(f"#{f['index']} '{f['title'][:40]}': {f['error'][:120]}" for f in failed)
+                )
+                self.structured_loader.fail_run(
+                    run_id,
+                    error_message=f"{len(failed)} section(s) failed; resume at section {first}",
+                    error_details={"sections_failed": failed, "result": stats},
+                )
+                return stats
             self.structured_loader.complete_run(run_id, stats)
             logger.info(f"Ingestion complete in {fmt_duration(time.perf_counter() - run_started)}: {stats}")
             return stats
 
-        except (Exception, FlexUnavailable) as e:     # FlexUnavailable is a BaseException — stop, resumable
+        # FlexUnavailable and KeyboardInterrupt are BaseExceptions: stop, and leave
+        # the run failed so the next run resumes from its checkpoint (BUG-4 —
+        # a Ctrl-C used to leave it `processing`, which nothing resumed).
+        except (Exception, FlexUnavailable, KeyboardInterrupt) as e:
             import traceback
+            # a SQL error leaves the connection in an aborted transaction, and
+            # fail_run would then raise over the original error
+            self._rollback_connections()
             self.structured_loader.fail_run(
                 run_id,
-                error_message=str(e),
+                error_message=str(e) or type(e).__name__,
                 error_details={"traceback": traceback.format_exc()},
             )
             raise
+
+    def _route_sections(self, all_sections: list, target: SectionTarget, stats: dict, source,
+                        run_id: int, resume_from: int) -> dict:
+        """Route every section from `resume_from` on through the SectionProcessor
+        and checkpoint after each. A section that raises is rolled back, recorded
+        in `stats["sections_failed"]` and skipped; the checkpoint never moves past
+        the first failed section, so a resume retries it (BUG-3). FlexUnavailable
+        and KeyboardInterrupt are not Exceptions and stop the loop."""
+        source_id = target.source_id
+        failed: list[dict] = stats["sections_failed"]
+        pending_principles: list[tuple[int, str]] = []   # (section index, text) — batch mode
+
+        def structured(sec, st):
+            return self._process_structured(sec, source, source_id, st)
+
+        def checkpoint_limit(default: int) -> int:
+            # never past a section whose principles are still queued (--batch) or
+            # that failed: a resume must reach both again
+            held = [idx for idx, _ in pending_principles] + [f["index"] for f in failed]
+            return min(held, default=default)
+
+        route_progress = Progress(len(all_sections), logger, label="section", every=1)
+        for i, section in enumerate(all_sections):
+            if i < resume_from:
+                continue  # already processed in the prior (failed) run — skip (I-M1)
+            if not section.content.strip():
+                continue
+            title = str(section.metadata.get("title", "") or "")
+            route_progress.tick(
+                i + 1,
+                f"{section.content_type.value} '{title[:40]}' "
+                f"({len(section.content):,} ch) · chunks={stats['chunks_loaded']} principles={stats['principles']} "
+                f"programs={stats['programs']}",
+            )
+            try:
+                stats = self.sections.process(
+                    section, target, stats,
+                    structured=structured,
+                    queue_principles=(lambda text, i=i: pending_principles.append((i, text))) if self.batch else None,
+                )
+            except Exception as e:
+                logger.error(f"Error processing section {i} '{title or 'unknown'}': {e}")
+                self._rollback_connections()
+                failed.append({"index": i, "title": title, "error": f"{type(e).__name__}: {e}"})
+                continue
+            # Checkpoint after every section (RESUME-1 — every 10 re-paid up to 9
+            # sections' extraction / context / embedding on a resume). Store the
+            # COUNT processed (i + 1), so a resume skips exactly the done sections
+            # and the pre-loop 0 checkpoint doesn't skip section 0 (I-M1).
+            done = checkpoint_limit(i + 1)
+            self._checkpoint(run_id, pages_processed=done, last_processed_page=done)
+
+        if pending_principles:
+            stats["principles"] += self._flush_principle_batch(
+                pending_principles, source, source_id, run_id, resume_from
+            )
+            pending_principles.clear()
+            # every queued section is done now — an abort in the post-passes
+            # resumes past them (but not past a failed section)
+            done = checkpoint_limit(len(all_sections))
+            self._checkpoint(run_id, pages_processed=done, last_processed_page=done)
+        return stats
+
+    def _checkpoint(self, run_id: int, *, pages_processed: int, last_processed_page: int) -> None:
+        """Record progress; the loader stamps the heartbeat that tells a crashed
+        `processing` run from a live one (BUG-4)."""
+        self.structured_loader.update_run_progress(
+            run_id, pages_processed=pages_processed, last_processed_page=last_processed_page
+        )
+
+    def _find_resumable_run(self, file_hash: str | None, config_snapshot: dict) -> tuple[int, int] | None:
+        """(run_id, sections already done) for the newest unfinished run of this
+        file that may be resumed, else None (BUG-4). Takes a failed run or a
+        stale `started` / `processing` one (a crash or kill that never reached
+        `fail_run`), and refuses a run made under another config_snapshot
+        (`resume_decision`). An abandoned stale run is marked failed so it stops
+        looking live."""
+        run = self.structured_loader.latest_unfinished_run(file_hash, STALE_RUN_MINUTES)
+        action, reason = resume_decision(run, config_snapshot)
+        if action == "resume" and run is not None:
+            how = "failed" if run["status"] == "failed" else f"stale {run['status']}"
+            logger.info(f"  Found resumable {how} run #{run['id']} — {run['last_processed_page'] or 0} section(s) already done")
+            return run["id"], run["last_processed_page"] or 0
+        if reason:
+            logger.warning(f"  Not resuming: {reason}")
+        if action == "abandon" and run is not None and run["status"] != "failed":
+            self.structured_loader.fail_run(run["id"], error_message="abandoned: " + reason)
+        return None
 
     def _process_structured(self, section, source, source_id: int, stats: dict) -> bool:
         """The book path's structured loaders for PROGRAM_TEMPLATE / TABLE /
@@ -648,14 +758,10 @@ class IngestionPipeline:
                     stats["programs"] += 1
                 return True
             case ContentType.TABLE:
-                rows = self._parse_table(section, source_id)
-                if rows:
-                    stats["tables_parsed"] += rows
-                    return True
-                # The classifier doesn't populate structured_data, so most
-                # TABLE sections parse to 0 rows — chunk as prose instead of
-                # dropping the content entirely (I-M2).
-                logger.info("TABLE section had no pre-parsed rows — chunking as prose")
+                # Tables are chunked as prose (REFAC-4). The classifier never
+                # pre-parses rows, and nothing in the agent reads
+                # percentage_schemes; JSON seed files still load structured
+                # rows through StructuredLoader.load_json.
                 return False
             case ContentType.EXERCISE_DESCRIPTION:
                 exercise = self._parse_exercise(section, source_id)
@@ -805,23 +911,6 @@ class IngestionPipeline:
             "program_structure": program_structure or {},
         }
 
-    def _parse_table(self, section, source_id) -> int:
-        """Route parsed table data to the appropriate structured table."""
-        target = section.metadata.get("target_table", "percentage_schemes")
-        rows = section.structured_data or []
-        if not rows:
-            return 0
-
-        if target == "percentage_schemes":
-            self.structured_loader.load_percentage_schemes(rows, source_id)
-        elif target == "prilepin_chart":
-            self.structured_loader.load_prilepin_rows(rows)
-        else:
-            logger.warning(f"Unknown target table for parsed table: {target}")
-            return 0
-
-        return len(rows)
-
     def _parse_exercise(self, section, source_id) -> dict:
         """Parse exercise description into taxonomy entry using heuristics.
 
@@ -965,3 +1054,5 @@ if __name__ == "__main__":
     )
     result = pipeline.ingest(doc)
     print(f"\nIngestion result: {result}")
+    if result.get("sections_failed"):
+        raise SystemExit(1)        # the run is marked failed; re-run the same command to resume

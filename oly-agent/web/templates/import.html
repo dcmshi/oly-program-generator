@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% block title %}Import a program — Oly Agent{% endblock %}
+
+{% block content %}
+<div class="max-w-2xl mx-auto space-y-6">
+
+  <div>
+    <h1 class="text-xl font-semibold text-ink">Import a program</h1>
+    <p class="text-sm text-ink-muted mt-1">Bring in a coach's program: a spreadsheet exported as CSV, or a document
+      saved as Markdown or plain text. You'll see what was read before anything is saved.</p>
+  </div>
+
+  {% if error %}
+  <div class="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm text-red-700">{{ error }}</div>
+  {% endif %}
+
+  {% if not preview %}
+  <form method="post" action="/import/preview" enctype="multipart/form-data"
+        class="bg-paper rounded-xl border border-line shadow-sm p-6 space-y-4">
+    <div>
+      <label for="file" class="block text-sm font-medium text-ink mb-1">Program file</label>
+      <input id="file" name="file" type="file" accept=".csv,.md,.markdown,.txt" required
+             class="block w-full text-sm text-ink-sec file:mr-3 file:px-3 file:py-1.5 file:rounded-lg file:border-0 file:bg-paper-200 file:text-ink">
+      <p class="text-xs text-ink-muted mt-1">.csv, .md or .txt, up to {{ max_kb }} KB.
+        A CSV is read as week headers ("Week N - …"), day rows, then exercise rows of % and reps;
+        a document as "Week N" / "Day N" headers with one exercise per line ("Power Snatch 60% 3x2").</p>
+    </div>
+    <button type="submit" class="px-4 py-2 bg-navy text-white text-sm font-medium rounded-lg hover:bg-navy-700">
+      Read the file
+    </button>
+  </form>
+  {% else %}
+  <form method="post" action="/import" class="bg-paper rounded-xl border border-line shadow-sm p-6 space-y-4">
+    <div>
+      <h2 class="font-semibold text-ink">{{ filename }}</h2>
+      <p class="text-sm text-ink-sec mt-1">{{ preview.weeks }} week{{ 's' if preview.weeks != 1 }},
+        {{ preview.sessions }} session{{ 's' if preview.sessions != 1 }} (up to {{ preview.sessions_per_week }} a week),
+        {{ preview.rows }} exercise rows.</p>
+      {% if preview.unmapped %}
+      <p class="text-xs text-ink-muted mt-2">Not in the exercise catalogue — kept under the sheet's name, with no
+        catalogue link ({{ preview.unmapped | length }}): {{ preview.unmapped | join(', ') }}</p>
+      {% endif %}
+    </div>
+
+    <input type="hidden" name="text" value="{{ text }}">
+    <input type="hidden" name="filename" value="{{ filename }}">
+
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+      <div>
+        <label for="name" class="block text-sm font-medium text-ink mb-1">Program name</label>
+        <input id="name" name="name" type="text" maxlength="200" required value="{{ preview.default_name }}"
+               class="w-full border border-line-dark rounded-lg px-3 py-1.5 bg-paper text-sm">
+      </div>
+      <div>
+        <label for="phase" class="block text-sm font-medium text-ink mb-1">Phase</label>
+        <select id="phase" name="phase" class="w-full border border-line-dark rounded-lg px-3 py-1.5 bg-paper text-sm">
+          {% for p in phases %}<option value="{{ p }}" {% if p == phase %}selected{% endif %}>{{ p | option_label }}</option>{% endfor %}
+        </select>
+      </div>
+    </div>
+
+    <fieldset class="space-y-2">
+      <legend class="text-sm font-medium text-ink mb-1">Import as</legend>
+      <label class="flex items-start gap-2 text-sm">
+        <input type="radio" name="mode" value="train" checked class="mt-1">
+        <span>A program to train <span class="block text-xs text-ink-muted">Saved as a draft — activate it from its page.</span></span>
+      </label>
+      {% if preview.kind == 'csv' %}
+      <label class="flex items-start gap-2 text-sm">
+        <input type="radio" name="mode" value="history" class="mt-1">
+        <span>Training already done <span class="block text-xs text-ink-muted">Saved as completed, with a log per
+          session (every set as written, made), ending a week ago — so the next generated program builds on it.</span></span>
+      </label>
+      {% endif %}
+    </fieldset>
+
+    {% if preview.previous %}
+    <label class="flex items-start gap-2 text-sm bg-paper-100 border border-line rounded-lg p-3">
+      <input type="checkbox" name="replace" value="true" class="mt-1">
+      <span>This file was imported before (program {{ preview.previous | join(', ') }}). Replace it — the earlier
+        import is deleted.</span>
+    </label>
+    {% endif %}
+
+    <div class="flex flex-wrap items-center gap-3">
+      <button type="submit" class="px-4 py-2 bg-navy text-white text-sm font-medium rounded-lg hover:bg-navy-700">
+        Import
+      </button>
+      <a href="/import" class="text-sm text-ink-muted hover:underline">Choose another file</a>
+    </div>
+  </form>
+  {% endif %}
+</div>
+{% endblock %}

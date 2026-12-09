@@ -87,6 +87,13 @@ AGENT_TESTS := \
 	tests/test_generate_utils.py \
 	tests/test_assess.py \
 	tests/test_plan.py \
+	tests/test_redose.py \
+	tests/test_units.py \
+	tests/test_competition_day.py \
+	tests/test_coach_labels.py \
+	tests/test_program_import.py \
+	tests/test_audit_repair.py \
+	tests/test_session_regen.py \
 	tests/test_retrieve.py \
 	tests/test_explain.py \
 	tests/test_program_audit.py \

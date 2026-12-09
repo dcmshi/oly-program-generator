@@ -148,6 +148,29 @@ def test_explain_calls_llm_with_correct_model():
     call_kwargs = mock_client.messages.create.call_args[1]
     assert call_kwargs["model"] == "claude-sonnet-4-6"
 
+def test_explain_makes_no_call_past_the_deadline_and_bounds_one_near_it():
+    """BUG-7: EXPLAIN ran past the job timeout. Past the deadline it sends
+    nothing and returns the failure note (a stopped-run marker); near it the
+    call is sent once with the time left as its timeout."""
+    import time as _time
+
+    mock_client = MagicMock()
+    rationale, in_tok, out_tok, cost = explain(_ctx(), _plan(), _sessions(), mock_client, _FakeSettings(),
+                                               deadline=_time.monotonic() - 1)
+    assert rationale.startswith("[Rationale generation failed") and "deadline" in rationale
+    assert (in_tok, out_tok, cost) == (0, 0, 0.0)
+    mock_client.messages.create.assert_not_called()
+
+    mock_response = MagicMock(stop_reason="end_turn")
+    mock_response.content = [MagicMock(text="Rationale.")]
+    mock_response.usage = MagicMock(input_tokens=50, output_tokens=30)
+    mock_client.messages.create.return_value = mock_response
+    rationale, *_ = explain(_ctx(), _plan(), _sessions(), mock_client, _FakeSettings(),
+                            deadline=_time.monotonic() + 20)
+    assert rationale == "Rationale."
+    assert 0 < mock_client.messages.create.call_args.kwargs["timeout"] <= 20
+
+
 def test_explain_returns_error_string_on_llm_failure():
     mock_client = MagicMock()
     mock_client.messages.create.side_effect = RuntimeError("API down")
@@ -205,11 +228,12 @@ def test_explain_surfaces_a_refusal_as_the_error_string():
     mock_response = MagicMock()
     mock_response.content = []
     mock_response.stop_reason = "refusal"
+    mock_response.usage = MagicMock(input_tokens=12, output_tokens=3)
     mock_client.messages.create.return_value = mock_response
 
-    rationale, in_tok, out_tok, _cost = explain(_ctx(), _plan(), _sessions(), mock_client, _FakeSettings())
+    rationale, in_tok, out_tok, cost = explain(_ctx(), _plan(), _sessions(), mock_client, _FakeSettings())
     assert rationale.startswith("[Rationale generation failed:") and "refusal" in rationale
-    assert (in_tok, out_tok) == (0, 0)
+    assert (in_tok, out_tok) == (12, 3) and cost > 0    # a refusal is still billed (FIX-4)
 
 
 # ── MODEL-1: a rationale truncated at max_tokens is retried with a bigger budget
@@ -229,7 +253,8 @@ def test_explain_retries_with_a_bigger_budget_when_truncated():
     mock_client = MagicMock()
     mock_client.messages.create.side_effect = [truncated, ok]
     rationale, in_tok, out_tok, _cost = explain(_ctx(), _plan(), _sessions(), mock_client, _FakeSettings())
-    assert rationale == "Full rationale." and out_tok == 400
+    assert rationale == "Full rationale."
+    assert (in_tok, out_tok) == (20, 1424)               # the truncated attempt was paid too (FIX-4)
     assert [c.kwargs["max_tokens"] for c in mock_client.messages.create.call_args_list] == [2048, 4096]
 
 

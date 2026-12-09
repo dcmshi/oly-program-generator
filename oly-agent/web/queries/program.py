@@ -2,6 +2,7 @@
 """DB queries for the program view."""
 
 import sys
+from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -65,6 +66,65 @@ def is_resumable(program) -> bool:
     rationale = (program.get("rationale") or "").lstrip()
     return (not rationale or rationale.startswith(_STOPPED_RATIONALE_MARKERS)
             or _RATIONALE_FAILED_NOTE in rationale)
+
+
+def stopped_reason(program) -> str | None:
+    """Why a resumable draft stopped, for the generate page (UX-2): its
+    rationale's first heading ("Generation Aborted — Cost Limit"), or a generic
+    line when the run raised before writing one. None when it isn't resumable."""
+    if not is_resumable(program):
+        return None
+    first = next((ln.strip() for ln in (program.get("rationale") or "").splitlines() if ln.strip()), "")
+    if first.startswith("#"):
+        return first.lstrip("#").strip()
+    if first.startswith(_RATIONALE_FAILED_NOTE):
+        return "The rationale could not be written"
+    return "Generation stopped before the end"
+
+
+async def generation_progress(conn, athlete_id: int, within_minutes: int) -> dict | None:
+    """What a running generation has saved so far (UX-1): the athlete's draft
+    created or reopened in the last `within_minutes` — a new run inserts it at
+    PLAN, a resume bumps updated_at — with its sessions saved with exercises,
+    the planned count and the logged spend. None before the draft exists."""
+    from web.async_db import async_fetch_one
+    return await async_fetch_one(
+        conn,
+        """
+        SELECT gp.id AS program_id,
+               gp.duration_weeks * gp.sessions_per_week AS planned,
+               (SELECT COUNT(DISTINCT ps.id) FROM program_sessions ps
+                  JOIN session_exercises se ON se.session_id = ps.id
+                 WHERE ps.program_id = gp.id) AS saved,
+               (SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM generation_log gl
+                 WHERE gl.program_id = gp.id) AS spent
+        FROM generated_programs gp
+        WHERE gp.athlete_id = $1 AND gp.status = 'draft'
+          AND GREATEST(gp.created_at, COALESCE(gp.updated_at, gp.created_at))
+              > NOW() - make_interval(mins => $2)
+        ORDER BY GREATEST(gp.created_at, COALESCE(gp.updated_at, gp.created_at)) DESC
+        LIMIT 1
+        """,
+        athlete_id, within_minutes,
+    )
+
+
+async def latest_stopped_draft(conn, athlete_id: int, within_minutes: int) -> dict | None:
+    """The athlete's newest draft created in the last `within_minutes` that a
+    failed job left resumable (UX-2), else None."""
+    from web.async_db import async_fetch_all
+    rows = await async_fetch_all(
+        conn,
+        """
+        SELECT * FROM generated_programs
+        WHERE athlete_id = $1 AND status = 'draft'
+          AND created_at > NOW() - make_interval(mins => $2)
+        ORDER BY created_at DESC
+        LIMIT 3
+        """,
+        athlete_id, within_minutes,
+    )
+    return next((r for r in rows if is_resumable(r)), None)
 
 
 async def get_program(conn, program_id: int) -> dict | None:
@@ -181,7 +241,7 @@ async def get_program_weeks(conn, program_id: int) -> list[dict]:
         exercises = await async_fetch_all(
             conn,
             """
-            SELECT session_id, exercise_order, exercise_name, sets, reps,
+            SELECT id, session_id, exercise_order, exercise_name, sets, reps,
                    intensity_pct, intensity_reference, absolute_weight_kg,
                    rest_seconds, rpe_target, selection_rationale, complex_id, notes
             FROM session_exercises
@@ -430,13 +490,15 @@ async def upsert_athlete_max(
     return is_pr, prev_kg
 
 
-async def activate_program(conn, program_id: int, athlete_id: int):
+async def activate_program(conn, program_id: int, athlete_id: int, start_date: date):
     """Supersede the athlete's active program, then activate this one — only
     if it is a draft: defense-in-depth behind the router's 409 so a concurrent
     transition can't flip a non-draft program to active (audit5 web-L1). One
-    SQL text with import_program_md.activate (CLEAN-3)."""
+    SQL text with import_program_md.activate (CLEAN-3). `start_date` is the
+    athlete's local today: week 1 starts on activation, not on the day the
+    draft was generated (BUG-13)."""
     from web.async_db import async_execute
 
     from shared.program_sql import ACTIVATE_DRAFT, SUPERSEDE_OTHER_ACTIVE
     await async_execute(conn, SUPERSEDE_OTHER_ACTIVE, athlete_id, program_id)
-    await async_execute(conn, ACTIVATE_DRAFT, athlete_id, program_id)
+    await async_execute(conn, ACTIVATE_DRAFT, athlete_id, program_id, start_date)

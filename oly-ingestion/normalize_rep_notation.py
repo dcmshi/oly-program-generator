@@ -52,7 +52,7 @@ def rewrite(content: str, raw: str) -> tuple[str, str] | None:
 
 
 def run(apply: bool) -> int:
-    from loaders.vector_loader import VectorLoader
+    from loaders.vector_loader import VectorLoader, cap_embedding_inputs
 
     settings = Settings()
     loader = VectorLoader(settings)
@@ -81,7 +81,8 @@ def run(apply: bool) -> int:
     if clash:
         raise SystemExit(f"new text already stored as another chunk: {clash} — not rewriting")
 
-    vectors = loader._embed_batch([new_content for *_x, new_content, _r in changes])
+    # capped at EMBED_MAX_TOKENS like load_chunks (BUG-21)
+    vectors = loader._embed_batch(cap_embedding_inputs([new_content for *_x, new_content, _r in changes]))
     BACKUP.parent.mkdir(parents=True, exist_ok=True)
     with BACKUP.open("a", encoding="utf-8") as f:
         for chunk_id, content, raw, *_ in changes:

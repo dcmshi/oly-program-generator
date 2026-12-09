@@ -108,7 +108,7 @@ class ProgramPlan:
 class RetrievalContext:
     """All knowledge gathered before generation. Output of RETRIEVE step."""
     fault_exercises: dict[str, list[dict]]      # movement family ("snatch"/"clean") -> matching exercises from DB
-    template_references: list[dict]             # similar program_templates rows
+    template_references: list[dict]             # the athlete's similar completed programs, template-shaped (FIX-5)
     programming_rationale: list[dict]           # knowledge_chunks (periodization/rationale)
     fault_correction_chunks: list[dict]         # knowledge_chunks (fault_correction)
     available_substitutions: dict[str, list]    # exercise_name -> substitute exercises

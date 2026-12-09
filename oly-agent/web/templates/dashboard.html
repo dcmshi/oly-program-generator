@@ -24,7 +24,11 @@
         <span class="text-xs px-2 py-0.5 rounded-full font-medium {{ program.status | status_color }}">
           {{ program.status }}
         </span>
+        {% if not draft %}
         <span class="text-ink-muted text-sm">Week {{ current_week }} of {{ program.duration_weeks }}</span>
+        {% else %}
+        <span class="text-ink-muted text-sm">{{ program.duration_weeks }} weeks · {{ program.sessions_per_week }} days/wk</span>
+        {% endif %}
       </div>
       {% if program.status == 'draft' %}
       {# QA-1: a draft isn't the athlete's running program yet #}
@@ -33,6 +37,21 @@
     </div>
     <a href="/program/{{ program.id }}" class="text-sm text-blue-600 hover:underline">View full program →</a>
   </div>
+
+  {% if draft %}
+  {# UX-15: a draft has no current week, adherence or sessions to log yet #}
+  <div class="mb-6 bg-paper border border-line rounded-xl p-4 shadow-sm">
+    <p class="text-sm font-semibold">{{ draft.saved }} of {{ draft.planned }} sessions generated</p>
+    {% if draft.reason %}
+    <p class="text-sm text-amber-800 mt-1">Generation stopped before the end: {{ draft.reason }}.
+      Resume it from the program page before activating.</p>
+    {% else %}
+    <p class="text-sm text-ink-muted mt-1">Nothing is scheduled until it is activated.</p>
+    {% endif %}
+    <a href="/program/{{ program.id }}" class="inline-block mt-3 bg-navy text-white text-sm px-4 py-2 rounded-lg hover:bg-navy-700">
+      Review draft →</a>
+  </div>
+  {% else %}
 
   <!-- Warnings -->
   {% if warnings %}
@@ -59,6 +78,29 @@
   </div>
   {% endif %}
 
+  {% if next_session %}
+  {# UX-4: the next session to train, with what's in it, one tap from home #}
+  <div class="mb-6 bg-paper border border-line rounded-xl p-4 shadow-sm">
+    <div class="flex items-start justify-between gap-3 mb-3">
+      <div>
+        <p class="text-xs text-ink-faint uppercase tracking-wide">Next session · Week {{ next_session.week_number }} · Day {{ next_session.day_number }}</p>
+        <p class="font-semibold text-base">{{ next_session.session_label }}</p>
+      </div>
+      <a href="/log/{{ next_session.id }}" class="shrink-0 bg-navy text-white text-sm px-4 py-2 rounded-lg hover:bg-navy-700">Log it</a>
+    </div>
+    {% if next_session.exercises %}
+    <ul class="text-sm divide-y divide-line-light">
+      {% for ex in next_session.exercises %}
+      <li class="flex items-baseline justify-between gap-3 py-1.5">
+        <span>{{ ex.exercise_name }}</span>
+        <span class="text-ink-sec whitespace-nowrap">{{ ex | prescription }}{% if ex.absolute_weight_kg %} · {{ ex.absolute_weight_kg | fmt_weight }}{% endif %}</span>
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </div>
+  {% endif %}
+
   <!-- This week's sessions -->
   <h2 class="text-lg font-semibold mb-3">Week {{ current_week }} Sessions</h2>
   <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -69,7 +111,11 @@
         <div>
           <p class="text-xs text-ink-faint uppercase tracking-wide">Day {{ s.day_number }}</p>
           <p class="font-semibold text-base">{{ s.session_label }}</p>
-          <p class="text-xs text-ink-muted mt-0.5">~{{ s.estimated_duration_minutes }} min · {{ s.focus_area }}</p>
+          {# UX-8: no "· None" when a session has no focus area #}
+          {% set meta = [] %}
+          {% if s.estimated_duration_minutes %}{% set meta = meta + ['~' ~ s.estimated_duration_minutes ~ ' min'] %}{% endif %}
+          {% if s.focus_area %}{% set meta = meta + [s.focus_area] %}{% endif %}
+          {% if meta %}<p class="text-xs text-ink-muted mt-0.5">{{ meta | join(' · ') }}</p>{% endif %}
         </div>
         {% if s.log_id %}
           <span class="text-xs bg-green-100 text-green-800 px-2 py-1 rounded-full font-medium">
@@ -88,6 +134,7 @@
   {% if sessions | length == 0 %}
   <p class="text-ink-faint text-sm">No sessions scheduled for this week.</p>
   {% endif %}
+  {% endif %}{# draft #}
 
 {% endif %}
 

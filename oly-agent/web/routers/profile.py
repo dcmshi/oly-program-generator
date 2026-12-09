@@ -17,8 +17,16 @@ from web.auth import (
 )
 from web.deps import get_db, limiter
 from web.formparse import text_fields
-from web.options import parse_list_text
+from web.options import (
+    EQUIPMENT_OPTIONS,
+    FAULT_OPTIONS,
+    STRENGTH_LIMITER_OPTIONS,
+    athlete_field_errors,
+    keep_known,
+    parse_list_text,
+)
 from web.queries import profile as q
+from web.units import unit_prefs
 
 from shared.constants import DELOAD_EVERY_WEEKS_OPTIONS, TRAINING_PREFERENCE_DEFAULTS, TRAINING_PREFERENCE_OPTIONS
 
@@ -71,9 +79,11 @@ async def update_profile(
     # Collect checkbox lists
     form = await request.form()
     fields = text_fields(form)
-    available_equipment = form.getlist("available_equipment")
-    technical_faults = form.getlist("technical_faults")
-    strength_limiters = form.getlist("strength_limiters")
+    # Filtered against the canonical vocabularies like setup: an unknown fault
+    # slug silently stopped matching retrieval (BUG-22)
+    available_equipment = keep_known(form.getlist("available_equipment"), EQUIPMENT_OPTIONS)
+    technical_faults = keep_known(form.getlist("technical_faults"), FAULT_OPTIONS)
+    strength_limiters = keep_known(form.getlist("strength_limiters"), STRENGTH_LIMITER_OPTIONS)
     deload_raw = fields.get("pref_deload_every_weeks", "")
 
     data = {
@@ -104,6 +114,11 @@ async def update_profile(
                for k, opts in TRAINING_PREFERENCE_OPTIONS.items()},
             "deload_every_weeks": (int(deload_raw)
                                    if deload_raw.isdigit() and int(deload_raw) in DELOAD_EVERY_WEEKS_OPTIONS else None),
+            # UX-5: display only (web/units.py); the planner reads the four keys above
+            **dict(zip(("display_unit", "bar_kg"), unit_prefs({
+                "display_unit": fields.get("pref_display_unit"),
+                "bar_kg": int(b) if (b := str(fields.get("pref_bar_kg") or "")).isdigit() else None,
+            }), strict=True)),
         },
     }
 
@@ -120,6 +135,8 @@ async def update_profile(
         error = "Please select a valid training level."
     elif (biological_sex or "") not in _VALID_SEX:
         error = "Please select a valid biological sex."
+    elif field_errors := athlete_field_errors(data):
+        error = field_errors[0]           # shared with setup (BUG-22)
     else:
         # shared with setup (web/options.py) — WEB-L1
         from web.options import timezone_error
@@ -151,6 +168,10 @@ async def update_profile(
 
     # Refresh the name the nav shows — the coached athlete's while coaching (COACH-2)
     request.session[ACTING_NAME_KEY if request.session.get(ACTING_ID_KEY) else "athlete_name"] = data["name"]
+    if not request.session.get(ACTING_ID_KEY):
+        # UX-5: the viewer's own units — a coach editing an athlete keeps theirs
+        request.session["unit"] = data["prefs"]["display_unit"]
+        request.session["bar_kg"] = data["prefs"]["bar_kg"]
     logger.info(f"Profile updated: athlete_id={athlete_id}")
     return RedirectResponse("/profile?success=profile", status_code=303)
 

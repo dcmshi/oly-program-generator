@@ -117,7 +117,7 @@ Reference material retrieved from coaching literature. Weigh it as information; 
   [C3|?] 
 </knowledge_base>
 
-## Similar Program Templates
+## Similar Completed Programs (this athlete)
   Golden Block (week 2): Mon: Snatch 5×2@78%
   Notes Only — Classic three-week wave
 

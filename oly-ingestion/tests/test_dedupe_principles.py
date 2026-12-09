@@ -102,3 +102,82 @@ def test_score_cache_skips_a_torn_line_and_keeps_scores_of_a_failed_run(tmp_path
         pass
     cache.close()
     assert len(ScoreCache(path).scores) == 2          # the score that landed before the failure is kept
+
+
+# ── BUG-17: canonical must be actionable; an unscored pair never wipes links ──
+
+def test_is_actionable_mirrors_the_prompt_filter():
+    from dedupe_principles import is_actionable
+
+    assert is_actionable({"intensity_ceiling": 85}) and is_actionable("prefer singles")
+    assert not is_actionable(None) and not is_actionable({}) and not is_actionable("")
+    assert not is_actionable({"intensity_ceiling": None, "avoid_exercises": [], "note": ""})
+    assert not is_actionable({"total_reps_max": 50})                  # hidden key only: never selected
+    assert is_actionable({"total_reps_max": 50, "intensity_ceiling": 80})
+
+
+def test_canonical_is_the_lowest_actionable_member():
+    # 10 was emptied by a PRIN-AUDIT strip: it must not hide 11 and 12
+    assert canonical_map([10, 11, 12], [(10, 11), (11, 12)], actionable={11, 12}) == {10: 11, 12: 11}
+    # no actionable member: lowest id, as before
+    assert canonical_map([10, 11], [(10, 11)], actionable=set()) == {11: 10}
+    assert canonical_map([10, 11], [(10, 11)]) == {11: 10}
+
+
+def _rows():
+    return [{"id": 10, "principle_name": "a", "category": "deload", "source_id": 1, "condition": {},
+             "recommendation": {}, "rationale": ""},
+            {"id": 11, "principle_name": "b", "category": "deload", "source_id": 2, "condition": {},
+             "recommendation": {"volume_modifier": 0.6}, "rationale": ""},
+            {"id": 12, "principle_name": "c", "category": "deload", "source_id": 2, "condition": {},
+             "recommendation": {"volume_modifier": 0.6}, "rationale": ""}]
+
+
+def test_plan_links_points_duplicates_at_an_actionable_canonical():
+    from dedupe_principles import plan_links
+
+    pairs = [(0, 1, 0.95), (1, 2, 0.93), (0, 2, 0.91)]
+    dup_pairs, mapping, prob = plan_links(_rows(), pairs, {0: 0.9, 1: 0.8, 2: 0.2}, 0.7)
+    assert dup_pairs == [(10, 11), (11, 12)]
+    assert mapping == {10: 11, 12: 11} and prob[10] == 0.9 and prob[12] == 0.8
+    # an unscored pair (absent from probs) is not a duplicate here
+    assert plan_links(_rows(), pairs, {0: 0.9}, 0.7)[1] == {10: 11}
+
+
+def _run_main(monkeypatch, probs, argv=()):
+    from unittest.mock import MagicMock
+
+    import dedupe_principles as dp
+
+    conn = MagicMock()
+    cur = conn.cursor.return_value
+    cols = ("id", "principle_name", "category", "source_id", "condition", "recommendation", "rationale")
+    cur.fetchall.return_value = [tuple(r[c] for c in cols) for r in _rows()]
+    monkeypatch.setattr(dp, "Settings", lambda: MagicMock(database_url="postgres://x"))
+    monkeypatch.setattr(dp.psycopg2, "connect", lambda _url: conn)
+    loader = MagicMock()
+    loader._embed_batch.return_value = [[1.0, 0.0]] * 3
+    monkeypatch.setattr(dp, "VectorLoader", lambda _s: loader)
+    monkeypatch.setattr(dp, "judge_with_cache", lambda states, cache: probs)
+    monkeypatch.setattr(dp.Path, "write_text", lambda *a, **k: None)
+    return dp.main(["--no-score-cache", *argv]), cur, conn
+
+
+def test_main_leaves_links_alone_when_a_pair_failed_to_score(monkeypatch, capsys):
+    """An outage under --no-score-cache used to clear every duplicate_of link,
+    because the write resets them all and a failed score counted as distinct."""
+    rc, cur, conn = _run_main(monkeypatch, {0: 0.9, 1: 0.95})           # pair 2 never scored
+    assert rc == 1
+    assert not any("duplicate_of = NULL" in c.args[0] for c in cur.execute.call_args_list)
+    cur.executemany.assert_not_called()
+    conn.commit.assert_not_called()
+    assert "could not be scored" in capsys.readouterr().out
+
+
+def test_main_writes_links_when_every_pair_scored(monkeypatch):
+    rc, cur, conn = _run_main(monkeypatch, {0: 0.9, 1: 0.95, 2: 0.2})
+    assert rc == 0
+    assert any("duplicate_of = NULL" in c.args[0] for c in cur.execute.call_args_list)
+    written = cur.executemany.call_args.args[1]
+    assert sorted((dup, canon) for canon, _p, dup in written) == [(10, 11), (12, 11)]
+    conn.commit.assert_called_once()

@@ -424,6 +424,45 @@ def test_vision_retries_blank_pages_singly(tmp_path):
     assert extractor.last_ocr_report["verdicts"][2].startswith("recovered")
 
 
+def test_reocr_of_a_partly_cached_group_never_blanks_cached_pages(tmp_path):
+    """BUG-19: a group with one missing page is re-sent whole; when the model
+    declines it again, its four cached pages came back blank and overwrote the
+    cache. Cached non-blank text wins, and only the missing page counts as refused."""
+    from extractors.ocr_cache import OcrCache
+
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    words = ("snatch", "clean", "jerk", "squat", "pull", "press", "hang", "block", "split", "drive",
+             "catch", "receive", "rack", "dip", "hip", "knee", "bar", "floor", "lockout", "balance")
+    cache = OcrCache(pdf, "m", cache_dir=tmp_path / "cache")
+    for i in range(4):                                   # pages 1-4 cached, page 5 missing
+        own = " ".join(f"{w}{i}{k}" for k, w in enumerate(words * 3))    # distinct pages: no echo flag
+        cache.put(i, f"cached page {i + 1} The {own}")
+    cache.save()
+
+    extractor = PDFExtractor(anthropic_client=MagicMock(), vision_model="m", split_spreads=False)
+    doc = MagicMock()
+    doc.__len__ = lambda self: 5
+
+    def declines(d, start, end, dpi=150, view=0, images=None):
+        extractor.refused_pages.update(range(start + 1, end + 1))     # as _ocr_response_pages does
+        return [""] * (end - start)
+
+    fz = MagicMock()
+    fz.open.return_value = doc
+    with patch.dict(sys.modules, {"fitz": fz}), \
+         patch("extractors.ocr_cache.CACHE_DIRNAME", "cache"), \
+         patch.object(extractor, "_ocr_batch", side_effect=declines), \
+         patch.object(extractor, "_render_group", return_value=[b"png"] * 5), \
+         patch.object(extractor, "_page_has_ink", return_value=True):
+        pages = extractor._extract_with_vision(pdf)
+    assert [p.split(" The")[0] for p in pages] == [f"cached page {i}" for i in range(1, 5)]
+    reloaded = OcrCache(pdf, "m", cache_dir=tmp_path / "cache")
+    assert [reloaded.get(i).split(" The")[0] for i in range(4)] == [f"cached page {i}" for i in range(1, 5)]
+    assert reloaded.get(4) is None                       # still-blank declined page: asked again next run
+    assert extractor.last_ocr_report["pages_refused"] == [5]
+
+
 def test_split_page_responses_assigns_by_header_number():
     """OCR-QA: a repeated, missing or out-of-range header no longer shifts the
     following pages; text under a repeated header is joined."""

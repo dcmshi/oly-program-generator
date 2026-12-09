@@ -20,12 +20,12 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from generate import (
     SESSION_SCHEMA,
-    build_session_prompt,
     generate_session_with_retries,
     parse_llm_response,
     validate_exercise_names,
 )
 from models import AthleteContext, BlockAnchor, RetrievalContext, SessionTemplate, WeekTarget
+from session_prompt import build_session_prompt
 
 from shared.constants import MAX_RECENT_LOGS_IN_PROMPT
 
@@ -438,7 +438,7 @@ def test_recent_logs_capped_at_max():
 def test_template_references_empty_omits_the_section():
     """No templates → no section (DOG-2n)."""
     prompt = _make_prompt(retrieval=_make_retrieval(template_references=[]))
-    assert "## Similar Program Templates" not in prompt
+    assert "## Similar Completed Programs (this athlete)" not in prompt
 
 
 def test_template_references_shows_name_and_notes():
@@ -651,7 +651,7 @@ def test_fault_block_header_updated():
 def test_fault_section_names_every_matching_exercise():
     """DOG-2n: the catalogue lines lost their `for:` tags, so the fault section
     names every exercise for the fault: three with their purpose, the rest by name."""
-    from generate import _fault_correction_section
+    from session_prompt import _fault_correction_section
 
     exs = [{"name": f"Drill {i}", "primary_purpose": f"Purpose {i}. More.", "faults_addressed": ["slow_turnover"]}
            for i in range(5)]
@@ -1120,7 +1120,7 @@ def test_recent_logs_collapse_a_warmup_ramp_to_its_top_set():
     """Seven logged rows of one lift on one day (the 42→70 kg ramp of a heavy
     single) become one line with the top weight and set count, so the cap
     no longer spends every slot on the latest day's warm-ups."""
-    from generate import summarize_recent_logs
+    from session_prompt import summarize_recent_logs
     ramp = [
         {"log_date": date(2026, 9, 13), "exercise_name": "Snatch - Heavy Single",
          "weight_kg": kg, "sets_completed": 1, "rpe": None, "make_rate": 1.0}
@@ -1213,7 +1213,7 @@ def test_generate_max_tokens_growth_stops_at_the_ceiling():
 # ── DOG-1e: Previous Program block shows the block's structure ───────────────
 
 def test_previous_program_block_renders_structure():
-    from generate import previous_program_structure_lines
+    from session_prompt import previous_program_structure_lines
 
     structure = {
         "cycles": [{"label": "Deficit Cycle", "weeks": (1, 3)}, {"label": "Velocity Cycle", "weeks": (4, 7)},
@@ -1274,7 +1274,7 @@ def test_prompt_falls_back_to_retrieval_principles_when_not_given():
 # ── AUD-1: principle line = id, name, recommendation, rationale, source ─────
 
 def test_principle_line_has_recommendation_rationale_and_source():
-    from generate import format_principle_line
+    from session_prompt import format_principle_line
 
     from shared.constants import PRINCIPLE_RATIONALE_PROMPT_CHARS
     long_rationale = ("Heavy pulls above the competition lift teach the finish without the "
@@ -1292,7 +1292,7 @@ def test_principle_line_has_recommendation_rationale_and_source():
 
 
 def test_principle_line_omits_missing_rationale_and_source():
-    from generate import format_principle_line
+    from session_prompt import format_principle_line
     line = format_principle_line({"id": 1, "principle_name": "Short", "recommendation": {"volume_modifier": 0.6},
                                   "rationale": "Fatigue.", "source_title": None})
     assert line == '  [1] Short — {"volume_modifier": 0.6} — Fatigue.'
@@ -1373,7 +1373,7 @@ _WEEKS = [
 
 
 def test_template_renders_matching_week_structure():
-    from generate import render_template_reference
+    from session_prompt import render_template_reference
 
     line = render_template_reference(_template(weeks=_WEEKS), week_number=1)
     assert line.startswith("Takano 4-day (week 1): ")
@@ -1382,7 +1382,7 @@ def test_template_renders_matching_week_structure():
 
 
 def test_template_week_falls_back_to_latest_earlier_then_first():
-    from generate import render_template_reference
+    from session_prompt import render_template_reference
 
     assert "(week 2)" in render_template_reference(_template(weeks=_WEEKS), week_number=6)   # past the template's end
     assert "(week 1)" in render_template_reference(_template(weeks=_WEEKS[1:]), week_number=1) or \
@@ -1390,7 +1390,7 @@ def test_template_week_falls_back_to_latest_earlier_then_first():
 
 
 def test_template_without_usable_structure_renders_name_and_notes():
-    from generate import render_template_reference
+    from session_prompt import render_template_reference
 
     assert render_template_reference(_template(structure=None, notes="4-day classic"), 1) == "Takano 4-day — 4-day classic"
     assert render_template_reference(_template(structure={"weeks": None}), 1) == "Takano 4-day"
@@ -1401,7 +1401,7 @@ def test_template_without_usable_structure_renders_name_and_notes():
 def test_template_structure_as_json_string_is_parsed_and_line_is_capped():
     import json as _json
 
-    from generate import render_template_reference
+    from session_prompt import render_template_reference
 
     from shared.constants import MAX_TEMPLATE_CHARS_IN_PROMPT
 
@@ -1417,7 +1417,7 @@ def test_template_structure_as_json_string_is_parsed_and_line_is_capped():
 def test_prompt_shows_template_week_for_current_week():
     retrieval = _make_retrieval(template_references=[_template(weeks=_WEEKS)])
     prompt = _make_prompt(_make_athlete(), retrieval)  # week_number=1 in the helper
-    assert "## Similar Program Templates" in prompt
+    assert "## Similar Completed Programs (this athlete)" in prompt
     assert "Takano 4-day (week 1): Monday: Snatch 5×2@75%" in prompt
 
 
@@ -1472,7 +1472,7 @@ def test_generate_with_retries_threads_retrieval_set_into_every_log_row():
 def test_exercise_line_is_compact():
     from decimal import Decimal
 
-    from generate import _exercise_line
+    from session_prompt import _exercise_line
 
     e = {"name": "Snatch Pull", "movement_family": "snatch", "complexity_level": 1,
          "typical_sets_low": 3, "typical_sets_high": 5, "typical_reps_low": 2, "typical_reps_high": 5,
@@ -1504,7 +1504,7 @@ def test_available_exercises_block_uses_the_compact_lines():
 # ── RAG-L3: static-first prompt + cached prefix ──────────────────────────────
 
 def test_prompt_is_static_first_and_splits_at_program_plan():
-    from generate import split_prompt_for_caching
+    from session_prompt import split_prompt_for_caching
 
     prompt = _make_prompt()
     static, dynamic = split_prompt_for_caching(prompt)
@@ -1527,14 +1527,14 @@ def test_deload_rule_lives_in_the_dynamic_part():
         week_number=4, duration_weeks=4, already_prescribed=[], session_rep_target=4, cumulative_comp_reps=0,
         phase="accumulation",
     )
-    from generate import split_prompt_for_caching
+    from session_prompt import split_prompt_for_caching
 
     static, dynamic = split_prompt_for_caching(prompt)
     assert "do NOT exceed 3 sets or 3 reps per set" in dynamic and "DELOAD" not in static
 
 
 def test_prompt_content_blocks_cache_the_static_prefix_when_long_enough():
-    from generate import prompt_content_blocks
+    from session_prompt import prompt_content_blocks
 
     from shared.constants import PROMPT_CACHE_MIN_CHARS, PROMPT_STATIC_DYNAMIC_MARKER
 
@@ -1763,7 +1763,7 @@ def _write_golden_prompts():
 
 
 def test_session_prompt_matches_the_golden_fixtures_byte_for_byte():
-    from generate import split_prompt_for_caching
+    from session_prompt import split_prompt_for_caching
 
     for name, build in _GOLDEN_PROMPTS.items():
         # universal-newline read: a CRLF checkout still compares equal
@@ -1880,6 +1880,96 @@ def test_exhausted_retries_save_the_best_storable_candidate_flagged():
     assert "['a']" in result.error_message
 
 
+def test_a_flagged_session_marks_its_kept_attempt_in_generation_log():
+    """BUG-6: the status CHECK has no 'flagged', so the kept validation_error
+    row is marked `_kept` for the final-attempt reader (program_audit)."""
+    from unittest.mock import patch
+
+    client = _client_with(2)
+    settings = MagicMock(max_generation_retries=2, max_parse_retries=0, retry_delay_seconds=0,
+                         generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
+    two = MagicMock(is_valid=False, errors=["a", "b"], warnings=[])
+    one = MagicMock(is_valid=False, errors=["a"], warnings=[])
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    with patch("generate._log_generation"), patch("generate.validate_session", side_effect=[two, one]):
+        result = generate_session_with_retries("p", client, settings, ["Snatch"], {}, {}, [], {}, 7, 2, 3, conn)
+    assert result.status == "flagged"
+    sql, params = cursor.execute.call_args.args
+    assert "UPDATE generation_log" in sql and '"_kept": true' in sql and "MAX(id)" in sql
+    assert params == (7, 2, 3, 2)                    # program, week, day, the kept (second) attempt
+
+
+def test_a_refused_reply_still_counts_its_tokens():
+    """BUG-8: message_text raised LLMRefusal before usage was read, so a refused
+    attempt's tokens never reached the totals (and the cost guard)."""
+    from unittest.mock import patch
+
+    from shared.llm import LLMRefusal
+
+    client = _client_with(2)
+    settings = MagicMock(max_generation_retries=2, max_parse_retries=0, retry_delay_seconds=0,
+                         generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
+    valid = MagicMock(is_valid=True, errors=[], warnings=[])
+    real_text = __import__("generate").message_text
+    calls = {"n": 0}
+
+    def _text(response):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise LLMRefusal("refused")
+        return real_text(response)
+
+    with patch("generate._log_generation") as log, patch("generate.validate_session", return_value=valid), \
+            patch("generate.message_text", side_effect=_text):
+        result = generate_session_with_retries("p", client, settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1, MagicMock())
+    assert result.status == "success"
+    assert (result.input_tokens, result.output_tokens) == (2, 2)     # both attempts, refusal included
+    failed = log.call_args_list[0]
+    assert failed.args[11] == "failed" and (failed.args[9], failed.args[10]) == (1, 1)
+
+
+def test_no_attempt_starts_past_the_job_deadline():
+    """BUG-7: a session admitted just before the deadline could run all its
+    retries past it. Past the deadline no call is made; the session fails."""
+    import time as _time
+    from unittest.mock import patch
+
+    client = _client_with(1)
+    settings = MagicMock(max_generation_retries=2, max_parse_retries=0, retry_delay_seconds=0,
+                         generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
+    with patch("generate._log_generation"):
+        result = generate_session_with_retries("p", client, settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1,
+                                               MagicMock(), deadline=_time.monotonic() - 1)
+    assert result.status == "failed" and "deadline" in result.error_message
+    client.messages.create.assert_not_called()
+
+
+def test_a_call_near_the_deadline_is_sent_once_with_the_time_left_as_its_timeout():
+    import time as _time
+    from unittest.mock import patch
+
+    from generate import deadline_call_kwargs
+
+    from shared.constants import LLM_REQUEST_TIMEOUT_S
+
+    assert deadline_call_kwargs(None) == {}
+    assert deadline_call_kwargs(_time.monotonic() - 1) is None
+    assert deadline_call_kwargs(_time.monotonic() + LLM_REQUEST_TIMEOUT_S + 60) == {}
+    near = deadline_call_kwargs(_time.monotonic() + 30)
+    assert near is not None and near["max_attempts"] == 1 and 0 < near["timeout"] <= 30
+
+    client = _client_with(1)
+    settings = MagicMock(max_generation_retries=1, max_parse_retries=0, retry_delay_seconds=0,
+                         generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
+    valid = MagicMock(is_valid=True, errors=[], warnings=[])
+    with patch("generate._log_generation"), patch("generate.validate_session", return_value=valid):
+        generate_session_with_retries("p", client, settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1, MagicMock(),
+                                      deadline=_time.monotonic() + 30)
+    sent = client.messages.create.call_args.kwargs
+    assert 0 < sent["timeout"] <= 30 and "max_attempts" not in sent
+
+
 def test_an_unstorable_candidate_is_never_saved():
     """An avoid-list exercise keeps the session out of the DB: failed, stored empty."""
     from unittest.mock import patch
@@ -1914,8 +2004,8 @@ def test_dosing_runs_before_validation_and_is_logged():
 
 
 def test_program_plan_shows_the_classic_lift_range_when_set():
-    from generate import _reps_per_set_line
     from models import WeekTarget
+    from session_prompt import _reps_per_set_line
     wt = WeekTarget(week_number=1, volume_modifier=1.0, intensity_floor=61, intensity_ceiling=69,
                     total_competition_lift_reps=55, reps_per_set_range=[4, 6], is_deload=False)
     assert _reps_per_set_line(wt) == "Reps per set (comp lifts): 4–6"
@@ -1946,7 +2036,7 @@ def test_generate_api_error_row_has_no_cache_tokens():
 def test_large_prompt_warns(caplog):
     import logging
 
-    from generate import _warn_if_prompt_large
+    from session_prompt import _warn_if_prompt_large
 
     from shared.constants import PROMPT_LENGTH_WARN_CHARS
     with caplog.at_level(logging.WARNING, logger="session_prompt"):   # CLEAN-4: the builder moved
@@ -1994,7 +2084,7 @@ def test_previous_program_structure_skips_bare_week_labels():
     """DOG-2n: an imported program without named cycles printed
     'Structure: Week 1 (wk 1) → Week 2 (wk 2) → …'. Bare week labels are left
     out; named cycles stay."""
-    from generate import previous_program_structure_lines
+    from session_prompt import previous_program_structure_lines
 
     weeks_only = {"cycles": [{"label": f"Week {i}", "weeks": (i, i)} for i in range(1, 9)]}
     assert previous_program_structure_lines(weeks_only) == []

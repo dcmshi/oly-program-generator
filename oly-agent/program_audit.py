@@ -31,6 +31,9 @@ exercise and a reason):
                   didn't have                                                 error
                   the cited chunk mentions neither the exercise, its
                   family nor a targeted fault (lexical support, no model)     warning
+  context         sessions whose prompt showed no knowledge chunks (a
+                  failed / disabled vector search); the count is also
+                  `sessions_without_context` in the report (RAGX-6)           warning
 
 It never fails a program and never triggers a paid call: the report is stored
 in `generation_params.audit` and summarised for EXPLAIN. AGENT-2's repair
@@ -61,7 +64,7 @@ from shared.constants import (
 )
 from shared.exercise_mapping import MOVEMENT_FAMILY_PATTERNS, infer_movement_family, is_warmup_set
 
-AUDIT_VERSION = 1
+AUDIT_VERSION = 2          # 2: the `context` check and `sessions_without_context` (RAGX-6)
 SEVERITIES = ("error", "warning", "info")
 
 _FAMILY_PATTERN = {family: pattern for pattern, family in MOVEMENT_FAMILY_PATTERNS}
@@ -394,14 +397,39 @@ def audit_program(
                                             f"source chunk(s) {stray} were not in the session's prompt",
                                             s.get("week"), s.get("day"), name))
 
+    # context (RAGX-6): sessions whose prompt showed no knowledge chunks — a
+    # failed or disabled vector search leaves a program uncited, and it reads
+    # like a cited one until someone notices the rationale has no [Cn]
+    no_context = context_free_sessions(sessions, retrieval_sets)
+    if no_context:
+        findings.append(Finding("warning", "context",
+                                f"{len(no_context)} session(s) generated with no knowledge context: "
+                                + ", ".join(f"W{w}D{d}" for w, d in no_context)))
+
     counts = {sev: sum(f.severity == sev for f in findings) for sev in SEVERITIES}
     return {
         "version": AUDIT_VERSION,
         "counts": counts,
         "weeks": week_rows,
         "citations": cite,
+        "sessions_without_context": None if retrieval_sets is None else len(no_context),
         "findings": [asdict(f) for f in findings],
     }
+
+
+def context_free_sessions(sessions: list[dict],
+                          retrieval_sets: dict[tuple[int, int], list[dict]] | None) -> list[tuple[int, int]]:
+    """(week, day) of every generated session (logged, with exercises) whose
+    final attempt's retrieval set is empty. A session with no log row — the
+    max test, a hand-imported one — was never meant to have context."""
+    if retrieval_sets is None:
+        return []
+    out: list[tuple[int, int]] = []
+    for s in sessions:
+        slot = (int(s["week"]), int(s["day"]))
+        if s.get("exercises") and slot in retrieval_sets and not retrieval_sets[slot]:
+            out.append(slot)
+    return sorted(out)
 
 
 @dataclass
@@ -467,16 +495,71 @@ def load_program_sessions(conn, program_id: int, fetch=None) -> list[dict]:
     return list(sessions.values())
 
 
+# ── The attempt each session ended on (REFAC-3 / BUG-6) ─────────────────────
+#
+# generation_log keeps every attempt; its status CHECK has no 'flagged', so a
+# session saved flagged (RETRY-1) has no 'success' row, and its kept candidate
+# is a 'validation_error' row that generate_session_with_retries marks with
+# parsed_response._kept. A session's final attempt is: its success row, else
+# its kept row, else its newest row (a session that failed outright). `id`,
+# not attempt_number, breaks ties: a session regenerated on resume logs a
+# second attempt 1..N. Every reader of "the session's last attempt" goes
+# through this one query (the audit's citations, eval/dosing_report, the share
+# page); `outcome` is 'success' / 'flagged' / 'failed'.
+
+def final_attempts_sql(columns: str, param: str = "%s") -> str:
+    """The final-attempt-per-session SELECT over `columns` (plus `outcome`),
+    with `param` as the program-id placeholder ("$1" under asyncpg)."""
+    return f"""
+        SELECT DISTINCT ON (week_number, day_number) {columns},
+               CASE WHEN status = 'success' THEN 'success'
+                    WHEN parsed_response->>'_kept' = 'true' THEN 'flagged'
+                    ELSE 'failed' END AS outcome
+        FROM generation_log
+        WHERE program_id = {param} AND week_number IS NOT NULL
+          AND (parsed_response->>'_superseded') IS DISTINCT FROM 'true'
+        ORDER BY week_number, day_number,
+                 (status = 'success') DESC,
+                 (parsed_response->>'_kept' = 'true') IS TRUE DESC,
+                 id DESC"""
+
+
+SUPERSEDE_ATTEMPTS_SQL = """
+    UPDATE generation_log
+       SET parsed_response = COALESCE(parsed_response, '{}'::jsonb) || '{"_superseded": true}'::jsonb
+     WHERE program_id = %s AND week_number = %s AND day_number = %s AND id > %s AND id <= %s"""
+
+
+def supersede_attempts(execute, conn, program_id: int, week: int, day: int, *,
+                       after_id: int = 0, up_to_id: int = 2**31 - 1) -> None:
+    """Mark a slot's attempts in (after_id, up_to_id] as replaced, so the
+    final-attempt reader skips them (FEAT-1 / GEN-2): the attempts behind a
+    session that was swapped out, or a repair candidate that was rejected.
+    Their cost still counts — only the reader ignores them."""
+    execute(conn, SUPERSEDE_ATTEMPTS_SQL, (program_id, week, day, after_id, up_to_id))
+
+
+def last_attempt_id(fetch_all, conn, program_id: int) -> int:
+    rows = fetch_all(conn, "SELECT COALESCE(MAX(id), 0) AS id FROM generation_log WHERE program_id = %s",
+                     (program_id,))
+    return int(rows[0]["id"]) if rows else 0
+
+
+def load_final_attempts(conn, program_id: int, columns: str = "week_number, day_number", fetch=None
+                        ) -> list[dict]:
+    """One row per (week, day): the attempt the session ended on, with `outcome`."""
+    return _fetch(fetch)(conn, final_attempts_sql(columns), (program_id,))
+
+
 def load_citation_context(conn, program_id: int, fetch=None
                           ) -> tuple[dict[tuple[int, int], list[dict]], dict[int, str]]:
     """(retrieval set of each session's final attempt, raw text of every chunk
-    in those sets) from generation_log and knowledge_chunks."""
+    in those sets) from generation_log and knowledge_chunks. A flagged session
+    is checked like a successful one (BUG-6: the old `status IN ('success',
+    'flagged')` filter never matched a flagged session); a session that failed
+    outright has no exercises, so its set cites nothing."""
+    rows = load_final_attempts(conn, program_id, "week_number, day_number, retrieval_set", fetch=fetch)
     fetch_all = _fetch(fetch)
-    rows = fetch_all(conn, """
-        SELECT DISTINCT ON (week_number, day_number) week_number, day_number, retrieval_set
-        FROM generation_log
-        WHERE program_id = %s AND week_number IS NOT NULL AND status IN ('success', 'flagged')
-        ORDER BY week_number, day_number, attempt_number DESC""", (program_id,))
     sets = {(r["week_number"], r["day_number"]): r["retrieval_set"] or [] for r in rows}
     ids = sorted({e["id"] for rset in sets.values() for e in rset if e.get("id") is not None})
     texts = {}

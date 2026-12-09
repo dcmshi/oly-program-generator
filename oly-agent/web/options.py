@@ -7,6 +7,7 @@ fault slugs stop matching retrieve.py's fault→exercise mapping. Registered as
 Jinja globals in web.app so every template sees the same lists.
 """
 
+from collections.abc import Iterable
 from typing import TypedDict
 
 # (form/DB value ordering: display label first to mirror the original setup lists)
@@ -64,6 +65,12 @@ SEX_OPTIONS = [
 VALID_GOALS = {v for _, v in GOAL_OPTIONS}
 VALID_SEXES = {v for _, v in SEX_OPTIONS}
 
+# VARCHAR(20) columns the setup / profile selects fill. Not DB enums, so a
+# crafted value was stored as-is and the prompt then showed it (BUG-22).
+# LIFT_EMPHASES mirrors coach.LIFT_EMPHASES (test_web_queries pins the two).
+LIFT_EMPHASES = ("balanced", "snatch_biased", "cj_biased")
+COMPETITION_EXPERIENCES = ("none", "local", "national", "international")
+
 # IWF weight classes, keyed by biological_sex. Both sets are rendered by
 # partials/weight_class_select.html and filtered client-side, so setup (which
 # picks sex on the same form) and profile offer identical options (FE-M7).
@@ -89,6 +96,55 @@ FIELD_BOUNDS: dict[str, FieldBounds] = {
     "sessions_per_week":        {"min": 1,   "max": 14,  "step": "1"},
     "session_duration_minutes": {"min": 30,  "max": 300, "step": "5"},
 }
+
+# The heaviest plausible max (kg). The maxes form rejects anything above it,
+# and a logged max attempt above it is never promoted (BUG-12).
+MAX_KG = 500
+
+# Training-log bounds — the log form's min/max, mirrored on the server so a
+# crafted value can't overflow a NUMERIC column (rpe NUMERIC(3,1), make_rate
+# NUMERIC(3,2)) into a 500 or a make rate of 1.5–9.99 inflate avg_make_rate.
+LOG_RPE_RANGE = (1.0, 10.0)
+LOG_MAKE_RATE_PCT_RANGE = (0.0, 100.0)
+
+VALID_WEIGHT_CLASSES = {wc for classes in WEIGHT_CLASSES.values() for wc in classes}
+
+
+def keep_known(values: Iterable[object], options: list[tuple[str, str]]) -> list[str]:
+    """The submitted checkbox values that are in `options`, in order, deduped.
+    These land in text[] columns with no CHECK, and an unknown fault slug
+    silently stops matching retrieve.py's fault → exercise mapping (BUG-22)."""
+    known = {value for _, value in options}
+    out: list[str] = []
+    for v in values:
+        if isinstance(v, str) and v in known and v not in out:
+            out.append(v)
+    return out
+
+
+def athlete_field_errors(fields: dict) -> list[str]:
+    """Server-side checks setup and profile share for the select / number
+    fields the database doesn't constrain (BUG-22): the form's options and
+    min/max are client-side only. Blank values are fine (the callers default
+    them); anything else must be in the vocabulary or range."""
+    from web.formparse import parse_float
+
+    errors: list[str] = []
+    if (fields.get("lift_emphasis") or "") not in ("", *LIFT_EMPHASES):
+        errors.append("Please select a valid lift emphasis.")
+    if (fields.get("competition_experience") or "") not in ("", *COMPETITION_EXPERIENCES):
+        errors.append("Please select a valid competition experience.")
+    weight_class = (fields.get("weight_class") or "").strip()
+    if weight_class and weight_class not in VALID_WEIGHT_CLASSES:
+        errors.append("Please select a valid weight class.")
+    raw_age = (fields.get("training_age_years") or "").strip()
+    if raw_age:
+        b = FIELD_BOUNDS["training_age_years"]
+        age = parse_float(raw_age)
+        if age is None or not b["min"] <= age <= b["max"]:
+            errors.append(f"Training age must be between {b['min']} and {b['max']} years.")
+    return errors
+
 
 MAX_EXERCISES = [
     "Snatch",

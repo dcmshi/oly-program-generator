@@ -46,7 +46,7 @@ async def login_submit(
     from web.app import templates
     row = await async_fetch_one(
         conn,
-        "SELECT id, name, password_hash, is_admin FROM athletes WHERE username = $1",
+        "SELECT id, name, password_hash, is_admin, exercise_preferences FROM athletes WHERE username = $1",
         username.strip(),
     )
     if not verify_password(password, row["password_hash"] if row else _TIMING_DUMMY_HASH) or not row:
@@ -60,6 +60,9 @@ async def login_submit(
     request.session["athlete_id"] = row["id"]
     request.session["athlete_name"] = row["name"]
     request.session["is_admin"] = bool(row["is_admin"])
+    from web.units import unit_prefs  # UX-5: the login's display unit / bar
+    unit, bar = unit_prefs(((row.get("exercise_preferences") if isinstance(row, dict) else None) or {}).get("prefs"))
+    request.session["unit"], request.session["bar_kg"] = unit, bar
     logger.info(f"Login: athlete_id={row['id']} ({row['name']}) is_admin={row['is_admin']}")
     return RedirectResponse("/", status_code=303)
 

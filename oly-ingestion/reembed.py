@@ -63,7 +63,7 @@ def batches(rows: list, size: int):
 def reembed(source_id: int | None, dry_run: bool, include_current: bool = False,
             limit: int = 0, batch_size: int = DEFAULT_BATCH_SIZE) -> int:
     """Rewrite embedding + embedding_model + embedded_at for the selected rows. Returns rows written."""
-    from loaders.vector_loader import VectorLoader
+    from loaders.vector_loader import VectorLoader, cap_embedding_inputs
 
     settings = Settings()
     loader = VectorLoader(settings)  # opens the DB connection + OpenAI client
@@ -81,7 +81,8 @@ def reembed(source_id: int | None, dry_run: bool, include_current: bool = False,
 
     written = 0
     for batch in batches(rows, batch_size):
-        vectors = loader._embed_batch([content for _id, content in batch])
+        # capped at EMBED_MAX_TOKENS like load_chunks (BUG-21)
+        vectors = loader._embed_batch(cap_embedding_inputs([content for _id, content in batch]))
         width = len(vectors[0]) if vectors else 0
         if width != settings.embedding_dim:
             raise SystemExit(

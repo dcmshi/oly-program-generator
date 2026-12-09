@@ -3,18 +3,21 @@
 
 {% block content %}
 
-<!-- Header -->
-<div class="flex items-start justify-between mb-2">
-  <div>
+<!-- Header. UX-9: the actions sit under the title below lg — beside it they
+     took half a phone's width and wrapped the title and meta one word a line. -->
+<div class="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between mb-2">
+  <div class="min-w-0">
     <a href="/program" class="text-sm text-ink-faint hover:text-ink-700 print:hidden">← Programs</a>
     <h1 class="text-2xl font-bold mt-1">{{ program.name }}</h1>
-    <div class="flex items-center gap-2 mt-1">
+    <div class="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1">
       <span class="text-xs px-2 py-0.5 rounded-full font-medium {{ program.phase | phase_color }}">
         {{ program.phase | upper }}
       </span>
       {% with status = program.status %}{% include "partials/status_badge.html" %}{% endwith %}
       <span class="text-ink-faint text-sm">
-        {{ program.duration_weeks }} wks · {{ program.sessions_per_week }} days/wk · starts {{ program.start_date }}
+        <span class="whitespace-nowrap">{{ program.duration_weeks }} wks</span> ·
+        <span class="whitespace-nowrap">{{ program.sessions_per_week }} days/wk</span> ·
+        <span class="whitespace-nowrap">starts {{ program.start_date }}</span>
       </span>
     </div>
   </div>
@@ -45,6 +48,7 @@
   </div>
 </div>
 {% endif %}
+{% include "partials/redose_cards.html" %}
 {% endif %}
 
 <!-- Outcome summary — rendered here on load for completed programs, and filled
@@ -71,6 +75,39 @@
     {% if coach_brief.note %}<div><span class="text-xs font-medium text-ink-sec">Note:</span> {{ coach_brief.note }}</div>{% endif %}
   </div>
 </div>
+{% endif %}
+
+{# FEAT-3: the whole-program audit (AGENT-0a) the orchestrator stored —
+   errors first, open by default on a draft that has any #}
+{% set audit = (program.generation_params or {}).get('audit') if program.generation_params is mapping else none %}
+{% if audit and audit.findings is defined %}
+{% set n_err = audit.counts.error if audit.counts is defined and audit.counts.error is defined else 0 %}
+{% set n_warn = audit.counts.warning if audit.counts is defined and audit.counts.warning is defined else 0 %}
+<details class="bg-paper border border-line rounded-xl p-4 mb-6 mt-4 text-sm"
+         {% if program.status == 'draft' and n_err %}open{% endif %}>
+  <summary class="cursor-pointer font-medium">
+    Checks:
+    {% if n_err %}<span class="text-red-700">{{ n_err }} error{{ 's' if n_err != 1 }}</span>{% endif %}
+    {% if n_err and n_warn %}·{% endif %}
+    {% if n_warn %}<span class="text-amber-700">{{ n_warn }} warning{{ 's' if n_warn != 1 }}</span>{% endif %}
+    {% if not n_err and not n_warn %}<span class="text-green-700">no problems found</span>{% endif %}
+  </summary>
+  {% set shown = (audit.findings | selectattr('severity', 'equalto', 'error') | list)
+               + (audit.findings | selectattr('severity', 'equalto', 'warning') | list) %}
+  {% if shown %}
+  <p class="text-xs text-ink-muted mt-2 mb-2">What the deterministic audit found in the stored sessions against the plan.
+    Errors are worth fixing before you activate.</p>
+  <ul class="space-y-1">
+    {% for f in shown[:25] %}
+    <li class="flex gap-2">
+      <span class="shrink-0 text-xs font-medium {{ 'text-red-700' if f.severity == 'error' else 'text-amber-700' }}">{{ f.severity }}</span>
+      <span>{% if f.week %}W{{ f.week }}{% if f.day %}D{{ f.day }}{% endif %} · {% endif %}{% if f.exercise %}{{ f.exercise }}: {% endif %}{{ f.message }}</span>
+    </li>
+    {% endfor %}
+  </ul>
+  {% if shown | length > 25 %}<p class="text-xs text-ink-muted mt-2">and {{ shown | length - 25 }} more.</p>{% endif %}
+  {% endif %}
+</details>
 {% endif %}
 
 <!-- Rationale accordion -->
@@ -172,9 +209,12 @@
 </script>
 {% endif %}
 
-<!-- Week accordions -->
+<!-- Week accordions. UX-10: open the current week when the route passes
+     `current_week` (active programs); otherwise the first. -->
+{% set open_week = current_week if current_week and (weeks | selectattr('week_number', 'equalto', current_week) | list)
+                   else (weeks[0].week_number if weeks else none) %}
 {% for week in weeks %}
-<details class="bg-paper border border-line rounded-xl mb-3 shadow-sm" {% if loop.first %}open{% endif %}>
+<details class="bg-paper border border-line rounded-xl mb-3 shadow-sm" {% if week.week_number == open_week %}open{% endif %}>
   <summary class="cursor-pointer px-5 py-4 flex items-center justify-between">
     <div class="flex items-center gap-3">
       <span class="font-semibold">Week {{ week.week_number }}</span>
@@ -199,14 +239,18 @@
         <div>
           <span class="text-xs text-ink-faint uppercase tracking-wide">Day {{ session.day_number }}</span>
           <h3 class="font-semibold">{{ session.session_label }}</h3>
-          <span class="text-xs text-ink-muted">~{{ session.estimated_duration_minutes }} min · {{ session.focus_area }}</span>
+          {% set meta = [] %}
+          {% if session.estimated_duration_minutes %}{% set meta = meta + ['~' ~ session.estimated_duration_minutes ~ ' min'] %}{% endif %}
+          {% if session.focus_area %}{% set meta = meta + [session.focus_area] %}{% endif %}
+          {% if meta %}<span class="text-xs text-ink-muted">{{ meta | join(' · ') }}</span>{% endif %}
         </div>
         {% if session.log_id %}
           <a href="/log/{{ session.id }}"
              class="print:hidden text-xs bg-green-100 text-green-800 px-2 py-1 rounded-full hover:bg-green-200">
             ✓ Logged
           </a>
-        {% else %}
+        {% elif program.status != 'draft' %}
+          {# UX-15: a draft hasn't started — activate it first #}
           <a href="/log/{{ session.id }}"
              class="print:hidden text-xs bg-navy text-white px-3 py-1.5 rounded-lg hover:bg-navy-700">
             Log session
@@ -234,28 +278,68 @@
             <tr class="hover:bg-paper-150">
               <td class="py-1.5 pr-3 text-ink-faint text-xs">{{ ex.exercise_order }}</td>
               <td class="py-1.5 pr-3 font-medium">
-                {{ ex.exercise_name }}
+                {# FEAT-8: each exercise links to its logged history #}
+                <a href="/history?exercise={{ ex.exercise_name | urlencode }}&amp;back=/program/{{ program.id }}"
+                   class="hover:underline">{{ ex.exercise_name }}</a>
                 {# is_warmup is computed in get_program_weeks from the structure
                    of the prescription, not from the rationale prose. #}
                 {% if ex.is_warmup %}
                 <span class="ml-1.5 inline-block text-xs font-medium px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-100">Warmup</span>
                 {% endif %}
+                {# FEAT-2: why the model chose it, and the sources it cited #}
+                {% set why = ex | exercise_why((sources or {}).get(session.week_number ~ '-' ~ session.day_number)) %}
+                {% if why and why.why %}
+                <details class="mt-0.5 font-normal">
+                  <summary class="cursor-pointer text-xs text-blue-600 print:hidden">Why</summary>
+                  <p class="text-xs text-ink-sec mt-1 max-w-prose">{{ why.why }}</p>
+                  {% for src in why.sources %}
+                  <p class="text-xs text-ink-muted">{{ src.title }}{% if src.author %} · {{ src.author }}{% endif %}</p>
+                  {% endfor %}
+                </details>
+                {% endif %}
+                {# FEAT-1: same-family swap, only while the session can still change #}
+                {% if editable and not session.log_id and not ex.complex_id %}
+                <button type="button" hx-get="/program/{{ program.id }}/exercise/{{ ex.id }}/swap"
+                        hx-target="#swap-slot-{{ ex.id }}" hx-swap="innerHTML"
+                        class="print:hidden text-xs text-ink-muted hover:text-navy-700 hover:underline font-normal">Swap</button>
+                <div id="swap-slot-{{ ex.id }}" class="font-normal"></div>
+                {% endif %}
               </td>
               <td class="py-1.5 pr-3 text-right text-ink-sec">{{ ex | prescription }}</td>
               <td class="py-1.5 pr-3 text-right font-medium">
                 {%- if ex.absolute_weight_kg is not none %}{{ ex.absolute_weight_kg | fmt_weight }}
+                  {%- set pl = ex.absolute_weight_kg | plates %}{% if pl %}<span class="block text-xs font-normal text-ink-faint">{{ pl }}</span>{% endif %}
                 {%- elif ex.intensity_reference == 'bodyweight' %}<span class="text-ink-muted" title="Bodyweight">BW</span>
                 {%- elif ex.rpe_target %}<span class="text-ink-muted" title="No max on file for this exercise — load by feel">RPE {{ ex.rpe_target | fmt_rpe }}</span>
                 {%- else %}—{% endif -%}
               </td>
               <td class="py-1.5 pr-3 text-right text-ink-muted hidden sm:table-cell print:table-cell">{{ ex.intensity_pct | fmt_pct }}</td>
               <td class="py-1.5 pr-3 text-right text-ink-muted hidden sm:table-cell print:table-cell">{{ ex.rpe_target | fmt_rpe }}</td>
-              <td class="py-1.5 text-right text-ink-faint text-xs hidden sm:table-cell print:table-cell">{{ ex.rest_seconds }}s</td>
+              <td class="py-1.5 text-right text-ink-faint text-xs hidden sm:table-cell print:table-cell">{% if ex.rest_seconds is not none %}{{ ex.rest_seconds }}s{% else %}—{% endif %}</td>
             </tr>
             {% endfor %}
           </tbody>
         </table>
       </div>
+      {% endif %}
+      {# FEAT-1: regenerate this one session with a note (one paid call) #}
+      {% if editable and can_regenerate and not session.log_id and session.session_label != max_test_label %}
+      <details class="mt-2 print:hidden">
+        <summary class="cursor-pointer text-xs text-ink-muted hover:text-navy-700">Change this session…</summary>
+        <form hx-post="/program/{{ program.id }}/session/{{ session.week_number }}/{{ session.day_number }}/regenerate"
+              hx-target="#regen-slot-{{ session.week_number }}-{{ session.day_number }}" hx-swap="innerHTML"
+              hx-confirm="Regenerate week {{ session.week_number }} day {{ session.day_number }}? This is one paid generation call; the other sessions stay as they are."
+              class="mt-2 space-y-2">
+          <label for="note-{{ session.id }}" class="block text-xs text-ink-sec">What should change? (optional)</label>
+          <textarea id="note-{{ session.id }}" name="note" rows="2" maxlength="500"
+                    placeholder="e.g. no jerks today — sore shoulder; keep the squats"
+                    class="w-full border border-line-dark rounded-lg px-3 py-1.5 bg-paper text-sm"></textarea>
+          <button type="submit" class="text-xs bg-navy-700 text-white px-3 py-1.5 rounded-lg hover:bg-navy-800">
+            Regenerate this session
+          </button>
+        </form>
+        <div id="regen-slot-{{ session.week_number }}-{{ session.day_number }}"></div>
+      </details>
       {% endif %}
     </div>
     {% if not loop.last %}<hr class="border-line-light">{% endif %}
@@ -285,9 +369,21 @@
 
 <script>
 function exportPDF() {
-  document.querySelectorAll('details').forEach(d => d.open = true);
+  // the export menu (UX-9) is a <details> too: close it, open the content
+  document.querySelectorAll('details').forEach(d => d.open = !d.hasAttribute('data-menu'));
   window.print();
 }
+// Close the export menu on an outside click or Escape. Delegated on document
+// because htmx re-renders #program-actions after every status change.
+document.addEventListener('click', function (evt) {
+  document.querySelectorAll('details[data-menu][open]').forEach(function (menu) {
+    if (!menu.contains(evt.target) || evt.target.closest('a, button')) menu.open = false;
+  });
+});
+document.addEventListener('keydown', function (evt) {
+  if (evt.key !== 'Escape') return;
+  document.querySelectorAll('details[data-menu][open]').forEach(function (menu) { menu.open = false; });
+});
 </script>
 
 {% endblock %}

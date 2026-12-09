@@ -7,7 +7,7 @@ fragment and scripted input(), and check what is printed and written.
 """
 
 import sys
-from datetime import date, timedelta
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -15,7 +15,9 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import log
 
-TODAY = date.today()
+from shared.timeutil import today_in_tz
+
+TODAY = today_in_tz("UTC")   # the fake DB answers every athlete with UTC
 PROGRAM = {"id": 5, "name": "Block A", "phase": "accumulation", "start_date": TODAY - timedelta(days=8),
            "duration_weeks": 4, "sessions_per_week": 3}
 
@@ -23,6 +25,8 @@ PROGRAM = {"id": 5, "name": "Block A", "phase": "accumulation", "start_date": TO
 def fake_db(routes: dict):
     """Patch log.fetch_one / fetch_all: `routes` maps an SQL fragment to a value
     or to a callable(params) → value. Unmatched queries fail loudly."""
+    routes = {"SELECT timezone FROM athletes": {"timezone": "UTC"}, **routes}   # log._athlete_today
+
     def answer(sql, params):
         for frag, value in routes.items():
             if frag in sql:
@@ -186,6 +190,25 @@ def test_status_reports_session_and_exercise_warnings_and_adherence(capsys):
         assert expected in out, expected
 
 
+def test_status_warns_on_a_zero_make_rate(capsys):
+    """BUG-22: `ex["avg_make_rate"] and …` skipped the warning at exactly 0 %
+    (every attempt missed) and printed the make rate as "—"."""
+    from decimal import Decimal
+    ex_stats = [{"exercise_name": "Snatch", "avg_rpe": None, "avg_rpe_dev": None,
+                 "avg_make_rate": Decimal("0.00"), "sessions": 2, "rpe_samples": 0, "make_rate_samples": 2}]
+    ok_log = [{"id": 1, "log_date": TODAY, "overall_rpe": 7, "session_duration_minutes": 60, "sleep_quality": 4,
+               "stress_level": 2, "athlete_notes": None, "session_label": "Snatch day", "week_number": 2,
+               "day_number": 1}]
+    routes = {"status = 'active'": PROGRAM, "LEFT JOIN program_sessions ps": ok_log,
+              "AVG(tle.rpe)": ex_stats, "SELECT COUNT(*) as cnt FROM program_sessions": {"cnt": 0},
+              "SELECT COUNT(*) as cnt FROM training_logs": {"cnt": 0}}
+    with fake_db(routes):
+        log.cmd_status(1, MagicMock())
+    out = capsys.readouterr().out
+    assert "Snatch: make rate 0%" in out
+    assert "make 0%" in out
+
+
 def test_status_clean_week_and_no_logs(capsys):
     ok_log = [{"id": 1, "log_date": TODAY, "overall_rpe": 7, "session_duration_minutes": 60, "sleep_quality": 4,
                "stress_level": 2, "athlete_notes": None, "session_label": "Snatch day", "week_number": 2,
@@ -237,3 +260,12 @@ def test_main_dispatches_each_command_and_closes_the_connection():
             log.main()
         assert cmd.call_args.args[:2] == expected
     assert conn.close.called
+
+
+def test_commands_count_days_in_the_athletes_timezone():
+    """FIX-7: the CLI's week, log-date default and 14-day windows use the same
+    today as the web app — the athlete's zone, not the machine's."""
+    with patch.object(log, "fetch_one", return_value={"timezone": "Pacific/Kiritimati"}):
+        assert log._athlete_today(MagicMock(), 1) == today_in_tz("Pacific/Kiritimati")
+    with patch.object(log, "fetch_one", return_value=None):
+        assert log._athlete_today(MagicMock(), 1) == today_in_tz("UTC")

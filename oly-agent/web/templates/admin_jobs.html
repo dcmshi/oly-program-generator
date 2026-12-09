@@ -12,13 +12,13 @@
       <tr class="text-left text-xs text-ink-muted border-b border-line">
         <th class="pb-2 pr-4 font-medium">Program</th>
         <th class="pb-2 pr-4 font-medium">Athlete</th>
-        <th class="pb-2 pr-4 font-medium">Phase</th>
+        <th class="pb-2 pr-4 font-medium hidden sm:table-cell">Phase</th>
         <th class="pb-2 pr-4 font-medium">Status</th>
         <th class="pb-2 pr-4 font-medium">Sessions</th>
         <th class="pb-2 pr-4 font-medium">Cost</th>
         <th class="pb-2 pr-4 font-medium hidden sm:table-cell">Duration</th>
         <th class="pb-2 pr-4 font-medium hidden md:table-cell">Started</th>
-        <th class="pb-2 font-medium">Errors</th>
+        <th class="pb-2 font-medium hidden sm:table-cell">Errors</th>
       </tr>
     </thead>
     <tbody class="divide-y divide-line-light">
@@ -27,11 +27,13 @@
         <td class="py-3 pr-4">
           <a href="/admin/jobs/{{ job.program_id }}"
              class="text-blue-600 hover:underline font-mono font-medium">#{{ job.program_id }}</a>
+          {# UX-14: the Errors column is hidden on a phone — flag the row instead #}
+          {% if job.last_error %}<span class="sm:hidden ml-0.5 text-red-600 text-xs font-bold" title="{{ job.last_error }}">!</span>{% endif %}
         </td>
         <td class="py-3 pr-4">
           <span class="text-ink-800">{{ job.athlete_name }}</span>
         </td>
-        <td class="py-3 pr-4">
+        <td class="py-3 pr-4 hidden sm:table-cell">
           {% if job.phase %}
           <span class="text-xs px-2 py-0.5 rounded-full font-medium {{ job.phase | phase_color }}">
             {{ job.phase }}
@@ -45,7 +47,7 @@
             {{ job.program_status }}
           </span>
         </td>
-        <td class="py-3 pr-4">
+        <td class="py-3 pr-4 whitespace-nowrap">
           {% if job.failed_sessions > 0 %}
           <span class="text-green-700 font-medium">{{ job.successful_sessions }}</span>
           <span class="text-ink-faint">/</span>
@@ -72,7 +74,7 @@
         <td class="py-3 pr-4 hidden md:table-cell text-ink-muted tabular-nums">
           {{ job.started_at.strftime("%Y-%m-%d %H:%M") if job.started_at else "—" }}
         </td>
-        <td class="py-3">
+        <td class="py-3 hidden sm:table-cell">
           {% if job.last_error %}
           <span class="text-red-600 text-xs" title="{{ job.last_error }}">
             {{ job.last_error[:60] }}{% if job.last_error | length > 60 %}…{% endif %}

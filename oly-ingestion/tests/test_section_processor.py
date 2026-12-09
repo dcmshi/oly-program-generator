@@ -49,6 +49,24 @@ def test_prose_is_chunked_and_loaded():
     assert proc.vector_loader.load_chunks.call_args.kwargs["run_id"] == 3
 
 
+def test_the_classifiers_heading_reaches_the_chunk_preamble_and_section():
+    """BUG-16: the classifier moves the heading into metadata["title"], so the
+    chunker's own split finds none — the chunk must still carry it."""
+    proc = _processor()
+    section = ClassifiedSection(content=_BODY, content_type=ContentType.PROSE,
+                                metadata={"chapter": "Ch 1", "title": "Snatch Technique"})
+    proc.process(section, _target(), new_section_stats())
+    chunks = proc.vector_loader.load_chunks.call_args.args[0]
+    assert chunks and all("[Chapter: Ch 1 | Section: Snatch Technique]" in c.content for c in chunks)
+    assert all(c.metadata["section_title"] == "Snatch Technique" for c in chunks)
+    assert all("Snatch Technique" not in c.raw_content for c in chunks)   # the dedup hash doesn't move
+
+
+def test_a_heading_equal_to_the_chapter_is_not_repeated():
+    chunks = SemanticChunker().chunk(_BODY, metadata={"chapter": "Pulls", "section_title": "pulls"})
+    assert chunks and all("Section:" not in c.content and c.metadata["section_title"] == "" for c in chunks)
+
+
 def test_mixed_goes_to_both_paths():
     proc, stats = _processor(), new_section_stats()
     proc.process(_section(ContentType.MIXED), _target(), stats)
@@ -153,3 +171,36 @@ def test_pipeline_keeps_its_chunk_type_alias():
     assert CHUNK_TYPE_KEYWORDS is section_processor.CHUNK_TYPE_KEYWORDS
     s = _section(ContentType.PROSE, "A deload week every fourth week.")
     assert IngestionPipeline._infer_chunk_type(s) == infer_chunk_type(s) == "periodization"
+
+
+def test_contextualize_skips_chunks_the_hash_dedup_will_skip():
+    """BUG-21: re-ingesting a stored source paid one context call per chunk and
+    changed nothing. Only chunks whose raw_content hash is not stored (and not
+    repeated within the section) reach the contextualizer; every chunk still
+    goes to load_chunks, which records provenance for the stored ones."""
+    import hashlib
+    from unittest.mock import patch
+
+    from processors.chunker import Chunk
+
+    def chunk(text):
+        return Chunk(content=f"[Book | A]\n{text}", raw_content=text, metadata={}, token_count=5)
+
+    stored, new, repeat = chunk("already in the corpus"), chunk("brand new passage"), chunk("brand new passage")
+    proc = _processor()
+    proc.contextualize, proc.context_model = True, "light"
+    cur = proc.vector_loader.conn.cursor.return_value
+    cur.fetchall.return_value = [(hashlib.sha256(b"already in the corpus").hexdigest(),)]
+    target = _target()
+    target.chunker = MagicMock()
+    target.chunker.chunk.return_value = [stored, new, repeat]
+    with patch("processors.contextualizer.contextualize") as ctx:
+        proc.process(_section(ContentType.PROSE), target, new_section_stats())
+    assert ctx.call_args.args[0] == [new]
+    assert proc.vector_loader.load_chunks.call_args.args[0] == [stored, new, repeat]
+    # nothing new: no call at all
+    cur.fetchall.return_value = [(hashlib.sha256(t.encode()).hexdigest(),)
+                                 for t in ("already in the corpus", "brand new passage")]
+    with patch("processors.contextualizer.contextualize") as ctx:
+        proc.process(_section(ContentType.PROSE), target, new_section_stats())
+    ctx.assert_not_called()

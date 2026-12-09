@@ -245,6 +245,20 @@ class PDFExtractor:
             from extractors.ocr_cache import OcrCache
             cache = OcrCache(path, self._vision_model)
         pages: dict[int, str] = {i: text for i in range(n_pages) if cache and (text := cache.get(i)) is not None}
+        # A group is re-sent whole when one of its pages is missing, so its
+        # cached pages come back again — blank when the model declines or drops
+        # them this time. A cached non-blank page always wins (BUG-19).
+        cached_text = {i: t for i, t in pages.items() if t.strip()}
+
+        def keep_cached(start: int, texts: list[str]) -> list[str]:
+            kept = []
+            for i, text in zip(range(start, start + len(texts)), texts, strict=True):
+                if i in cached_text:
+                    self.refused_pages.discard(i + 1)    # nothing lost on this page
+                    text = cached_text[i]
+                kept.append(text)
+            return kept
+
         groups = [
             (start, min(start + _VISION_BATCH_SIZE, n_pages))
             for start in range(0, n_pages, _VISION_BATCH_SIZE)
@@ -258,7 +272,11 @@ class PDFExtractor:
         fresh: list[tuple[int, str]] = []
         if groups and self._batch:
             texts = self._ocr_groups_batched(doc, groups)
-            fresh = list(zip([i for start, end in groups for i in range(start, end)], texts, strict=True))
+            offset = 0
+            for start, end in groups:
+                fresh.extend(zip(range(start, end), keep_cached(start, texts[offset:offset + end - start]),
+                                 strict=True))
+                offset += end - start
         elif groups:
             # OCR-PERF: groups are independent requests, so OCR_CONCURRENCY of
             # them are in flight at once (a 150-page scan went from ~25 min to
@@ -284,7 +302,7 @@ class PDFExtractor:
                     finished, _ = wait(list(in_flight), return_when=FIRST_COMPLETED)
                     for fut in finished:
                         start, end = in_flight.pop(fut)
-                        batch_texts = fut.result()           # a failed group raises after its own retries
+                        batch_texts = keep_cached(start, fut.result())   # a failed group raises after its own retries
                         fresh.extend(zip(range(start, end), batch_texts, strict=True))
                         done_pages += end - start
                         progress.tick(done_pages, f"({sum(len(t) for t in batch_texts):,} chars in pages {start + 1}–{end})")

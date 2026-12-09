@@ -37,7 +37,7 @@ from shared.constants import (
     MACROCYCLE_WEEKS_MAX,
     MACROCYCLE_WEEKS_MIN,
 )
-from shared.db import execute, execute_returning, fetch_one
+from shared.db import execute, execute_returning, fetch_all, fetch_one
 
 logger = logging.getLogger(__name__)
 
@@ -165,23 +165,84 @@ def load_macrocycle(conn, macrocycle_id: int, athlete_id: int) -> dict | None:
                      (macrocycle_id, athlete_id))
 
 
+# A block whose program reached one of these is done with; any other status
+# (draft, active) means the athlete is still on it (get_macrocycle_view's rule).
+FINISHED_BLOCK_STATUSES = frozenset({"completed", "abandoned"})
+
+
+def _block_program_statuses(conn, macrocycle_id: int) -> dict[int, set[str]]:
+    rows = fetch_all(conn, "SELECT macrocycle_block_index AS idx, status FROM generated_programs "
+                           "WHERE macrocycle_id = %s AND macrocycle_block_index IS NOT NULL", (macrocycle_id,))
+    out: dict[int, set[str]] = {}
+    for r in rows or []:
+        out.setdefault(int(r["idx"]), set()).add(str(r["status"]))
+    return out
+
+
 def next_block_index(conn, macrocycle_id: int) -> int:
-    row = fetch_one(conn, "SELECT COALESCE(MAX(macrocycle_block_index), -1) + 1 AS nxt "
-                          "FROM generated_programs WHERE macrocycle_id = %s", (macrocycle_id,))
-    return int(row["nxt"]) if row else 0
+    """The first block index with no program — the block the generate page
+    offers. MAX(index) + 1 skipped a block whose draft had been deleted
+    (BUG-9)."""
+    taken = _block_program_statuses(conn, macrocycle_id)
+    idx = 0
+    while idx in taken:
+        idx += 1
+    return idx
+
+
+def unfinished_blocks_before(conn, macrocycle_id: int, index: int) -> list[int]:
+    """Earlier block indexes whose program is neither completed nor abandoned
+    (a draft that failed, the active block). Generating block `index` while one
+    exists runs two blocks at once — the page hides the button (`can_generate`),
+    and the pipeline refuses too (BUG-9)."""
+    taken = _block_program_statuses(conn, macrocycle_id)
+    return sorted(i for i, statuses in taken.items() if i < index and not statuses & FINISHED_BLOCK_STATUSES)
+
+
+def set_block_weeks(blocks: list[dict], index: int, weeks: int, reason: str) -> list[dict]:
+    """`blocks` with block `index` set to the length its program really has
+    (plan's cold-start cap shortens a first block; BUG-9), noted with why."""
+    out = [dict(b) for b in blocks]
+    b = out[index]
+    note = f"{reason}: {b['weeks']} → {weeks} weeks"
+    out[index] = {**b, "weeks": weeks, "note": f"{b['note']}; {note}" if b.get("note") else note}
+    return out
+
+
+def store_block_weeks(conn, macrocycle_id: int, index: int, weeks: int, reason: str) -> None:
+    """Persist set_block_weeks for a stored macrocycle. The caller commits."""
+    row = fetch_one(conn, "SELECT blocks FROM macrocycles WHERE id = %s FOR UPDATE", (macrocycle_id,))
+    if not row or index >= len(row["blocks"] or []):
+        return
+    execute(conn, "UPDATE macrocycles SET blocks = %s, updated_at = now() WHERE id = %s",
+            (json.dumps(set_block_weeks(row["blocks"], index, weeks, reason)), macrocycle_id))
 
 
 def reflow_after_completion(conn, program_id: int, outcome, today: date | None = None) -> dict | None:
     """Re-fit the program's macrocycle after it completed. Returns
     {"macrocycle_id", "next_index", "message", "finished"} or None when the
-    program is not part of an active macrocycle. The caller commits."""
-    prog = fetch_one(conn, "SELECT athlete_id, macrocycle_id, macrocycle_block_index, "
+    program is not part of an active macrocycle, isn't completed, or its
+    block was already re-flowed. The caller commits.
+
+    BUG-9: without a meet, a held phase inserts a repeat block, so every call
+    grew the plan — two concurrent completes inserted two. The macrocycle row
+    is locked (FOR UPDATE) for the transaction and the completed block is
+    marked `reflowed`; a second call waits for the first to commit, sees the
+    mark and changes nothing."""
+    prog = fetch_one(conn, "SELECT athlete_id, macrocycle_id, macrocycle_block_index, status, "
                            "athlete_snapshot->>'level' AS level FROM generated_programs WHERE id = %s",
                      (program_id,))
     if not prog or prog["macrocycle_id"] is None or prog["macrocycle_block_index"] is None:
         return None
-    mc = load_macrocycle(conn, prog["macrocycle_id"], prog["athlete_id"])
+    if prog.get("status") != "completed":
+        logger.warning(f"Macrocycle re-flow skipped: program {program_id} is {prog.get('status')}, not completed")
+        return None
+    mc = fetch_one(conn, "SELECT * FROM macrocycles WHERE id = %s AND athlete_id = %s FOR UPDATE",
+                   (prog["macrocycle_id"], prog["athlete_id"]))
     if not mc or mc["status"] != "active":
+        return None
+    if prog["macrocycle_block_index"] < len(mc["blocks"]) and mc["blocks"][prog["macrocycle_block_index"]].get("reflowed"):
+        logger.info(f"Macrocycle {mc['id']} block {prog['macrocycle_block_index']} already re-flowed — unchanged")
         return None
     today = today or date.today()
     weeks_left = (mc["competition_date"] - today).days // 7 if mc["competition_date"] else None
@@ -190,6 +251,7 @@ def reflow_after_completion(conn, program_id: int, outcome, today: date | None =
         verdict = verdict.model_dump()
     idx = prog["macrocycle_block_index"]
     blocks, message = reflow(mc["blocks"], idx, verdict, prog["level"] or "intermediate", weeks_left)
+    blocks[idx] = {**blocks[idx], "reflowed": True}
     finished = idx + 1 >= len(blocks)
     execute(conn, "UPDATE macrocycles SET blocks = %s, status = %s, updated_at = now() WHERE id = %s",
             (json.dumps(blocks), "completed" if finished else "active", mc["id"]))

@@ -25,13 +25,14 @@ from shared.constants import (
     MAX_CONTEXT_CHUNKS,
     MAX_FAULT_CHUNKS_IN_CONTEXT,
     MAX_SOURCE_SHARE_IN_PROGRAM,
+    MAX_TEMPLATES_IN_PROMPT,
     RERANK_ENABLED,
     RERANK_TOP_N,
     VECTOR_SEARCH_DEFAULT_TOP_K,
     VECTOR_SEARCH_MIN_SIMILARITY,
 )
 from shared.db import fetch_all
-from shared.exercise_mapping import needs_blocks
+from shared.exercise_mapping import is_competition_lift, is_warmup_set, needs_blocks
 from shared.prilepin import get_prilepin_data, get_prilepin_zone
 
 logger = logging.getLogger(__name__)
@@ -327,7 +328,9 @@ def retrieve_session_context(
     reranker = reranker if reranker is not None else default_reranker(cache)
     top_k = top_k or VECTOR_SEARCH_DEFAULT_TOP_K
     query = build_session_query(athlete_context, plan, session_template, week_target)
-    if query not in cache:
+    if query in cache:
+        candidates = cache[query]
+    else:
         keep = top_k * 2  # headroom for the per-source cap + fault dedupe
         try:
             found = vector_loader.similarity_search(
@@ -337,12 +340,16 @@ def retrieve_session_context(
                 min_similarity=VECTOR_SEARCH_MIN_SIMILARITY,
                 hybrid=HYBRID_SEARCH_ENABLED,
             )
-            cache[query] = rerank_candidates(query, found, reranker, top_k=keep) if reranker is not None else found
+            candidates = rerank_candidates(query, found, reranker, top_k=keep) if reranker is not None else found
+            cache[query] = candidates
         except Exception as e:
+            # Not cached (BUG-2): a transient failure (embedding timeout, a
+            # dropped connection) must not empty this query for every later
+            # session that shares it; the next one searches again.
             logger.warning(f"Vector search failed for session '{session_template.label}': {e}")
-            cache[query] = []
+            candidates = []
     composed = compose_session_context(
-        cache[query],
+        candidates,
         retrieval_context.fault_correction_chunks,
         has_faults=bool(athlete_context.technical_faults),
         state=state,
@@ -425,6 +432,79 @@ def select_available_complexes(complexes: list[dict], available_exercises: list[
     return out
 
 
+def completed_program_references(athlete_context: AthleteContext, plan: ProgramPlan, conn) -> list[dict]:
+    """The athlete's completed programs closest to this plan, shaped like a
+    template (``name``, ``program_structure`` = weeks → sessions → exercises)
+    for `session_prompt.render_template_reference` (FIX-5).
+
+    The ingested `program_templates` never reached a prompt: their
+    `phases_included` was empty on every row, and they are noisy. Only the
+    athlete's own completed blocks are offered now, at most
+    `MAX_TEMPLATES_IN_PROMPT`: the same phase first, then the nearest
+    sessions per week and length, then the most recent. Warm-up ramp sets
+    are left out, so the 700-char line holds the working sets.
+    """
+    athlete_id = (athlete_context.athlete or {}).get("id")
+    if athlete_id is None:
+        return []
+    programs = fetch_all(
+        conn,
+        """
+        SELECT id, name, phase::text AS phase, duration_weeks, sessions_per_week
+        FROM generated_programs
+        WHERE athlete_id = %s AND status = 'completed'
+        ORDER BY (phase::text = %s) DESC,
+                 ABS(sessions_per_week - %s) NULLS LAST,
+                 ABS(duration_weeks - %s) NULLS LAST,
+                 updated_at DESC, id DESC
+        LIMIT %s
+        """,
+        (athlete_id, plan.phase, athlete_context.sessions_per_week,
+         plan.duration_weeks, MAX_TEMPLATES_IN_PROMPT),
+    )
+    if not programs:
+        return []
+    rows = fetch_all(
+        conn,
+        """
+        SELECT ps.program_id, ps.week_number, ps.day_number,
+               se.exercise_name, se.sets, se.reps, se.intensity_pct, se.intensity_reference
+        FROM program_sessions ps
+        JOIN session_exercises se ON se.session_id = ps.id
+        WHERE ps.program_id = ANY(%s)
+        ORDER BY ps.program_id, ps.week_number, ps.day_number, se.exercise_order
+        """,
+        ([p["id"] for p in programs],),
+    )
+    weeks: dict[int, dict[int, dict[int, list[dict]]]] = {}
+    for r in rows:
+        if (is_competition_lift(r["exercise_name"], r["intensity_reference"])
+                and is_warmup_set(r["intensity_reference"], r["intensity_pct"])):
+            continue
+        pct = r.get("intensity_pct")
+        weeks.setdefault(r["program_id"], {}).setdefault(r["week_number"], {}).setdefault(
+            r["day_number"], []).append({
+                "name": r["exercise_name"], "sets": r["sets"], "reps": r["reps"],
+                "intensity_pct": f"{float(pct):g}" if pct is not None else None,
+            })
+    refs = []
+    for p in programs:
+        by_week = weeks.get(p["id"], {})
+        label = (f"{p.get('name') or 'Program'} — your completed {p.get('phase') or '?'} block, "
+                 f"{p.get('duration_weeks') or '?'} wk × {p.get('sessions_per_week') or '?'}/wk")
+        refs.append({
+            "name": label,
+            "notes": "",
+            "program_structure": {"weeks": [
+                {"week_number": w, "sessions": [
+                    {"day": f"Day {d}", "exercises": exs} for d, exs in sorted(days.items())
+                ]}
+                for w, days in sorted(by_week.items())
+            ]},
+        })
+    return refs
+
+
 def retrieve(
     athlete_context: AthleteContext,
     plan: ProgramPlan,
@@ -481,25 +561,8 @@ def retrieve(
             if rows:
                 fault_exercises[family] = rows
 
-    # ── Path B: Template references ───────────────────────────
-    template_references = fetch_all(
-        conn,
-        """
-        SELECT name, program_structure, notes
-        FROM program_templates
-        WHERE athlete_level IN (%s, 'any')
-          AND phases_included @> ARRAY[%s]::training_phase[]
-          AND sessions_per_week BETWEEN %s AND %s
-        ORDER BY source_id
-        LIMIT 3
-        """,
-        (
-            athlete_context.level,
-            plan.phase,
-            athlete_context.sessions_per_week - 1,
-            athlete_context.sessions_per_week + 1,
-        ),
-    )
+    # ── Path B: the athlete's own completed programs (FIX-5) ──
+    template_references = completed_program_references(athlete_context, plan, conn)
 
     # ── Path C: Vector search ─────────────────────────────────
     programming_rationale: list[dict] = []
@@ -602,7 +665,7 @@ def retrieve(
 
     logger.info(
         f"Retrieved: {sum(len(v) for v in fault_exercises.values())} fault exercises, "
-        f"{len(template_references)} template refs, "
+        f"{len(template_references)} completed-program refs, "
         f"{len(programming_rationale)} rationale chunks, "
         f"{len(fault_correction_chunks)} fault chunks, "
         f"{len(available_exercises)} available exercises"

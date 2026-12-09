@@ -149,7 +149,8 @@ def _outcome(verdict):
 
 
 def test_reflow_after_completion_updates_blocks_and_status():
-    prog = {"athlete_id": 1, "macrocycle_id": 5, "macrocycle_block_index": 0, "level": "intermediate"}
+    prog = {"athlete_id": 1, "macrocycle_id": 5, "macrocycle_block_index": 0, "level": "intermediate",
+            "status": "completed"}
     mc = {"id": 5, "status": "active", "competition_date": None, "blocks": _BLOCKS}
     with patch("macrocycle.fetch_one", side_effect=[prog, mc]), patch("macrocycle.execute") as ex:
         info = reflow_after_completion(MagicMock(), 99, _outcome(_HELD))
@@ -160,7 +161,8 @@ def test_reflow_after_completion_updates_blocks_and_status():
 
 
 def test_reflow_after_completion_finishes_on_the_last_block():
-    prog = {"athlete_id": 1, "macrocycle_id": 5, "macrocycle_block_index": 2, "level": "intermediate"}
+    prog = {"athlete_id": 1, "macrocycle_id": 5, "macrocycle_block_index": 2, "level": "intermediate",
+            "status": "completed"}
     mc = {"id": 5, "status": "active", "competition_date": date(2026, 9, 25), "blocks": _BLOCKS}
     with patch("macrocycle.fetch_one", side_effect=[prog, mc]), patch("macrocycle.execute") as ex:
         info = reflow_after_completion(MagicMock(), 99, _outcome({}), today=date(2026, 9, 22))
@@ -171,9 +173,58 @@ def test_reflow_after_completion_ignores_programs_outside_a_macrocycle():
     with patch("macrocycle.fetch_one", return_value={"athlete_id": 1, "macrocycle_id": None,
                                                      "macrocycle_block_index": None, "level": None}):
         assert reflow_after_completion(MagicMock(), 99, _outcome({})) is None
-    prog = {"athlete_id": 1, "macrocycle_id": 5, "macrocycle_block_index": 0, "level": "intermediate"}
+    prog = {"athlete_id": 1, "macrocycle_id": 5, "macrocycle_block_index": 0, "level": "intermediate",
+            "status": "completed"}
     with patch("macrocycle.fetch_one", side_effect=[prog, {"id": 5, "status": "abandoned"}]):
         assert reflow_after_completion(MagicMock(), 99, _outcome({})) is None
+
+
+def test_reflow_after_completion_runs_once_per_block():
+    """BUG-9: without a meet a hold inserts a repeat block, so a second call (two
+    concurrent completes) inserted a second one. The completed block is marked
+    `reflowed` under a row lock; the second call changes nothing."""
+    prog = {"athlete_id": 1, "macrocycle_id": 5, "macrocycle_block_index": 0, "level": "intermediate",
+            "status": "completed"}
+    mc = {"id": 5, "status": "active", "competition_date": None, "blocks": _BLOCKS}
+    with patch("macrocycle.fetch_one", side_effect=[prog, mc]) as fo, patch("macrocycle.execute") as ex:
+        reflow_after_completion(MagicMock(), 99, _outcome(_HELD))
+    assert "FOR UPDATE" in fo.call_args_list[1].args[1]
+    import json as _json
+    stored = _json.loads(ex.call_args[0][2][0])
+    assert stored[0]["reflowed"] is True and len(stored) == 4
+    again = {**mc, "blocks": stored}
+    with patch("macrocycle.fetch_one", side_effect=[prog, again]), patch("macrocycle.execute") as ex:
+        assert reflow_after_completion(MagicMock(), 99, _outcome(_HELD)) is None
+    ex.assert_not_called()
+
+
+def test_reflow_after_completion_needs_a_completed_program():
+    prog = {"athlete_id": 1, "macrocycle_id": 5, "macrocycle_block_index": 0, "level": "intermediate",
+            "status": "active"}
+    with patch("macrocycle.fetch_one", side_effect=[prog]), patch("macrocycle.execute") as ex:
+        assert reflow_after_completion(MagicMock(), 99, _outcome(_HELD)) is None
+    ex.assert_not_called()
+
+
+def test_next_block_is_the_first_index_without_a_program_and_earlier_drafts_block_it():
+    """BUG-9: MAX(index) + 1 skipped a block whose draft was deleted; and a
+    block whose program is still a draft / active holds the next one back."""
+    from macrocycle import next_block_index, unfinished_blocks_before
+    rows = [{"idx": 0, "status": "completed"}, {"idx": 2, "status": "draft"}]
+    with patch("macrocycle.fetch_all", return_value=rows):
+        assert next_block_index(MagicMock(), 5) == 1
+    rows = [{"idx": 0, "status": "completed"}, {"idx": 1, "status": "draft"}, {"idx": 2, "status": "abandoned"}]
+    with patch("macrocycle.fetch_all", return_value=rows):
+        assert next_block_index(MagicMock(), 5) == 3
+        assert unfinished_blocks_before(MagicMock(), 5, 3) == [1]
+        assert unfinished_blocks_before(MagicMock(), 5, 1) == []
+
+
+def test_set_block_weeks_records_the_real_length():
+    from macrocycle import set_block_weeks
+    out = set_block_weeks(_BLOCKS, 0, 4, "first program, capped")
+    assert out[0]["weeks"] == 4 and out[0]["note"] == "first program, capped: 5 → 4 weeks"
+    assert _BLOCKS[0]["weeks"] == 5 and out[1:] == _BLOCKS[1:]           # the input is untouched
 
 
 # ── plan(block=…) ────────────────────────────────────────────────────────────
@@ -203,7 +254,8 @@ def test_new_macrocycle_is_stored_and_block_one_returned():
     assert (mc_id, idx) == (8, 0) and block["phase"] == "accumulation"
     blocks, comp_date = create.call_args[0][2], create.call_args[0][3]
     assert sum(b["weeks"] for b in blocks) == 10 and comp_date == date(2026, 12, 1)
-    conn.commit.assert_called_once()
+    # BUG-9: committed with the program record, so a PLAN failure rolls it back
+    conn.commit.assert_not_called()
 
 
 def test_new_macrocycle_dry_run_stores_nothing(capsys):
@@ -218,7 +270,8 @@ def test_existing_macrocycle_returns_the_next_block():
     import orchestrator
     mc = {"id": 5, "status": "active", "blocks": _BLOCKS}
     with patch("orchestrator.load_macrocycle", return_value=mc), \
-         patch("orchestrator.next_block_index", return_value=1):
+         patch("orchestrator.next_block_index", return_value=1), \
+         patch("orchestrator.unfinished_blocks_before", return_value=[]):
         assert orchestrator._macrocycle_block(MagicMock(), 1, _octx(), 5, None, False) == (5, 1, _BLOCKS[1])
 
 
@@ -227,9 +280,42 @@ def test_exhausted_macrocycle_is_marked_completed():
     mc = {"id": 5, "status": "active", "blocks": _BLOCKS}
     with patch("orchestrator.load_macrocycle", return_value=mc), \
          patch("orchestrator.next_block_index", return_value=3), \
+         patch("orchestrator.unfinished_blocks_before", return_value=[]), \
          patch("orchestrator.execute") as ex:
         assert orchestrator._macrocycle_block(MagicMock(), 1, _octx(), 5, None, False) == (5, 3, None)
     assert "completed" in ex.call_args[0][1]
+
+
+def test_a_block_is_not_generated_while_an_earlier_one_is_unfinished():
+    import orchestrator
+    mc = {"id": 5, "status": "active", "blocks": _BLOCKS}
+    with patch("orchestrator.load_macrocycle", return_value=mc), \
+         patch("orchestrator.next_block_index", return_value=2), \
+         patch("orchestrator.unfinished_blocks_before", return_value=[1]), \
+         pytest.raises(ValueError, match="block 2 is not completed"):
+        orchestrator._macrocycle_block(MagicMock(), 1, _octx(), 5, None, False)
+
+
+def test_a_cold_start_cap_is_written_back_to_the_block():
+    """BUG-9: plan caps a first program at COLD_START_MAX_WEEKS even under a
+    block; the stored block now says the length the program has."""
+    import orchestrator
+
+    from shared.constants import COLD_START_MAX_WEEKS
+    block = {"phase": "accumulation", "weeks": COLD_START_MAX_WEEKS + 2, "note": ""}
+    capped = MagicMock(duration_weeks=COLD_START_MAX_WEEKS)
+    with patch("orchestrator._macrocycle_block", return_value=(8, 0, block)), \
+         patch("orchestrator.plan", return_value=capped), \
+         patch("orchestrator.store_block_weeks") as store:
+        orchestrator._plan_or_resume(MagicMock(), None, 1, _octx(), None, None, new_macrocycle=True,
+                                     macrocycle_id=None, macrocycle_weeks=None, duration_weeks=None, dry_run=False)
+    assert store.call_args.args[1:4] == (8, 0, COLD_START_MAX_WEEKS)
+    with patch("orchestrator._macrocycle_block", return_value=(8, 0, {**block, "weeks": COLD_START_MAX_WEEKS})), \
+         patch("orchestrator.plan", return_value=capped), \
+         patch("orchestrator.store_block_weeks") as store:
+        orchestrator._plan_or_resume(MagicMock(), None, 1, _octx(), None, None, new_macrocycle=True,
+                                     macrocycle_id=None, macrocycle_weeks=None, duration_weeks=None, dry_run=False)
+    store.assert_not_called()
 
 
 def test_foreign_or_inactive_macrocycle_raises():
@@ -253,9 +339,23 @@ def test_generate_run_passes_a_new_macrocycle():
 
 
 def test_generate_run_passes_the_next_block():
-    with patch("web.jobs.submit_generation", return_value="job1") as sub:
+    with patch("web.jobs.submit_generation", return_value="job1") as sub, \
+         patch("web.queries.program.get_macrocycle_view", return_value=_view()):
         _client().post("/generate/run", data={"macrocycle_id": "5"})
     assert sub.call_args.kwargs["macrocycle"] == {"id": 5}
+
+
+def test_generate_run_refuses_a_block_the_page_would_not_offer():
+    """BUG-9: the page hides the button until the current block is completed,
+    but the route queued a direct POST, skipping the block whose draft failed."""
+    with patch("web.jobs.submit_generation") as sub, \
+         patch("web.queries.program.get_macrocycle_view", return_value=_view(can_generate=False)):
+        r = _client().post("/generate/run", data={"macrocycle_id": "5"})
+    assert r.status_code == 409 and not sub.called
+    with patch("web.jobs.submit_generation") as sub, \
+         patch("web.queries.program.get_macrocycle_view", return_value=None):
+        r = _client().post("/generate/run", data={"macrocycle_id": "6"})
+    assert r.status_code == 422 and not sub.called
 
 
 @pytest.mark.parametrize("data", [{"macrocycle": "on", "macrocycle_weeks": "3"},
@@ -306,7 +406,10 @@ def test_program_page_shows_the_timeline_for_a_block():
     with patch("web.queries.program.get_program", return_value=_program(macrocycle_id=5, id=11)), \
          patch("web.queries.program.get_program_weeks", return_value=[]), \
          patch("web.queries.program.get_program_volume_by_week", return_value=[]), \
-         patch("web.queries.program.get_macrocycle_view", return_value=_view()) as view:
+         patch("web.queries.program.get_macrocycle_view", return_value=_view()) as view, \
+         patch("web.queries.dashboard.get_athlete_timezone", return_value="UTC"), \
+         patch("web.queries.share.sources_by_session", return_value={}), \
+         patch("web.queries.adapt.preview", return_value={"maxes": None, "adapt": None}):
         r = _client().get("/program/11")
     assert r.status_code == 200 and "Macrocycle · 12 weeks" in r.text and "border-2 border-navy" in r.text
     assert view.call_args[0][1:] == (1, 5)

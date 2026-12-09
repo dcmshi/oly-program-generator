@@ -16,6 +16,8 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from fastapi.testclient import TestClient
@@ -51,6 +53,19 @@ async def _db_override():
 
 
 app.dependency_overrides[get_db] = _db_override
+
+
+@pytest.fixture(autouse=True)
+def _athlete_timezone_utc():
+    """Routes that date things in the athlete's timezone (the program page's
+    current week, UX-10) read it from the DB; `_mock_conn` can't answer an
+    await. A test that cares about the zone patches it again inside — the
+    innermost patch wins."""
+    with patch("web.queries.dashboard.get_athlete_timezone", return_value="UTC"), \
+         patch("web.queries.share.sources_by_session", return_value={}), \
+         patch("web.queries.adapt.preview", return_value={"maxes": None, "adapt": None}), \
+         patch("web.routers.program._redose_link", return_value=None):  # FEAT-4 / GEN-3
+        yield
 
 
 def _make_session_cookie(data: dict) -> str:
@@ -176,7 +191,8 @@ def test_dashboard_no_program():
     with patch("web.queries.dashboard.get_active_program", return_value=None):
         with patch("web.queries.program.get_athlete_maxes", return_value=[]):
             with patch("web.queries.dashboard.get_lift_ratios", return_value={}):
-                with patch("web.queries.dashboard.get_goal_progress", return_value=None):
+                with patch("web.queries.dashboard.get_goal_progress", return_value=None), \
+                     patch("web.queries.dashboard.get_athlete_timezone", return_value="UTC"):
                     r = _client.get("/")
     assert r.status_code == 200, f"Expected 200, got {r.status_code}"
     assert b"No program" in r.content or b"Generate" in r.content, "Expected no-program state"
@@ -204,13 +220,69 @@ def test_dashboard_marks_a_draft_and_keeps_panels_swappable():
     with ExitStack() as stack:
         for target, value in (("get_active_program", _program(status="draft")), ("get_current_week_sessions", []),
                               ("get_adherence", {"prescribed": 0, "logged": 0, "pct": 0}), ("get_warnings", []),
-                              ("get_lift_ratios", {}), ("get_goal_progress", None), ("get_athlete_timezone", "UTC")):
+                              ("get_lift_ratios", {}), ("get_goal_progress", None), ("get_athlete_timezone", "UTC"),
+                              ("get_saved_session_count", 0)):
             stack.enter_context(patch(f"web.queries.dashboard.{target}", return_value=value))
         stack.enter_context(patch("web.queries.program.get_athlete_maxes", return_value=[]))
         r = _client.get("/")
     assert "Draft — review it and activate it" in r.text
     assert 'id="goal-progress"' in r.text and 'id="lift-ratios"' in r.text
     assert "hx-swap-oob" not in r.text                     # only the max routes swap out-of-band
+
+
+def _dashboard(program, sessions=(), next_week=(), session_detail=None, saved=0):
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        weeks = iter([list(sessions), list(next_week)])
+        stack.enter_context(patch("web.queries.dashboard.get_current_week_sessions",
+                                  side_effect=lambda *a: next(weeks)))
+        for target, value in (("get_active_program", program),
+                              ("get_adherence", {"prescribed": 0, "logged": 0, "pct": 0}), ("get_warnings", []),
+                              ("get_lift_ratios", {}), ("get_goal_progress", None),
+                              ("get_saved_session_count", saved)):
+            stack.enter_context(patch(f"web.queries.dashboard.{target}", return_value=value))
+        stack.enter_context(patch("web.queries.program.get_athlete_maxes", return_value=[]))
+        detail = stack.enter_context(patch("web.queries.log_session.get_session_with_exercises",
+                                           return_value=session_detail))
+        return _client.get("/"), detail
+
+
+def _session(sid, day, logged=False):
+    return {"id": sid, "day_number": day, "session_label": f"Day {day}", "estimated_duration_minutes": 60,
+            "focus_area": "snatch", "log_id": 9 if logged else None, "overall_rpe": None}
+
+
+def test_dashboard_puts_the_next_unlogged_session_first_with_its_exercises():
+    """UX-4: the next session to train, with its exercises, at the top."""
+    detail = {"id": 12, "week_number": 1, "day_number": 2, "session_label": "Clean day",
+              "exercises": [{"exercise_name": "Clean", "sets": 4, "reps": 2, "absolute_weight_kg": 90.0,
+                             "complex_id": None, "notes": None}]}
+    r, fetch = _dashboard(_program(), sessions=[_session(11, 1, logged=True), _session(12, 2)], session_detail=detail)
+    assert r.status_code == 200 and "Next session · Week 1 · Day 2" in r.text
+    assert "Clean day" in r.text and "90 kg" in r.text and 'href="/log/12"' in r.text
+    assert fetch.call_args.args[1] == 12
+
+
+def test_dashboard_rolls_the_next_session_into_next_week():
+    from datetime import date
+    r, fetch = _dashboard(_program(start_date=date.today().isoformat()),          # week 1 of 6
+                          sessions=[_session(11, 1, logged=True)], next_week=[_session(21, 1)],
+                          session_detail={"id": 21, "week_number": 2, "day_number": 1,
+                                          "session_label": "W2", "exercises": []})
+    assert fetch.call_args.args[1] == 21 and "Next session · Week 2 · Day 1" in r.text
+
+
+def test_dashboard_shows_a_draft_as_a_draft():
+    """UX-15: no week maths, no adherence and no logging for a draft."""
+    draft = _program(status="draft", generation_params={"resume": {"plan": {}}},
+                     rationale="# Generation Aborted — Cost Limit\n…", duration_weeks=4, sessions_per_week=4)
+    r, fetch = _dashboard(draft, saved=6)
+    assert "6 of 16 sessions generated" in r.text and "Generation Aborted — Cost Limit" in r.text
+    assert "Week 1 of" not in r.text and "Log session" not in r.text and "Adherence" not in r.text
+    fetch.assert_not_called()
+    clean = _program(status="draft", generation_params={"resume": {"plan": {}}}, rationale="# Why\n…")
+    r, _ = _dashboard(clean, saved=16)
+    assert "Nothing is scheduled until it is activated" in r.text
 
 
 def test_dashboard_query_never_prefers_an_eval_draft():
@@ -264,6 +336,28 @@ def test_program_detail_renders():
     assert b"Accumulation Block" in r.content
 
 
+def test_program_detail_opens_the_current_week_of_an_active_program():
+    """UX-10: the week the athlete is in opens, not always week 1; a draft opens week 1."""
+    import re
+    from datetime import date, timedelta
+    weeks = [{**w, "week_number": n} for n in (1, 2, 3) for w in _week_data()]
+    start = (date.today() - timedelta(days=15)).isoformat()   # day 15 → week 3
+
+    def open_weeks(status):
+        with patch("web.queries.program.get_program",
+                   return_value=_program(status=status, start_date=start, duration_weeks=3)), \
+             patch("web.queries.program.get_program_weeks", return_value=weeks), \
+             patch("web.queries.program.get_program_volume_by_week", return_value=[]), \
+             patch("web.queries.dashboard.get_athlete_timezone", return_value="UTC"):
+            r = _client.get("/program/1")
+        assert r.status_code == 200
+        return re.findall(r"<details[^>]*\bopen\b[^>]*>\s*<summary[^>]*>\s*<div[^>]*>\s*"
+                          r'<span class="font-semibold">Week (\d+)</span>', r.text)
+
+    assert open_weeks("active") == ["3"]
+    assert open_weeks("draft") == ["1"]
+
+
 def test_program_detail_shows_the_coach_brief_only_when_present():
     """COACH-1: generation_params.coach is rendered as the program's brief."""
     coach = {"phase": "intensification", "sessions_per_week": 3, "strength_limiters": [],
@@ -296,10 +390,14 @@ def test_program_detail_404_for_missing():
 
 def test_program_activate():
     # a draft can be activated (audit5 web-L1 requires draft status)
-    with patch("web.queries.program.activate_program", return_value=None):
+    from shared.timeutil import today_in_tz
+    with patch("web.queries.program.activate_program", return_value=None) as mock_activate, \
+         patch("web.queries.dashboard.get_athlete_timezone", return_value="Pacific/Kiritimati"):
         with patch("web.queries.program.get_program", side_effect=[_program(status="draft"), _program(status="active")]):
             r = _client.post("/program/1/activate")
     assert r.status_code == 200, f"Expected 200, got {r.status_code}"
+    # BUG-13: week 1 starts on activation, in the athlete's timezone
+    assert mock_activate.call_args.args[1:] == (1, 1, today_in_tz("Pacific/Kiritimati"))
 
 
 def test_program_abandon():
@@ -315,6 +413,91 @@ def test_program_detail_404_for_unowned():
     with patch("web.queries.program.get_program", return_value=_program(athlete_id=2)):
         r = _client.get("/program/1")
     assert r.status_code == 404, f"Expected 404, got {r.status_code}"
+
+
+def test_redose_maxes_applies_the_fresh_preview_and_reloads():
+    """FEAT-4: the route recomputes the preview, writes it, records it."""
+    from redose import RowChange
+    change = RowChange(id=9, week_number=3, day_number=1, exercise_name="Snatch", old_pct=80, new_pct=80,
+                       old_sets=4, new_sets=4, old_kg=80.0, new_kg=84.0)
+    found = {"maxes": {"changes": [change], "lines": [], "sessions": 1}, "adapt": None}
+    with patch("web.queries.program.get_program", return_value=_program(status="active")), \
+         patch("web.queries.adapt.preview", return_value=found), \
+         patch("web.queries.adapt.apply_changes", return_value=1) as mock_apply, \
+         patch("web.queries.adapt.record", return_value=None) as mock_record:
+        r = _client.post("/program/1/redose-maxes")
+    assert r.status_code == 200 and r.headers["HX-Redirect"] == "/program/1"
+    assert mock_apply.call_args.args[1:] == (1, [change])
+    assert mock_record.call_args.kwargs["adaptation"] is None
+
+
+def test_adapt_409_when_not_active_or_nothing_to_change():
+    """GEN-3: only the active program, and only while the logs still call for it."""
+    with patch("web.queries.program.get_program", return_value=_program(status="completed")), \
+         patch("web.queries.adapt.apply_changes") as mock_apply:
+        assert _client.post("/program/1/adapt").status_code == 409
+    with patch("web.queries.program.get_program", return_value=_program(status="active")), \
+         patch("web.queries.adapt.apply_changes") as mock_apply:      # fixture preview: nothing
+        assert _client.post("/program/1/adapt").status_code == 409
+    assert not mock_apply.called
+
+
+def _swap_row(**kw):
+    row = {"id": 5, "exercise_name": "Power Snatch", "exercise_id": 3, "intensity_pct": 75,
+           "intensity_reference": "snatch", "absolute_weight_kg": 75.0, "complex_id": None, "notes": None,
+           "session_id": 9, "week_number": 2, "day_number": 1, "program_id": 1, "athlete_id": 1,
+           "status": "active", "phase": "accumulation", "movement_family": "snatch", "logged": False}
+    return {**row, **kw}
+
+
+def test_exercise_swap_stays_in_the_offered_list():
+    """FEAT-1: a swap must be one of the same-family options; it re-doses the row."""
+    opts = ["Hang Snatch", "Snatch"]
+    with patch("web.queries.session_edit.editable_exercise", return_value=_swap_row()), \
+         patch("web.queries.session_edit.swap_options", return_value=opts), \
+         patch("web.queries.adapt.effective_maxes", return_value={"snatch": 100.0}), \
+         patch("web.queries.session_edit.apply_swap", return_value=None) as mock_swap:
+        form = _client.get("/program/1/exercise/5/swap")
+        bad = _client.post("/program/1/exercise/5/swap", data={"exercise_name": "Back Squat"})
+        ok = _client.post("/program/1/exercise/5/swap", data={"exercise_name": "Hang Snatch"})
+    assert form.status_code == 200 and "Hang Snatch" in form.text
+    assert bad.status_code == 422
+    assert ok.status_code == 200 and ok.headers["HX-Redirect"] == "/program/1"
+    assert mock_swap.call_count == 1 and mock_swap.call_args.args[2] == "Hang Snatch"
+
+
+def test_exercise_swap_refused_on_logged_or_finished_or_unowned():
+    for row, code in ((_swap_row(logged=True), 409), (_swap_row(status="completed"), 409),
+                      (_swap_row(athlete_id=2), 404), (None, 404)):
+        with patch("web.queries.session_edit.editable_exercise", return_value=row), \
+             patch("web.queries.session_edit.apply_swap") as mock_swap:
+            r = _client.post("/program/1/exercise/5/swap", data={"exercise_name": "Snatch"})
+        assert r.status_code == code and not mock_swap.called, (row, r.status_code)
+
+
+def test_session_regenerate_submits_a_job_and_polls_to_the_program():
+    sess = {"id": 9, "session_label": "Snatch", "athlete_id": 1, "status": "draft",
+            "resumable_plan": True, "logged": False}
+    with patch("web.queries.session_edit.editable_session", return_value=sess), \
+         patch("web.jobs.submit_session_regeneration", return_value="job9") as submit:
+        r = _client.post("/program/1/session/2/1/regenerate", data={"note": "  no jerks  "})
+    assert r.status_code == 200 and "/regenerate/job9" in r.text
+    assert submit.call_args.args[1:4] == (1, 2, 1) and submit.call_args.kwargs["note"] == "no jerks"
+    with patch("web.jobs.get_job_status", return_value={"status": "done", "error": None}):
+        done = _client.get("/program/1/session/2/1/regenerate/job9")
+    assert done.headers["HX-Redirect"] == "/program/1"
+    with patch("web.jobs.get_job_status", return_value={"status": "failed", "error": "No new version"}):
+        failed = _client.get("/program/1/session/2/1/regenerate/job9")
+    assert "No new version" in failed.text and "hx-trigger" not in failed.text
+
+
+def test_session_regenerate_refused_without_a_plan_snapshot():
+    sess = {"id": 9, "session_label": "Snatch", "athlete_id": 1, "status": "active",
+            "resumable_plan": False, "logged": False}
+    with patch("web.queries.session_edit.editable_session", return_value=sess), \
+         patch("web.jobs.submit_session_regeneration") as submit:
+        r = _client.post("/program/1/session/2/1/regenerate", data={"note": ""})
+    assert r.status_code == 409 and not submit.called
 
 
 def test_program_activate_404_for_unowned():
@@ -384,6 +567,45 @@ def test_program_delete_owned_succeeds():
             r = _client.delete("/program/1")
     assert r.status_code == 200, f"Expected 200, got {r.status_code}"
     assert mock_delete.called, "delete_program should run for owned program"
+
+
+def _delete_with_job(status_name, program_status="draft", job_id="jid"):
+    """DELETE /program/1 with the athlete's in-flight guard naming a job in
+    `status_name` (an arq JobStatus member name)."""
+    from arq.jobs import JobStatus
+    from web import jobs
+    job = MagicMock()
+
+    async def _status():
+        return JobStatus[status_name]
+    job.status = _status
+
+    async def _inflight(athlete_id):
+        return job_id
+    with patch("web.queries.program.get_program", return_value=_program(status=program_status)), \
+         patch("web.queries.program.delete_program", return_value=None) as mock_delete, \
+         patch.object(jobs, "_arq_pool", MagicMock()), \
+         patch.object(jobs, "get_inflight_job_id", _inflight), \
+         patch("arq.jobs.Job", return_value=job):
+        r = _client.delete("/program/1", headers={"HX-Request": "true"})
+    return r, mock_delete
+
+
+def test_program_delete_refuses_a_draft_while_its_generation_runs():
+    """BUG-10: deleting the draft the worker is writing made its next session
+    save hit the FK, after the session had been paid for."""
+    for status in ("queued", "in_progress", "deferred"):
+        r, mock_delete = _delete_with_job(status)
+        assert r.status_code == 409, (status, r.status_code)
+        assert not mock_delete.called
+        assert "generation is running" in r.text
+    # a finished job behind a stale guard doesn't block, nor does a non-draft
+    r, mock_delete = _delete_with_job("complete")
+    assert r.status_code == 200 and mock_delete.called
+    r, mock_delete = _delete_with_job("in_progress", program_status="completed")
+    assert r.status_code == 200 and mock_delete.called
+    r, mock_delete = _delete_with_job("in_progress", job_id=None)
+    assert r.status_code == 200 and mock_delete.called
 
 
 def test_log_form_404_for_unowned_session():
@@ -729,6 +951,37 @@ def test_exercise_log_nan_weight_never_promotes():
     assert not mock_promote.called, "nan weight must never reach maybe_promote_max (audit2-M1)"
 
 
+def test_exercise_log_promotes_with_the_log_date_and_stored_make_rate():
+    """BUG-12: the promotion was dated with the server's today and ignored the
+    make rate; it now gets the log's own date and the stored (bounded) rate."""
+    from datetime import date
+    from decimal import Decimal
+    tle = {**_tle(), "make_rate": Decimal("0.00")}
+    with patch("web.queries.log_session.get_log_by_id", return_value=_log()), \
+         patch("web.queries.log_session.create_exercise_log", return_value=5), \
+         patch("web.queries.log_session.maybe_promote_max", return_value=False) as mock_promote, \
+         patch("web.queries.log_session.get_session_with_exercises", return_value=_session_detail()), \
+         patch("web.queries.log_session.get_logged_exercises", return_value=[]), \
+         patch("web.queries.log_session.get_exercise_log_entry", return_value=tle):
+        r = _client.post("/log/10/exercise", data={
+            "exercise_name": "Snatch", "session_exercise_id": "1",
+            "weight_kg": "105", "sets_completed": "1", "reps_per_set": "1", "make_rate": "0",
+        })
+    assert r.status_code == 200, r.status_code
+    args, kwargs = mock_promote.call_args
+    assert args[3] == 105.0 and args[4] == date(2026, 1, 1)
+    assert kwargs["make_rate"] == 0.0
+
+    with patch("web.queries.log_session.get_log_by_id", return_value=_log()), \
+         patch("web.queries.log_session.update_exercise_log", return_value=None), \
+         patch("web.queries.log_session.maybe_promote_max", return_value=False) as mock_promote, \
+         patch("web.queries.log_session.get_exercise_log_entry", return_value=_tle()):
+        r = _client.post("/log/10/exercise/5", data={"weight_kg": "106"})
+    assert r.status_code == 200
+    args, kwargs = mock_promote.call_args
+    assert args[4] == date(2026, 1, 1) and kwargs["make_rate"] == 0.9
+
+
 def test_update_exercise_log_inf_weight_never_promotes():
     with patch("web.queries.log_session.get_log_by_id", return_value=_log()), \
          patch("web.queries.log_session.update_exercise_log", return_value=None), \
@@ -917,6 +1170,66 @@ def test_setup_rejects_unknown_biological_sex():
     assert not mock_create.called
 
 
+def _session_of(response) -> dict:
+    """Decode the signed Starlette session cookie a response sets."""
+    from itsdangerous import TimestampSigner
+    raw = response.cookies.get("session")
+    return json.loads(base64.b64decode(TimestampSigner(get_settings().secret_key).unsign(raw)))
+
+
+def test_setup_starts_a_fresh_session():
+    """BUG-22: an admin creating an account while logged in handed it is_admin —
+    /setup set athlete_id / athlete_name over the old session without clearing it."""
+    client = TestClient(app, follow_redirects=False)
+    client.cookies.set("session", _make_session_cookie(
+        {"athlete_id": 1, "athlete_name": "Admin", "is_admin": True, "acting_athlete_id": 3}))
+    with patch("web.queries.setup.username_taken", return_value=False), \
+         patch("web.queries.setup.create_athlete", return_value=42), \
+         patch("web.queries.setup.create_maxes", return_value=None), \
+         patch("web.queries.setup.create_goal", return_value=None):
+        r = client.post("/setup", data=_setup_form())
+    assert r.status_code == 303, r.status_code
+    assert _session_of(r) == {"athlete_id": 42, "athlete_name": "New Guy"}
+
+
+def test_setup_and_profile_check_the_unconstrained_fields():
+    """BUG-22: lift_emphasis / competition_experience / weight_class are VARCHAR
+    columns and training_age_years NUMERIC(4,1) — the form's options and max
+    were client-side only."""
+    bad = ({"lift_emphasis": "all_snatch"}, {"competition_experience": "olympic_gold"},
+           {"weight_class": "x" * 30}, {"training_age_years": "500"})
+    for fields in bad:
+        with patch("web.queries.setup.username_taken", return_value=False), \
+             patch("web.queries.setup.create_athlete", return_value=1) as mock_create:
+            r = _client.post("/setup", data=_setup_form(**fields))
+        assert r.status_code == 422 and not mock_create.called, fields
+        with patch("web.queries.profile.get_athlete", return_value=_full_athlete()), \
+             patch("web.queries.profile.get_active_goal", return_value=None), \
+             patch("web.queries.profile.update_profile", return_value=None) as mock_up:
+            r = _client.post("/profile/update", data={"name": "T", "level": "intermediate", **fields})
+        assert r.status_code == 422 and not mock_up.called, fields
+
+    captured = {}
+
+    async def _update(conn, athlete_id, data):
+        captured.update(data)
+    with patch("web.queries.profile.update_profile", side_effect=_update), \
+         patch("web.queries.profile.get_athlete", return_value=_full_athlete()), \
+         patch("web.queries.profile.get_active_goal", return_value=None):
+        r = _client.post("/profile/update", data={
+            "name": "T", "level": "intermediate", "lift_emphasis": "cj_biased",
+            "competition_experience": "national", "weight_class": "+109", "training_age_years": "6.5",
+            "technical_faults": ["slow_turnover", "made_up_fault", "slow_turnover"],
+            "strength_limiters": ["squat_limited", "bogus"],
+            "available_equipment": ["blocks", "spaceship"],
+        })
+    assert r.status_code == 200, r.status_code          # redirected to the profile page
+    assert captured["technical_faults"] == ["slow_turnover"]
+    assert captured["strength_limiters"] == ["squat_limited"]
+    assert captured["available_equipment"] == ["blocks"]
+    assert (captured["lift_emphasis"], captured["weight_class"]) == ("cj_biased", "+109")
+
+
 # ── WEB-M9: a Redis outage must not 500 every rate-limited route ──────────────
 
 def test_limiter_serves_requests_when_redis_is_down():
@@ -1014,7 +1327,8 @@ def test_complete_response_keeps_export_controls_alive():
 def test_program_detail_has_outcome_area_target():
     with patch("web.queries.program.get_program", return_value=_program()):
         with patch("web.queries.program.get_program_weeks", return_value=_week_data()):
-            with patch("web.queries.program.get_program_volume_by_week", return_value=[]):
+            with patch("web.queries.program.get_program_volume_by_week", return_value=[]), \
+                 patch("web.queries.dashboard.get_athlete_timezone", return_value="UTC"):
                 r = _client.get("/program/1")
     assert r.status_code == 200
     assert 'id="outcome-area"' in r.text, "complete's hx-target must exist in the page"
@@ -1027,7 +1341,8 @@ def test_program_detail_header_badge_is_not_oob():
     there would make htmx relocate it on any later swap."""
     with patch("web.queries.program.get_program", return_value=_program()):
         with patch("web.queries.program.get_program_weeks", return_value=_week_data()):
-            with patch("web.queries.program.get_program_volume_by_week", return_value=[]):
+            with patch("web.queries.program.get_program_volume_by_week", return_value=[]), \
+                 patch("web.queries.dashboard.get_athlete_timezone", return_value="UTC"):
                 r = _client.get("/program/1")
     assert r.status_code == 200
     assert 'id="status-badge"' in r.text
@@ -1484,7 +1799,8 @@ def test_log_session_date_script_reaches_the_page():
 # ── FE-H4: status changes must re-render the action buttons ───────────────────
 
 def test_activate_response_drops_the_activate_button():
-    with patch("web.queries.program.activate_program", return_value=None):
+    with patch("web.queries.program.activate_program", return_value=None), \
+         patch("web.queries.dashboard.get_athlete_timezone", return_value="UTC"):
         with patch("web.queries.program.get_program",
                    side_effect=[_program(status="draft"), _program(status="active")]):
             r = _client.post("/program/1/activate")
@@ -1675,7 +1991,8 @@ def test_share_page_needs_at_least_one_id():
 def test_program_actions_link_to_the_share_page():
     with patch("web.queries.program.get_program", return_value=_program()), \
          patch("web.queries.program.get_program_weeks", return_value=_week_data()), \
-         patch("web.queries.program.get_program_volume_by_week", return_value=[]):
+         patch("web.queries.program.get_program_volume_by_week", return_value=[]), \
+         patch("web.queries.dashboard.get_athlete_timezone", return_value="UTC"):
         r = _client.get("/program/1")
     assert 'href="/program/share.html?ids=1"' in r.text
 
@@ -1726,3 +2043,100 @@ def test_program_resume_rejects_unowned_finished_or_busy():
          patch("web.jobs.submit_generation", side_effect=_jobs.GenerationInFlightError("busy")):
         r = _client.post("/program/1/resume")
     assert r.status_code == 409 and "already running" in r.text
+
+
+# ── UX-2 / GEN-4: the generation status partial ──────────────────────────────
+
+_RESUME_PARAMS = {"resume": {"plan": {}}}
+
+
+def _status(job, program=None, draft=None, progress=None):
+    with patch("web.jobs.get_job_status", return_value=job), \
+         patch("web.queries.program.get_program", return_value=program), \
+         patch("web.queries.program.latest_stopped_draft", return_value=draft), \
+         patch("web.queries.program.generation_progress", return_value=progress):
+        return _client.get("/generate/status/jid")
+
+
+def test_status_names_a_cost_stop_instead_of_reporting_success():
+    stopped = _program(status="draft", id=42, generation_params=_RESUME_PARAMS,
+                       rationale="# Generation Aborted — Cost Limit\nStopped before W3D1.")
+    r = _status({"status": "done", "program_id": 42, "error": None, "duration_seconds": 500}, program=stopped)
+    assert "Stopped before the end: Generation Aborted — Cost Limit" in r.text
+    assert "Program generated" not in r.text and 'href="/program/42"' in r.text
+
+
+def test_status_reports_a_clean_program_as_generated():
+    done = _program(status="draft", id=42, generation_params=_RESUME_PARAMS, rationale="# Why this block\n…")
+    r = _status({"status": "done", "program_id": 42, "error": None, "duration_seconds": 300}, program=done)
+    assert "Program generated" in r.text and "Stopped" not in r.text
+
+
+def test_a_failed_job_links_the_draft_it_left():
+    draft = _program(status="draft", id=43, generation_params=_RESUME_PARAMS, rationale=None)
+    r = _status({"status": "failed", "program_id": None, "error": "Program generation failed.",
+                 "duration_seconds": None}, draft=draft)
+    assert "Generation failed" in r.text and 'href="/program/43"' in r.text
+    assert "Generation stopped before the end" in r.text
+
+
+def test_a_continued_job_is_polled_on_its_new_id():
+    r = _status({"status": "running", "job_id": "j2", "continued": True, "program_id": 42,
+                 "error": None, "duration_seconds": 570})
+    assert 'hx-get="/generate/status/j2"' in r.text and "continuing" in r.text
+
+
+def test_a_running_job_shows_sessions_saved_and_spend():
+    from decimal import Decimal
+    r = _status({"status": "running", "program_id": None, "error": None, "duration_seconds": None},
+                progress={"program_id": 42, "planned": 24, "saved": 9, "spent": Decimal("0.3125")})
+    assert "9 of 24 sessions" in r.text and "$0.31" in r.text
+    r = _status({"status": "running", "program_id": None, "error": None, "duration_seconds": None})
+    assert "sessions" not in r.text                                  # before PLAN has inserted the draft
+
+
+def test_program_page_shows_the_stored_audit():
+    """FEAT-3: generation_params.audit reaches the user, errors first."""
+    audit = {"version": 2, "counts": {"error": 1, "warning": 1, "info": 0}, "findings": [
+        {"severity": "warning", "check": "drift", "message": "snatch family changed", "week": 2, "day": 1,
+         "exercise": None},
+        {"severity": "error", "check": "ceiling", "message": "above the week's ceiling 85%", "week": 3, "day": 2,
+         "exercise": "Snatch"},
+        {"severity": "info", "check": "x", "message": "not shown", "week": None, "day": None, "exercise": None},
+    ]}
+    with patch("web.queries.program.get_program",
+               return_value=_program(status="draft", generation_params={"audit": audit})), \
+         patch("web.queries.program.get_program_weeks", return_value=_week_data()), \
+         patch("web.queries.program.get_program_volume_by_week", return_value=[]):
+        text = " ".join(_client.get("/program/1").text.split())
+    assert "Checks: <span class=\"text-red-700\">1 error</span>" in text and "1 warning" in text
+    assert text.index("above the week&#39;s ceiling") < text.index("snatch family changed")
+    assert "W3D2 · Snatch: above" in text and "not shown" not in text
+    with patch("web.queries.program.get_program", return_value=_program(generation_params={"model": "m"})), \
+         patch("web.queries.program.get_program_weeks", return_value=_week_data()), \
+         patch("web.queries.program.get_program_volume_by_week", return_value=[]):
+        assert "Checks:" not in _client.get("/program/1").text      # programs made before the audit
+
+
+def test_program_page_explains_each_exercise_with_its_cited_sources():
+    """FEAT-2: the selection rationale, labels taken out, and the sources they name."""
+    weeks = _week_data()
+    weeks[0]["sessions"][0]["exercises"][0]["selection_rationale"] = "Builds turnover speed [C2, C3]."
+    sources = {"1-1": {"C2": {"title": "Olympic Weightlifting", "author": "Everett", "type": "book"},
+                       "C3": {"title": "Olympic Weightlifting", "author": "Everett", "type": "book"}}}
+    with patch("web.queries.program.get_program", return_value=_program()), \
+         patch("web.queries.program.get_program_weeks", return_value=weeks), \
+         patch("web.queries.program.get_program_volume_by_week", return_value=[]), \
+         patch("web.queries.share.sources_by_session", return_value=sources):
+        text = " ".join(_client.get("/program/1").text.split())
+    assert "Builds turnover speed.</p>" in text and "[C2" not in text
+    assert text.count("Olympic Weightlifting · Everett") == 1                 # one line per source
+
+
+def test_exercise_why_reads_label_lists_and_bare_numbers():
+    from web.queries.share import exercise_why
+    srcs = {"C1": {"title": "A", "author": None, "type": "book"}, "C4": {"title": "B", "author": "x", "type": "web"}}
+    out = exercise_why({"selection_rationale": "Fixes the pull [C1] and the catch [4]."}, srcs)
+    assert out["why"] == "Fixes the pull and the catch." and [s["title"] for s in out["sources"]] == ["A", "B"]
+    assert exercise_why({"selection_rationale": None}, srcs) is None
+

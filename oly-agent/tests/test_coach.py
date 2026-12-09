@@ -162,7 +162,7 @@ def test_prompt_section_is_empty_without_a_brief():
 
 
 def test_session_prompt_carries_the_brief_above_the_marker_only_when_set():
-    from generate import split_prompt_for_caching
+    from session_prompt import split_prompt_for_caching
     from tests.test_generate_utils import _make_athlete, _make_prompt
 
     assert "## Coach Instructions" not in _make_prompt()   # golden fixtures stay byte-identical

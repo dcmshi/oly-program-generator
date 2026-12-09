@@ -383,6 +383,10 @@ CHUNK_TITLE_MAX_CHARS: int = 300
 # chunk); a week of his exercise-selection listings is ~150 (3-4 per chunk).
 # 0.4 cut the listings into 1-2-week chunks of ~300 chars.
 WEEK_BOUNDARY_FLUSH_FRACTION: float = 0.7
+# A paragraph counts as a table when at least this share of its lines are
+# tab- or pipe-delimited rows; an oversized table is split by rows with its
+# header repeated in each piece (chunker._split_table, RAGX-4).
+TABLE_MIN_ROW_SHARE: float = 0.6
 
 # ── Chunk quarantine (JEV-1a) ──────────────────────────────────────
 # quarantine_chunks.py marks a chunk non-content when Jev's calibrated
@@ -471,6 +475,61 @@ CONTEXTUALIZE_CONCURRENCY: int = 6
 # 1 = fully sequential. Four matches OCR_CONCURRENCY's per-key headroom on
 # OpenRouter; a 48-session block drops from ~13 min of LLM time to ~5.
 GENERATION_WEEK_CONCURRENCY: int = 4
+# GEN-4: a web generation stopped by the job time limit is continued
+# automatically (a resume of the same draft) up to this many times, and only
+# while each run saves new sessions. The cost guard carries the spend across.
+GENERATION_MAX_AUTO_RESUMES: int = 3
+# UX-2: a failed generation job links the resumable draft it left, if one
+# was created within this many minutes (a job runs ≤ 10 min).
+STOPPED_DRAFT_LOOKBACK_MINUTES: int = 30
+# UX-16: a lift ratio within this fraction of its target range reads
+# "slightly" high / low on the dashboard, not the same flag as a wide miss.
+LIFT_RATIO_NEAR_TOLERANCE: float = 0.03
+# GEN-3: a mid-block adaptation is offered only once this many sessions of the
+# active program have been logged since the last one applied (a single hard
+# day must not cut the rest of the block). The size of the cut comes from
+# phase_progression.compute_load_deltas, the same thresholds as the next block.
+MIDBLOCK_ADAPT_MIN_LOGGED_SESSIONS: int = 3
+# A working competition-lift set is never re-dosed below this % of max.
+MIDBLOCK_ADAPT_MIN_INTENSITY_PCT: float = 60.0
+# GEN-2: after the audit, one repair round regenerates the sessions behind its
+# empty-slot and weekly-volume errors (at most this many), keeping a candidate
+# only when the re-audit has fewer errors and no new one. Off = the audit only
+# reports. Skipped on capped (eval) runs and with less than
+# AUDIT_REPAIR_MIN_SECONDS_LEFT before the job deadline, so EXPLAIN keeps its time.
+AUDIT_REPAIR_ENABLED: bool = True
+# ── FEAT-7: competition day (competition_day.py) — principle ids in brackets ──
+# Second → third attempt jump cap: snatch 5 kg [226, 1357], C&J 7.5 kg [227, 1358].
+COMP_THIRD_JUMP_MAX_KG: dict[str, float] = {"snatch": 5.0, "clean_and_jerk": 7.5}
+# Second → third jump as a share of the third, before the cap; the first jump is
+# at least as big (a decreasing / equal series [2017]). With 3 %, an opener lands
+# near 93-94 % of the third — under the "95 %+ is too heavy" warning [2651].
+COMP_JUMP_SHARE: float = 0.03
+# A goal target above the best lift is planned as the third attempt only up to
+# this multiple of the best; beyond it the plan is built on the best.
+COMP_THIRD_MAX_OVER_BEST: float = 1.03
+COMP_ATTEMPT_ROUND_KG: float = 1.0         # attempts are chosen in whole kilos
+# Warm-ups: from ≥ 50 % of the best [1346], 5-7 sets [1333], singles above the
+# first two [1332, 3603]; the last one at ~90 % of the opener in the snatch
+# [1336], ~94 % in the C&J [1337].
+COMP_WARMUP_START_PCT: float = 50.0
+COMP_WARMUP_SETS: int = 6
+COMP_WARMUP_LAST_OF_OPENER: dict[str, float] = {"snatch": 0.90, "clean_and_jerk": 0.94}
+# Timing in attempts on the platform, not the clock [1347, 1350]: the last
+# warm-up 3 attempts before the opener (2-4 [1348]), earlier ones 3 attempts
+# apart (≈ 3-4 min; 2-4 min between warm-ups [1334], never over 5 [228]),
+# at ~1.1 min per attempt (1-1.25 [1359]).
+COMP_WARMUP_BUFFER_ATTEMPTS: int = 3
+COMP_WARMUP_ATTEMPTS_BETWEEN: int = 3
+COMP_MINUTES_PER_ATTEMPT: float = 1.1
+# ── UX-5: display units (web/units.py) — stored in exercise_preferences.prefs,
+# never read by the planner or the prompt; loads stay kg in the database.
+DISPLAY_UNITS: tuple[str, ...] = ("kg", "lb")
+LB_PER_KG: float = 2.20462262
+PLATE_BARS_KG: tuple[int, ...] = (20, 15, 10)     # men's / women's / technique bar
+PLATES_KG: tuple[float, ...] = (25, 20, 15, 10, 5, 2.5, 2, 1.5, 1, 0.5)   # per side, competition set
+AUDIT_REPAIR_MAX_SESSIONS: int = 4
+AUDIT_REPAIR_MIN_SECONDS_LEFT: float = 150.0
 # Week 1's same-day session, summarised into later weeks' prompts as the
 # block's template (exercise names, sets x reps @ %), capped at this length.
 BLOCK_TEMPLATE_MAX_CHARS: int = 400
@@ -514,6 +573,11 @@ ACCESSORY_MINE_MIN_SOURCES: int = 6
 # named in 2–5 sources).
 ACCESSORY_MINE_MIN_SOURCES_CONFIRMED: int = 2
 ACCESSORY_MINE_MIN_PRESCRIPTIONS: int = 2      # mentions with sets/reps before a typical value is set
+
+# Ingest resume (BUG-4): a started / processing run whose last heartbeat
+# (`ingestion_runs.checkpoint_data.heartbeat_at`, written at every checkpoint)
+# is older than this is taken to be a crashed process and is resumed.
+INGEST_STALE_RUN_MINUTES: int = 30
 ACCESSORY_MINE_PASSAGES_PER_CALL: int = 5     # amortises the ≈2.4k-token schema overhead
 ACCESSORY_MINE_PASSAGE_CHARS: int = 4000      # chunk median ≈ 3.8k chars
 ACCESSORY_MINE_MAX_TOKENS: int = 2048

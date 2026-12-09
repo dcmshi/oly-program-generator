@@ -115,6 +115,51 @@ async def submit_generation(athlete_id: int, dry_run: bool = False, request_id: 
     return job.job_id
 
 
+async def submit_session_regeneration(athlete_id: int, program_id: int, week: int, day: int,
+                                     note: str | None = None, request_id: str = "-") -> str:
+    """FEAT-1: enqueue one session's regenerate. It holds the same per-athlete
+    in-flight guard as a program generation — one paid job at a time — and
+    athlete_id is again the first positional arg (ownership, W-L4)."""
+    if _arq_pool is None:
+        raise RuntimeError("ARQ pool not initialised — is Redis running?")
+    if not await _arq_pool.set(_inflight_key(athlete_id), "1", nx=True, ex=INFLIGHT_TTL_SECONDS):
+        raise GenerationInFlightError(f"Athlete {athlete_id} already has a generation in flight")
+    try:
+        job = await _arq_pool.enqueue_job("run_session_regeneration", athlete_id, program_id, week, day,
+                                          note=note, request_id=request_id)
+        if job is None:
+            raise RuntimeError("ARQ did not enqueue the regenerate job")
+    except BaseException:
+        try:
+            await _arq_pool.delete(_inflight_key(athlete_id))
+        except Exception as cleanup_err:
+            logger.warning(f"In-flight guard cleanup failed (TTL will expire it): {cleanup_err}")
+        raise
+    try:
+        await _arq_pool.set(_inflight_key(athlete_id), job.job_id, ex=INFLIGHT_TTL_SECONDS)
+    except Exception as e:
+        logger.warning(f"Could not stamp in-flight guard with job id (TTL still applies): {e}")
+    logger.info(f"Job {job.job_id}: regenerate W{week}D{day} of program {program_id} (athlete {athlete_id})")
+    return job.job_id
+
+
+async def generation_running(athlete_id: int) -> bool:
+    """True while the athlete's in-flight guard names a queued or running ARQ
+    job (BUG-10). The guard alone isn't enough: it outlives a finished job until
+    the next status poll (or its TTL), and a stale guard must not block deletes.
+    Fails open — with Redis unreachable no generation can be running either."""
+    job_id = await get_inflight_job_id(athlete_id)
+    if not job_id or _arq_pool is None:
+        return False
+    try:
+        from arq.jobs import Job, JobStatus
+        status = await Job(job_id, _arq_pool).status()
+    except Exception as e:
+        logger.warning(f"In-flight job status lookup failed for athlete {athlete_id}: {e}")
+        return False
+    return status in (JobStatus.queued, JobStatus.deferred, JobStatus.in_progress)
+
+
 async def get_inflight_job_id(athlete_id: int) -> str | None:
     """Return the athlete's in-flight generation job id, if there is one.
 
@@ -169,6 +214,16 @@ async def get_job_status(job_id: str, athlete_id: int) -> dict:
         try:
             result = await job.result(timeout=None)
             program_id = result.get("program_id")
+            regen = result.get("regen")
+            if regen is not None:
+                # FEAT-1: a single-session regenerate reports its own outcome
+                return {
+                    "status": "done" if regen.get("ok") else "failed",
+                    "program_id": program_id,
+                    "error": regen.get("error"),
+                    "regen": regen,
+                    "duration_seconds": result.get("duration_seconds"),
+                }
             # orchestrator.run returns None on failure and the ARQ job still
             # completes normally, so a failed (fully paid) run reported as
             # "done" with no program_id — which the template paints as the green
@@ -182,6 +237,17 @@ async def get_job_status(job_id: str, athlete_id: int) -> dict:
                     "status": "failed",
                     "program_id": None,
                     "error": "Program generation failed. Check server logs for details.",
+                    "duration_seconds": result.get("duration_seconds"),
+                }
+            if result.get("continued_job_id"):
+                # GEN-4: the time limit stopped it and the worker queued a resume
+                # — keep the page polling, on the new job
+                return {
+                    "status": "running",
+                    "job_id": result["continued_job_id"],
+                    "continued": True,
+                    "program_id": program_id,
+                    "error": None,
                     "duration_seconds": result.get("duration_seconds"),
                 }
             return {

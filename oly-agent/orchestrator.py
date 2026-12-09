@@ -17,35 +17,60 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import date
-from decimal import Decimal
 from pathlib import Path
 
 import program_store
 from assess import assess
+from audit_repair import accept, error_keys, repair_targets
 from coach import CoachConstraints, apply_constraints
 from explain import explain
-from generate import build_session_prompt, generate_session_with_retries
-from macrocycle import create_macrocycle, load_macrocycle, next_block_index, plan_blocks
+from generate import generate_session_with_retries
+from macrocycle import (
+    create_macrocycle,
+    load_macrocycle,
+    next_block_index,
+    plan_blocks,
+    store_block_weeks,
+    unfinished_blocks_before,
+)
 from macrocycle import macrocycle_weeks as macrocycle_weeks_for
-from models import AthleteContext, BlockAnchor, ProgramPlan, RetrievalContext, SessionTemplate, WeekTarget
+from max_test import MAX_TEST_LABEL, compute_max_test_day, compute_peak_week
+from max_test import build_max_test_session as _build_max_test_session
+from models import AthleteContext, BlockAnchor, ProgramPlan, RetrievalContext, SessionTemplate
 from phase_profiles import PHASE_PROFILES
 from phase_profiles import wave_anchor_weeks as _wave_anchor_weeks
 from plan import plan
 from principle_matcher import build_session_state, select_principles
-from program_audit import audit_program, load_citation_context, load_program_sessions, session_plans_from_plan
+from program_audit import (
+    audit_program,
+    last_attempt_id,
+    load_citation_context,
+    load_program_sessions,
+    session_plans_from_plan,
+    supersede_attempts,
+)
+from program_resume import ANCHOR_SCHEME_WAVES, ResumeError
+from program_resume import apply_plan_snapshot as _apply_plan_snapshot
+from program_resume import load_resume as _load_resume
+from program_resume import load_saved_sessions as _load_saved_sessions
+from program_resume import plan_snapshot as _plan_snapshot
+from program_resume import reopen_draft as _reopen_draft
+from program_resume import snapshot_anchor_scheme as _snapshot_anchor_scheme
 from retrieve import build_session_query, retrieve, retrieve_session_context
+from session_prompt import build_session_prompt
 from validate import validate_session
 from weight_resolver import apply_projected_maxes, attach_source_chunk_ids, resolve_exercise_ids, resolve_weights
 
 from shared.config import Settings
 from shared.constants import (
+    AUDIT_REPAIR_ENABLED,
+    AUDIT_REPAIR_MIN_SECONDS_LEFT,
     BLOCK_TEMPLATE_MAX_CHARS,
     GENERATION_WEEK_CONCURRENCY,
     MAX_CONTEXT_CHUNKS,
     MAX_PRINCIPLES_IN_PROMPT,
 )
 from shared.db import execute, fetch_all, get_connection
-from shared.formulas import round_kg
 from shared.llm import FlexUnavailable, create_llm_client, estimate_cost
 
 logging.basicConfig(
@@ -267,51 +292,6 @@ def _create_program_record(conn, athlete_id: int, athlete_context: AthleteContex
     return program_id
 
 
-# ── Resume (RESUME-1) ──────────────────────────────────────────
-
-MAX_TEST_LABEL = "Max Testing — Snatch & Clean & Jerk"
-# Week anchoring (AUD-4 / DOG-2e), recorded in the resume snapshot so a resume
-# keeps the scheme the draft's saved weeks were generated under
-ANCHOR_SCHEME_WAVES = "waves"            # a mid-block deload starts a new wave (DOG-2e)
-ANCHOR_SCHEME_FIRST_WEEK = "first_week"  # every week on the first (pre-DOG-2e drafts)
-_PLAN_SNAPSHOT_FIELDS = ("phase", "duration_weeks", "sessions_per_week", "deload_week",
-                         "intensity_ceiling_override", "max_complexity")
-
-
-class ResumeError(ValueError):
-    """The program can't be resumed (not this athlete's, not a draft, or made
-    before generation_params.resume existed)."""
-
-
-def _plan_snapshot(program_plan: ProgramPlan) -> dict:
-    """The plan's shape — everything generation reads except the principle and
-    chunk lists, which a resume reloads — plus the week-anchoring scheme the
-    draft was generated under."""
-    return {
-        **{f: getattr(program_plan, f) for f in _PLAN_SNAPSHOT_FIELDS},
-        "weekly_targets": [asdict(w) for w in program_plan.weekly_targets],
-        "session_templates": [asdict(t) for t in program_plan.session_templates],
-        "anchor_scheme": ANCHOR_SCHEME_WAVES,
-    }
-
-
-def _snapshot_anchor_scheme(snap: dict) -> str:
-    """The anchoring a resumed draft was generated under. A snapshot without the
-    key predates DOG-2e, when every week was anchored on the first — resuming
-    it under waves would anchor the weeks after a mid-block deload on a
-    different week than the ones already saved."""
-    return snap.get("anchor_scheme") or ANCHOR_SCHEME_FIRST_WEEK
-
-
-def _apply_plan_snapshot(program_plan: ProgramPlan, snap: dict) -> ProgramPlan:
-    return dataclasses.replace(
-        program_plan,
-        **{f: snap[f] for f in _PLAN_SNAPSHOT_FIELDS if f in snap},
-        weekly_targets=[WeekTarget(**w) for w in snap["weekly_targets"]],
-        session_templates=[SessionTemplate(**t) for t in snap["session_templates"]],
-    )
-
-
 def _plan_or_resume(conn, settings, athlete_id: int, athlete_context, coach_constraints, resume: dict | None, *,
                     new_macrocycle: bool, macrocycle_id: int | None, macrocycle_weeks: int | None,
                     duration_weeks: int | None, dry_run: bool) -> tuple | None:
@@ -342,6 +322,14 @@ def _plan_or_resume(conn, settings, athlete_id: int, athlete_context, coach_cons
         program_plan = plan(athlete_context, conn, settings, duration_weeks=duration_weeks, block=mc_block,
                             phase=forced_phase,
                             intensity_cap=coach_constraints.intensity_cap if coach_constraints else None)
+        if (mc_block is not None and mc_id is not None and mc_index is not None and not dry_run
+                and program_plan.duration_weeks != int(mc_block["weeks"])):
+            # BUG-9: plan's cold-start cap shortens a first program even under a
+            # block; store the length the program really has, or the timeline
+            # (start weeks, total) disagrees with it. Commits with the program.
+            logger.info(f"Macrocycle {mc_id} block {mc_index + 1}: {mc_block['weeks']} → "
+                        f"{program_plan.duration_weeks} weeks (first-program cap)")
+            store_block_weeks(conn, mc_id, mc_index, program_plan.duration_weeks, "first program, capped")
     logger.info("Step 2 complete", extra={"step": "plan", "duration_seconds": round(time.perf_counter() - _t0, 2)})
     return program_plan, ((mc_id, mc_index) if mc_id is not None else None)
 
@@ -392,15 +380,35 @@ def _finish_program(g: "_GenerationRun", conn, outcomes: list, *, total_planned:
 
     # ── Whole-program audit (AGENT-0a) — deterministic, never fails the program
     audit = _audit_program(g, conn, program_id, max_sessions if capped else None)
+    if not capped:
+        # GEN-2: one repair round over the audit's slot / volume errors
+        repaired_audit, repaired = _repair_from_audit(g, conn, audit)
+        if repaired:
+            audit = _audit_program(g, conn, program_id, None) or repaired_audit
+            fixed = {f"W{w}D{d}" for w, d in repaired}
+            failed_sessions = [s for s in failed_sessions if s not in fixed]
+            flagged_sessions = [s for s in flagged_sessions if s not in fixed]
+            all_sessions_data = [s for s in all_sessions_data if (s["week"], s["day"]) not in repaired]
+            all_sessions_data += [{"week": s["week"], "day": s["day"], "label": s["label"],
+                                   "exercises": s["exercises"]}
+                                  for s in load_program_sessions(conn, program_id, fetch=fetch_all)
+                                  if (s["week"], s["day"]) in repaired]
+            all_sessions_data.sort(key=lambda s: (s["week"], s["day"]))
+        cumulative_cost = g.spend.spent
 
     # ── Step 6: EXPLAIN ───────────────────────────────────
     logger.info("=== Step 6: EXPLAIN ===")
     _t0 = time.perf_counter()
-    rationale, cumulative_cost = _explain_program(g, all_sessions_data, cumulative_cost, audit)
+    explained, cumulative_cost = _explain_program(g, all_sessions_data, cumulative_cost, audit)
+    skipped = explained.startswith(RATIONALE_SKIPPED_MARKER)
     rationale = _prefix_rationale_warnings(
-        rationale, max_sessions if capped else None, len(all_sessions_data), total_planned, failed_sessions,
-        flagged_sessions,
+        "" if skipped else explained, max_sessions if capped else None, len(all_sessions_data), total_planned,
+        failed_sessions, flagged_sessions,
     )
+    if skipped:
+        # the skip note heads the rationale: is_resumable matches a stopped-run
+        # marker at the start, and a flagged / partial banner above it hid it
+        rationale = f"{explained}\n\n{rationale}".rstrip()
     execute(
         conn,
         "UPDATE generated_programs SET rationale = %s, updated_at = NOW() WHERE id = %s",
@@ -415,66 +423,6 @@ def _finish_program(g: "_GenerationRun", conn, outcomes: list, *, total_planned:
         extra={"program_id": program_id, "total_cost_usd": round(cumulative_cost, 4)},
     )
     return program_id
-
-
-def _load_resume(conn, program_id: int, athlete_id: int) -> dict:
-    rows = fetch_all(conn, "SELECT athlete_id, status, generation_params FROM generated_programs WHERE id = %s",
-                     (program_id,))
-    if not rows or rows[0]["athlete_id"] != athlete_id:
-        raise ResumeError(f"Program {program_id} not found for athlete {athlete_id}")
-    if rows[0]["status"] != "draft":
-        raise ResumeError(f"Program {program_id} is {rows[0]['status']}, not a draft — only a draft can be resumed")
-    params = rows[0]["generation_params"] or {}
-    if isinstance(params, str):
-        params = json.loads(params)
-    resume = params.get("resume")
-    if not resume:
-        raise ResumeError(f"Program {program_id} was generated before resume support — generate a new program")
-    return resume
-
-
-def _reopen_draft(conn, program_id: int) -> tuple[dict, dict | None, float]:
-    """(saved sessions by (week, day), the max-test session or None, spend so
-    far). Sessions stored empty (generation failed) are deleted so they are
-    generated again; a training log on one is detached first (DOG-2j)."""
-    sessions = fetch_all(conn, "SELECT id, week_number, day_number, session_label FROM program_sessions "
-                               "WHERE program_id = %s ORDER BY week_number, day_number, id", (program_id,))
-    exercises = fetch_all(conn, """
-        SELECT se.* FROM session_exercises se JOIN program_sessions ps ON ps.id = se.session_id
-        WHERE ps.program_id = %s ORDER BY se.session_id, se.exercise_order""", (program_id,))
-    by_session: dict[int, list[dict]] = {}
-    for ex in exercises:
-        by_session.setdefault(ex["session_id"], []).append(
-            {k: (float(v) if isinstance(v, Decimal) else v)     # numeric columns arrive as Decimal
-             for k, v in ex.items() if k not in ("id", "session_id", "created_at")})
-    saved: dict[tuple[int, int], dict] = {}
-    max_test, empty = None, []
-    for s in sessions:
-        row = {"week": s["week_number"], "day": s["day_number"], "label": s["session_label"],
-               "session_id": s["id"], "exercises": by_session.get(s["id"], [])}
-        if s["session_label"] == MAX_TEST_LABEL:
-            max_test = row
-        elif not row["exercises"]:
-            empty.append(s["id"])
-        else:
-            saved[(s["week_number"], s["day_number"])] = row
-    if empty:
-        # Every empty session is regenerated, so every one must go: a kept row
-        # would collide with the regenerated one on UNIQUE(program_id, week,
-        # day). A training log on one is kept and detached, as delete_program
-        # does (training_logs.session_id has no ON DELETE CASCADE); an empty
-        # session has no session_exercises, so no log exercise points into it.
-        execute(conn, "UPDATE training_logs SET session_id = NULL WHERE session_id = ANY(%s)", (empty,))
-        execute(conn, "DELETE FROM program_sessions WHERE id = ANY(%s)", (empty,))
-    spent = fetch_all(conn, "SELECT COALESCE(SUM(estimated_cost_usd), 0) AS spent FROM generation_log "
-                            "WHERE program_id = %s", (program_id,))[0]["spent"]
-    execute(conn, "UPDATE generated_programs SET generation_params = generation_params || "
-                  "jsonb_build_object('resumed_at', COALESCE(generation_params->'resumed_at', '[]'::jsonb) "
-                  "|| to_jsonb(NOW()::text)), updated_at = NOW() WHERE id = %s", (program_id,))
-    conn.commit()
-    logger.info(f"Resuming program {program_id}: {len(saved)} session(s) kept, {len(empty)} failed one(s) "
-                f"to regenerate, ${float(spent):.4f} spent so far")
-    return saved, max_test, float(spent)
 
 
 def _abort_reason(outcomes: list, n_sessions: int, total_planned: int,
@@ -546,30 +494,43 @@ def _add_max_test_session(conn, program_id: int, athlete_context: AthleteContext
     })
 
 
+def _audit_report(g: "_GenerationRun", conn, program_id: int, max_sessions: int | None) -> dict:
+    """`program_audit` over the program as stored on `conn` (uncommitted rows
+    included) — computed, not stored."""
+    plans = session_plans_from_plan(g.program_plan, g.athlete_context.level)
+    if max_sessions is not None:
+        plans = plans[:max_sessions]
+    sessions = load_program_sessions(conn, program_id, fetch=fetch_all)
+    retrieval_sets, chunk_texts = load_citation_context(conn, program_id, fetch=fetch_all)
+    athlete = g.athlete_context.athlete if isinstance(g.athlete_context.athlete, dict) else {}
+    return audit_program(
+        sessions, plans,
+        coach=_coach_record(g.athlete_context),
+        avoid=(athlete.get("exercise_preferences") or {}).get("avoid") or [],
+        faults=list(g.athlete_context.technical_faults or []),
+        retrieval_sets=retrieval_sets, chunk_texts=chunk_texts,
+    )
+
+
 def _audit_program(g: "_GenerationRun", conn, program_id: int, max_sessions: int | None) -> dict | None:
     """Run `program_audit` over the stored program (sessions as saved, the max
     test and resumed sessions included) and store the report in
     generation_params.audit. Any failure is logged and returns None — the
     audit never fails a program or triggers a paid call (AGENT-0a)."""
     try:
-        plans = session_plans_from_plan(g.program_plan, g.athlete_context.level)
-        if max_sessions is not None:
-            plans = plans[:max_sessions]
-        sessions = load_program_sessions(conn, program_id, fetch=fetch_all)
-        retrieval_sets, chunk_texts = load_citation_context(conn, program_id, fetch=fetch_all)
-        athlete = g.athlete_context.athlete if isinstance(g.athlete_context.athlete, dict) else {}
-        report = audit_program(
-            sessions, plans,
-            coach=_coach_record(g.athlete_context),
-            avoid=(athlete.get("exercise_preferences") or {}).get("avoid") or [],
-            faults=list(g.athlete_context.technical_faults or []),
-            retrieval_sets=retrieval_sets, chunk_texts=chunk_texts,
-        )
+        report = _audit_report(g, conn, program_id, max_sessions)
+        # RAGX-6: the uncited-session count sits beside the report, so a
+        # program generated without knowledge context is visible at a glance
         execute(conn, "UPDATE generated_programs SET generation_params = "
-                      "COALESCE(generation_params, '{}'::jsonb) || jsonb_build_object('audit', %s::jsonb) "
-                      "WHERE id = %s", (json.dumps(report, default=str), program_id))
+                      "COALESCE(generation_params, '{}'::jsonb) || jsonb_build_object('audit', %s::jsonb, "
+                      "'sessions_without_context', %s::int) "
+                      "WHERE id = %s", (json.dumps(report, default=str), report.get("sessions_without_context"),
+                                        program_id))
         conn.commit()
         logger.info(f"Program audit: {report['counts']}", extra={"program_id": program_id})
+        if report.get("sessions_without_context"):
+            logger.warning(f"Program {program_id}: {report['sessions_without_context']} session(s) generated "
+                           f"with no knowledge context", extra={"program_id": program_id})
         return report
     except Exception as e:                      # noqa: BLE001 — the audit is advisory
         logger.warning(f"Program audit failed (non-fatal): {e}")
@@ -578,6 +539,94 @@ def _audit_program(g: "_GenerationRun", conn, program_id: int, max_sessions: int
         except Exception:                       # noqa: BLE001
             pass
         return None
+
+
+def _repair_from_audit(g: "_GenerationRun", conn, report: dict | None) -> tuple[dict | None, set]:
+    """GEN-2: one repair round over the audit's empty-slot and weekly-volume
+    errors (`audit_repair.repair_targets`). Every target is regenerated with
+    the finding in its dynamic tail, then swapped in alone and kept only when
+    the re-audit has fewer errors and no new one (`audit_repair.accept`); a
+    rejected candidate is rolled back and its attempts marked superseded.
+    Returns (the audit of what is now stored, the (week, day) slots repaired).
+    Never fails the program: any error (a flag outage too) keeps it as it was.
+    """
+    if not AUDIT_REPAIR_ENABLED or not report or not error_keys(report):
+        return report, set()
+    if g.deadline is not None and g.deadline - time.monotonic() < AUDIT_REPAIR_MIN_SECONDS_LEFT:
+        logger.info("Audit repair skipped: too close to the job deadline")
+        return report, set()
+    program_id = g.program_id
+    try:
+        plans = session_plans_from_plan(g.program_plan, g.athlete_context.level)
+        sessions = load_program_sessions(conn, program_id, fetch=fetch_all)
+        logged = {(r["week_number"], r["day_number"]) for r in fetch_all(conn, """
+            SELECT ps.week_number, ps.day_number FROM program_sessions ps
+            JOIN training_logs tl ON tl.session_id = ps.id WHERE ps.program_id = %s""", (program_id,))}
+        targets = [t for t in repair_targets(report, sessions, plans) if (t[0], t[1]) not in logged]
+        if not targets:
+            return report, set()
+        logger.info(f"Audit repair: regenerating {', '.join(f'W{w}D{d}' for w, d, _ in targets)}")
+        before_id = last_attempt_id(fetch_all, conn, program_id)
+        saved, _max_test, _empty = _load_saved_sessions(conn, program_id)
+        slots = {(w, d) for w, d, _ in targets}
+        rg = dataclasses.replace(
+            g, saved_sessions={k: v for k, v in saved.items() if k not in slots},
+            generate_only=slots, session_notes={(w, d): note for w, d, note in targets}, defer_save=True)
+        last_week = max(w for w, _, _ in targets)
+        schedule = [(wt, lim) for wt, lim in _schedule_weeks(g.program_plan, None) if wt.week_number <= last_week]
+        spent_before = g.spend.spent
+        outcomes = _run_weeks(rg, conn, schedule, 1)
+        conn.commit()                       # the attempts' generation_log rows: paid whatever is kept
+        new = {(s["week"], s["day"]): s for o in outcomes for s in o.sessions
+               if s.get("session_id") is None and (s["week"], s["day"]) in slots}
+        templates = {t.day_number: t for t in g.program_plan.session_templates}
+        current, repaired, rejected = report, set(), []
+        for w, d, _note in targets:
+            cand = new.get((w, d))
+            if not cand or not cand["exercises"] or d not in templates:
+                rejected.append(f"W{w}D{d}")
+                supersede_attempts(execute, conn, program_id, w, d, after_id=before_id)
+                conn.commit()
+                continue
+            execute(conn, "DELETE FROM program_sessions WHERE program_id = %s AND week_number = %s "
+                          "AND day_number = %s", (program_id, w, d))
+            program_store.insert_session(conn, program_id, w, d, label=templates[d].label,
+                                         focus_area=templates[d].primary_movement, exercises=cand["exercises"])
+            supersede_attempts(execute, conn, program_id, w, d, up_to_id=before_id)
+            after = _audit_report(g, conn, program_id, None)
+            if accept(current, after):
+                conn.commit()
+                repaired.add((w, d))
+                current = after
+            else:
+                conn.rollback()
+                supersede_attempts(execute, conn, program_id, w, d, after_id=before_id)
+                conn.commit()
+                rejected.append(f"W{w}D{d}")
+        execute(conn, "UPDATE generated_programs SET generation_params = COALESCE(generation_params, '{}'::jsonb) "
+                      "|| jsonb_build_object('repair', %s::jsonb) WHERE id = %s",
+                (json.dumps({"targets": [f"W{w}D{d}" for w, d, _ in targets],
+                             "repaired": sorted(f"W{w}D{d}" for w, d in repaired), "rejected": rejected,
+                             "cost_usd": round(g.spend.spent - spent_before, 4)}), program_id))
+        conn.commit()
+        logger.info(f"Audit repair: {len(repaired)} of {len(targets)} kept, "
+                    f"${g.spend.spent - spent_before:.4f}", extra={"program_id": program_id})
+        return current, repaired
+    except (Exception, FlexUnavailable) as e:   # noqa: BLE001 — a repair never fails the program
+        logger.warning(f"Audit repair failed (program kept as it was): {e}")
+        try:
+            conn.rollback()
+        except Exception:                       # noqa: BLE001
+            pass
+        return report, set()
+
+
+RATIONALE_SKIPPED_MARKER = "# Rationale Skipped"     # web.queries.program._STOPPED_RATIONALE_MARKERS
+RATIONALE_SKIPPED_TIME_LIMIT = (
+    f"{RATIONALE_SKIPPED_MARKER} — Time Limit\n"
+    "The sessions were generated, but the job's time limit was reached before "
+    "the rationale step. Use \"Resume generation\" to write the rationale."
+)
 
 
 def _explain_program(g: "_GenerationRun", all_sessions_data: list[dict], cumulative_cost: float,
@@ -593,6 +642,13 @@ def _explain_program(g: "_GenerationRun", all_sessions_data: list[dict], cumulat
             "the rationale step. Re-run generation with a higher limit to "
             "get a full program rationale."
         ), cumulative_cost
+    if g.deadline is not None and time.monotonic() > g.deadline:
+        # BUG-7: the deadline was only checked before a session started, so a
+        # late session plus EXPLAIN ran past the job timeout — arq reported the
+        # job failed while this thread went on to write a complete program.
+        # The note is a stopped-run marker: "Resume generation" re-runs EXPLAIN.
+        logger.warning("Skipping EXPLAIN — job deadline reached")
+        return RATIONALE_SKIPPED_TIME_LIMIT, cumulative_cost
     rationale, _in_tokens, _out_tokens, explain_cost = explain(
         athlete_context=g.athlete_context,
         plan=g.program_plan,
@@ -600,6 +656,7 @@ def _explain_program(g: "_GenerationRun", all_sessions_data: list[dict], cumulat
         llm_client=g.llm_client,
         settings=g.settings,
         audit=audit,
+        deadline=g.deadline,
     )
     # The explain call is paid too — count it (AGT-L7); billed when OpenRouter says
     return rationale, cumulative_cost + explain_cost
@@ -811,6 +868,14 @@ class _GenerationRun:
     # in the draft being resumed — replayed, never regenerated
     saved_sessions: dict[tuple[int, int], dict] = field(default_factory=dict)
     anchor_scheme: str = ANCHOR_SCHEME_WAVES     # a resumed pre-DOG-2e draft: ANCHOR_SCHEME_FIRST_WEEK
+    # FEAT-1: regenerate only these (week, day) slots — every other slot is
+    # replayed when saved and skipped when not (None = generate every slot)
+    generate_only: set[tuple[int, int]] | None = None
+    # FEAT-1: per-slot request text for the prompt's dynamic tail
+    session_notes: dict[tuple[int, int], str] = field(default_factory=dict)
+    # FEAT-1: keep generated sessions in the outcome instead of inserting them;
+    # the caller swaps the old row for the new one in one transaction
+    defer_save: bool = False
     available_exercise_names: list[str] = field(init=False)
     fault_exercise_names: list[str] | None = field(init=False)
 
@@ -984,6 +1049,9 @@ def _generate_week(g: _GenerationRun, week_target, conn, day_limit: int, anchor:
             if saved is not None:
                 _replay_saved_session(g, week_target, session_template, week, outcome, saved)
                 continue
+            if g.generate_only is not None and \
+                    (week_target.week_number, session_template.day_number) not in g.generate_only:
+                continue        # FEAT-1: not the slot being regenerated, and nothing saved there
             if g.spend.stopped():
                 break  # another week hit the deadline / cost limit / an error
             logger.info(
@@ -991,7 +1059,7 @@ def _generate_week(g: _GenerationRun, week_target, conn, day_limit: int, anchor:
             )
             prefetched_chunks = prefetched[session_template.day_number] if prefetched is not None else None
             if not _generate_session(g, conn, week_target, session_template, week, outcome,
-                                     anchor, prefetched_chunks, save):
+                                     anchor, prefetched_chunks, save and not g.defer_save):
                 break
     except BaseException as e:
         try:
@@ -1169,6 +1237,7 @@ def _generate_session(g: _GenerationRun, conn, week_target, session_template, we
         active_principles=session_principles,
         context_chunks=session_chunks,
         block_anchor=anchor,
+        session_note=g.session_notes.get((week_number, day_number)),
     )
 
     if not _admit_session(g, outcome, week_number, day_number):
@@ -1193,6 +1262,7 @@ def _generate_session(g: _GenerationRun, conn, week_target, session_template, we
             week_already_prescribed=week.already_prescribed,
             available_complexes=getattr(g.retrieval_context, "available_complexes", None),
             session_rep_target=session_rep_target,
+            deadline=g.deadline,   # BUG-7: no retry starts past it; the last call is timed out at it
         )
     except BaseException:
         g.spend.abandon()
@@ -1252,122 +1322,6 @@ def _generate_session(g: _GenerationRun, conn, week_target, session_template, we
     return True
 
 
-# ── Snapshot / peak-week helpers ───────────────────────────────
-
-# Never persist credential/identity material into generated_programs.
-# athlete_snapshot only needs the profile fields the prompt + feedback read;
-# copying password_hash/username/is_admin into a second table retained old
-# hashes past password changes and exposed them to any program-page/export
-# view (audit5-M1).
-def compute_peak_week(weekly_targets):
-    """The last non-deload week's number, or None when every week is a deload.
-
-    A 1-week realization is entirely taper/deload — bolting a work-up-to-100%
-    max-test session onto it, days before the meet, is exactly wrong
-    (audit5-L5). None signals the caller to skip the max test.
-    """
-    working = [wt.week_number for wt in weekly_targets if not wt.is_deload]
-    return max(working) if working else None
-
-
-# ── Max test session builder ───────────────────────────────────
-
-def compute_max_test_day(session_templates, sessions_per_week: int) -> int:
-    """Day number for the max-test session: one past the LAST templated day.
-
-    sessions_per_week + 1 is wrong when the template distribution falls back to
-    a different frequency (e.g. spw=2 → 3-day fallback stores days 1–3), where
-    it collides with UNIQUE(program_id, week_number, day_number) and aborts a
-    fully-generated program at save time (AGT-H1).
-    """
-    days = [t.day_number for t in session_templates]
-    return (max(days) if days else sessions_per_week) + 1
-
-
-
-def _build_max_test_session(
-    athlete_context: AthleteContext,
-    exercise_lookup: dict,
-) -> list[dict]:
-    """Build a deterministic warmup-to-max session for snatch and clean & jerk.
-
-    No LLM call needed — the structure is fixed by convention:
-    progressive singles ending in a max attempt (is_max_attempt=True) for each lift.
-    """
-    # (intensity_pct, reps, rest_seconds, rpe_target, is_max_attempt)
-    PROGRESSION = [
-        (50,  3, 90,  5.0, False),
-        (60,  2, 90,  6.0, False),
-        (70,  2, 120, 7.0, False),
-        (77,  1, 180, 7.5, False),
-        (83,  1, 180, 8.0, False),
-        (88,  1, 240, 8.5, False),
-        (93,  1, 240, 9.0, False),
-        (97,  1, 300, 9.5, False),
-        (100, 1, 300, 10.0, True),
-    ]
-
-    # Intentionally uses CURRENT maxes, not effective/projected targets (A-L6):
-    # a max test works up to 100% of the athlete's actual 1RM to attempt a new PR.
-    # Building the ramp off a projected goal they haven't hit yet would prescribe
-    # warm-ups above their real max.
-    snatch_max = athlete_context.maxes.get("snatch", 0)
-    cj_max     = athlete_context.maxes.get("clean_and_jerk", 0)
-    snatch_id  = exercise_lookup.get("snatch")
-    cj_id      = exercise_lookup.get("clean & jerk")
-
-    exercises = []
-    order = 1
-
-    for pct, reps, rest, rpe, is_max in PROGRESSION:
-        exercises.append({
-            "exercise_order": order,
-            "exercise_name": "Snatch",
-            "exercise_id": snatch_id,
-            "sets": 1,
-            "reps": reps,
-            "intensity_pct": float(pct),
-            "intensity_reference": "snatch",
-            "absolute_weight_kg": round_kg(snatch_max * pct / 100) if snatch_max else None,
-            "rpe_target": rpe,
-            "rest_seconds": rest,
-            "is_max_attempt": is_max,
-            "selection_rationale": (
-                "Snatch max attempt — log the weight you hit as your new max."
-                if is_max else
-                f"Snatch build-up at {pct}% toward max attempt."
-            ),
-            "source_principle_ids": [],
-            "source_chunk_ids": [],
-        })
-        order += 1
-
-    for pct, reps, rest, rpe, is_max in PROGRESSION:
-        exercises.append({
-            "exercise_order": order,
-            "exercise_name": "Clean & Jerk",
-            "exercise_id": cj_id,
-            "sets": 1,
-            "reps": reps,
-            "intensity_pct": float(pct),
-            "intensity_reference": "clean_and_jerk",
-            "absolute_weight_kg": round_kg(cj_max * pct / 100) if cj_max else None,
-            "rpe_target": rpe,
-            "rest_seconds": rest,
-            "is_max_attempt": is_max,
-            "selection_rationale": (
-                "Clean & Jerk max attempt — log the weight you hit as your new max."
-                if is_max else
-                f"Clean & Jerk build-up at {pct}% toward max attempt."
-            ),
-            "source_principle_ids": [],
-            "source_chunk_ids": [],
-        })
-        order += 1
-
-    return exercises
-
-
 # ── DB helpers ─────────────────────────────────────────────────
 
 def _save_session(
@@ -1419,14 +1373,22 @@ def _macrocycle_block(conn, athlete_id: int, ctx: AthleteContext, macrocycle_id:
                 print(f"  {i}. {b['phase']:<16} {b['weeks']} wks  {b['note']}")
             return None, 0, blocks[0]
         comp_date = (ctx.active_goal or {}).get("competition_date") if competition else None
+        # Not committed here (BUG-9): the macrocycle — and the abandoning of the
+        # athlete's previous one — commit with the program record, so a PLAN
+        # failure rolls both back instead of leaving an empty active macrocycle.
         mc_id = create_macrocycle(conn, athlete_id, blocks, comp_date)
-        conn.commit()
         logger.info(f"Macrocycle {mc_id} planned: {[(b['phase'], b['weeks']) for b in blocks]}")
         return mc_id, 0, blocks[0]
     mc = load_macrocycle(conn, macrocycle_id, athlete_id)
     if not mc or mc["status"] != "active":
         raise ValueError(f"Macrocycle {macrocycle_id} is not an active macrocycle of athlete {athlete_id}")
     idx = next_block_index(conn, macrocycle_id)
+    pending = unfinished_blocks_before(conn, macrocycle_id, idx)
+    if pending:
+        # BUG-9: the generate page only offers the next block once every earlier
+        # one is completed or abandoned; a direct POST must not skip ahead
+        raise ValueError(f"Macrocycle {macrocycle_id}: block {pending[0] + 1} is not completed — finish, "
+                         f"resume or delete it before generating block {idx + 1}")
     if idx >= len(mc["blocks"]):
         execute(conn, "UPDATE macrocycles SET status = 'completed', updated_at = now() WHERE id = %s",
                 (macrocycle_id,))

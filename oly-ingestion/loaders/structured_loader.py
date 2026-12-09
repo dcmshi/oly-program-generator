@@ -482,14 +482,18 @@ class StructuredLoader:
     def update_run_progress(
         self, run_id: int, pages_processed: int, last_processed_page: int
     ) -> None:
-        """Checkpoint progress so a failed run can be resumed."""
+        """Checkpoint progress so a failed run can be resumed, with a heartbeat
+        (`checkpoint_data.heartbeat_at`): it is how a later run tells a crashed
+        `processing` run from a live one (BUG-4, `latest_unfinished_run`)."""
         cursor = self.conn.cursor()
         cursor.execute(
             """
             UPDATE ingestion_runs
                SET pages_processed = %s,
                    last_processed_page = %s,
-                   status = 'processing'
+                   status = 'processing',
+                   checkpoint_data = COALESCE(checkpoint_data, '{}'::jsonb)
+                                     || jsonb_build_object('heartbeat_at', LOCALTIMESTAMP)
              WHERE id = %s
             """,
             (pages_processed, last_processed_page, run_id),
@@ -551,31 +555,36 @@ class StructuredLoader:
         cursor.close()
         logger.error(f"  Ingestion run #{run_id} marked failed: {error_message}")
 
-    def find_resumable_run(self, file_hash: str | None) -> tuple[int, int] | None:
-        """Find a resumable failed run for the same file.
-
-        Returns (run_id, sections_already_processed) or None. The second element
-        lets the pipeline skip work already done instead of reprocessing from
-        section 0 (I-M1) — it was previously selected but discarded.
-        """
+    def latest_unfinished_run(self, file_hash: str | None, stale_minutes: int) -> dict | None:
+        """The newest `failed`, `started` or `processing` run of this file, as
+        `{id, status, last_processed_page, config_snapshot, stale}`, else None.
+        `stale` is True when nothing — neither the start nor a checkpoint's
+        heartbeat — happened in the last `stale_minutes`: a crash or kill that
+        never reached `fail_run` (BUG-4). Whether to resume it is the caller's
+        call (`pipeline.resume_decision`)."""
+        if not file_hash:
+            return None
         cursor = self.conn.cursor()
-        cursor.execute(
-            """
-            SELECT id, last_processed_page
-              FROM ingestion_runs
-             WHERE file_hash = %s AND status = 'failed'
-             ORDER BY started_at DESC
-             LIMIT 1
-            """,
-            (file_hash,),
-        )
-        row = cursor.fetchone()
-        cursor.close()
-        if row:
-            resume_from = row[1] or 0
-            logger.info(f"  Found resumable run #{row[0]} — {resume_from} section(s) already done")
-            return row[0], resume_from
-        return None
+        try:
+            cursor.execute(
+                """
+                SELECT id, status::text, last_processed_page, config_snapshot,
+                       LOCALTIMESTAMP - GREATEST(started_at, COALESCE(
+                           (checkpoint_data->>'heartbeat_at')::timestamp, started_at))
+                           > make_interval(mins => %s) AS stale
+                  FROM ingestion_runs
+                 WHERE file_hash = %s AND status IN ('failed', 'started', 'processing')
+                 ORDER BY started_at DESC, id DESC
+                 LIMIT 1
+                """,
+                (stale_minutes, file_hash),
+            )
+            row = cursor.fetchone()
+        finally:
+            cursor.close()
+        if not row:
+            return None
+        return dict(zip(("id", "status", "last_processed_page", "config_snapshot", "stale"), row, strict=True))
 
     def log_chunk(self, run_id: int, chunk_id: int, page_number: int | None,
                   section_title: str | None, classification: str | None) -> None:

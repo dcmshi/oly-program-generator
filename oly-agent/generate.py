@@ -20,54 +20,12 @@ from dosing import dose_session
 from models import (
     GenerationResult,
 )
-from session_prompt import (  # noqa: F401 — re-exported: generate was their home
-    _BARE_WEEK_LABEL_RE,
-    _INSTRUCTIONS_SECTION,
-    _RATIO_TARGETS,
-    _WARMUP_RULE_OWN,
-    _WARMUP_RULE_PRESCRIBED,
-    _already_prescribed_section,
-    _athlete_profile_section,
-    _available_complexes_section,
-    _available_exercises_section,
-    _avoid_section,
-    _block_template_section,
-    _deload_rule,
-    _exercise_line,
-    _fault_correction_section,
-    _maxes_section,
-    _pick_template_week,
-    _previous_program_section,
-    _prilepin_section,
-    _principles_section,
-    _program_plan_body,
-    _programming_context_section,
-    _projected_lifts,
-    _range,
-    _ratios_section,
-    _recent_training_section,
-    _reps_per_set_line,
-    _rules_section,
-    _select_context_chunks,
-    _session_template_section,
-    _strength_curve_lines,
-    _substitutions_section,
-    _templates_section,
-    _truncate_at_word,
-    _volume_table_section,
-    _warn_if_prompt_large,
-    build_session_prompt,
-    format_principle_line,
-    previous_program_structure_lines,
-    prompt_content_blocks,
-    render_template_reference,
-    split_prompt_for_caching,
-    summarize_recent_logs,
-)
+from session_prompt import prompt_content_blocks
 from validate import storable_errors, validate_session
 
 from shared.constants import (
     LLM_MAX_TOKENS_CEILING,
+    LLM_REQUEST_TIMEOUT_S,
 )
 from shared.llm import (
     billed_cost,
@@ -303,8 +261,14 @@ def generate_session_with_retries(
     week_already_prescribed: list[dict] | None = None,
     available_complexes: list[dict] | None = None,
     session_rep_target: int | None = None,
+    deadline: float | None = None,
 ) -> GenerationResult:
     """Generate one session with parse + validation retries.
+
+    deadline: the job's time.monotonic() deadline (BUG-7). No attempt starts
+    after it — the session ends with what it has (the best storable candidate,
+    flagged, else failed) — and near it a call is sent once, timed out when the
+    time runs out (``deadline_call_kwargs``).
 
     Retry flow:
     1. LLM call -> parse JSON -> validate names -> validate (Step 5)
@@ -370,11 +334,18 @@ def generate_session_with_retries(
         ),
     })
 
+    deadline_hit = False
     for attempt in range(1, max_attempts + 1):
+        call_kwargs = deadline_call_kwargs(deadline)
+        if call_kwargs is None:
+            logger.error(f"  W{week_number}D{day_number}: job deadline reached — no attempt {attempt}")
+            deadline_hit = True
+            break
         logger.info(f"  Generating W{week_number}D{day_number} (attempt {attempt}/{max_attempts})")
         attempt_cache.update(read=0, creation=0, billed=None, dosing=None)
 
         # ── LLM call ─────────────────────────────────────────
+        input_tokens = output_tokens = 0
         try:
             response = create_message_with_retries(
                 llm_client,
@@ -383,8 +354,11 @@ def generate_session_with_retries(
                 max_tokens=max_tokens,
                 messages=[{"role": "user", "content": prompt_content_blocks(current_prompt)}],
                 **request_kwargs,
+                **call_kwargs,
             )
-            last_raw = message_text(response)  # text blocks only — v5 may lead with thinking
+            # Usage before text (BUG-8): message_text raises LLMRefusal on a
+            # refused / empty reply, and that attempt is still paid — read
+            # after it, its tokens never reached the totals or the cost guard.
             usage = usage_tokens(response.usage)
             input_tokens = usage["input"]
             output_tokens = usage["output"]
@@ -396,9 +370,10 @@ def generate_session_with_retries(
             attempt_cache.update(read=usage["cache_read"], creation=usage["cache_creation"], billed=billed,
                                  tier=served_tier(response.usage))
             total_billed = None if billed is None or total_billed is None else total_billed + billed
+            last_raw = message_text(response)  # text blocks only — v5 may lead with thinking
         except Exception as e:
             logger.error(f"  LLM API error (attempt {attempt}): {e}")
-            _attempt("failed", str(e), error_message=str(e))
+            _attempt("failed", str(e), tokens=(input_tokens, output_tokens), error_message=str(e))
             time.sleep(settings.retry_delay_seconds * attempt)
             continue
 
@@ -506,6 +481,7 @@ def generate_session_with_retries(
         n, exercises, errors, attempt = best
         logger.error(f"  W{week_number}D{day_number}: retries exhausted — saving attempt {attempt} "
                      f"with {n} unresolved validation error(s): {errors}")
+        _mark_kept_attempt(conn, program_id, week_number, day_number, attempt)
         return GenerationResult(
             exercises=exercises,
             raw_response=last_raw,
@@ -528,12 +504,61 @@ def generate_session_with_retries(
         input_tokens=total_input_tokens,
         output_tokens=total_output_tokens,
         status="failed",
-        error_message=f"Exhausted retries. Last errors: {last_errors}",
+        error_message=(f"Job deadline reached. Last errors: {last_errors}" if deadline_hit
+                       else f"Exhausted retries. Last errors: {last_errors}"),
         attempt_number=max_attempts,
         cache_read_tokens=total_cache_read,
         cache_creation_tokens=total_cache_creation,
         billed_cost_usd=total_billed,
     )
+
+
+def deadline_call_kwargs(deadline: float | None) -> dict | None:
+    """Extra `create_message_with_retries` kwargs for a call under the job
+    deadline (a time.monotonic() timestamp; BUG-7).
+
+    None: the deadline has passed, so don't send. Closer to it than one request
+    timeout (LLM_REQUEST_TIMEOUT_S): a single attempt that times out when the
+    time runs out, so a slow reply or a retry can't carry the thread past the
+    job timeout. Otherwise (or without a deadline) nothing changes: {}."""
+    if deadline is None:
+        return {}
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    if remaining < LLM_REQUEST_TIMEOUT_S:
+        return {"max_attempts": 1, "timeout": remaining}
+    return {}
+
+
+def _mark_kept_attempt(conn, program_id, week_number, day_number, attempt) -> None:
+    """Mark the flagged session's kept candidate in generation_log (BUG-6).
+
+    The status CHECK has no 'flagged' (and a migration isn't worth it), so the
+    kept 'validation_error' row gets ``parsed_response._kept = true``; the
+    final-attempt reader (``program_audit.final_attempts_sql``) prefers it and
+    reports the session as flagged. The newest row with that attempt number is
+    the one: a session regenerated on resume logs attempts 1..N again. A
+    failure here is logged and ignored — it only costs the marker."""
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE generation_log
+                SET parsed_response = parsed_response || '{"_kept": true}'::jsonb
+                WHERE id = (SELECT MAX(id) FROM generation_log
+                            WHERE program_id = %s AND week_number = %s AND day_number = %s
+                              AND attempt_number = %s AND parsed_response IS NOT NULL)
+                """,
+                (program_id, week_number, day_number, attempt),
+            )
+            conn.commit()
+    except Exception as e:                               # noqa: BLE001 — the marker is best-effort
+        logger.warning(f"  Could not mark W{week_number}D{day_number} attempt {attempt} as kept: {e}")
+        try:
+            conn.rollback()
+        except Exception:                                # noqa: BLE001
+            pass
 
 
 def _setting_str(settings, name: str) -> str:

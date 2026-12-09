@@ -10,7 +10,7 @@ import logging
 
 from coach import coach_prompt_section
 from complexes import prescription_label
-from generate import _setting_str
+from generate import _setting_str, deadline_call_kwargs
 from models import AthleteContext, ProgramPlan
 from program_audit import audit_summary
 
@@ -42,6 +42,7 @@ def explain(
     llm_client,
     settings,
     audit: dict | None = None,
+    deadline: float | None = None,
 ) -> tuple[str, int, int, float]:
     """Generate a plain-language rationale for the program.
 
@@ -52,6 +53,10 @@ def explain(
         llm_client: Anthropic client
         settings: AgentSettings
         audit: the AGENT-0a report (program_audit.audit_program), or None
+        deadline: the job's time.monotonic() deadline, or None. Within one
+            request timeout of it, the call is sent once with the time left as
+            its timeout (BUG-7); past it, no call is made and the failure note
+            is returned (a stopped-run marker, so the draft stays resumable).
 
     Returns:
         (rationale_text, input_tokens, output_tokens, cost_usd) — the cost
@@ -70,18 +75,37 @@ def explain(
         ),
     }
 
+    # Every response is paid for, including a truncated one that is re-sent with
+    # a larger budget and a refused one that raises in message_text (FIX-4, the
+    # BUG-8 pattern): count each as it arrives, and report the total on failure.
+    spent = {"in": 0, "out": 0, "cost": 0.0}
+
+    def _count(response) -> None:
+        usage = response.usage
+        spent["in"] += usage.input_tokens
+        spent["out"] += usage.output_tokens
+        spent["cost"] += estimate_cost(
+            usage.input_tokens, usage.output_tokens, settings.explanation_model,
+            billed_usd=billed_cost(usage), service_tier=served_tier(usage),
+        )
+
     try:
         max_tokens = _explanation_max_tokens(settings)
         while True:
+            call_kwargs = deadline_call_kwargs(deadline)
+            if call_kwargs is None:
+                raise TimeoutError("job deadline reached before the rationale call")
+            call_kwargs = {"max_attempts": settings.max_generation_retries + 1, **call_kwargs}
             response = create_message_with_retries(
                 llm_client,
-                max_attempts=settings.max_generation_retries + 1,
                 base_delay=settings.retry_delay_seconds,
                 model=settings.explanation_model,
                 max_tokens=max_tokens,
                 messages=[{"role": "user", "content": prompt}],
                 **request_kwargs,
+                **call_kwargs,
             )
+            _count(response)
             # Adaptive thinking (Sonnet 5 / Opus 5) counts against max_tokens and can
             # spend a 1,024 budget before the rationale starts; grow and retry once
             # per doubling up to the ceiling rather than storing a truncated text.
@@ -94,19 +118,14 @@ def explain(
             )
             max_tokens = grown
         rationale = message_text(response).strip()
-        cost = estimate_cost(
-            response.usage.input_tokens, response.usage.output_tokens, settings.explanation_model,
-            billed_usd=billed_cost(response.usage), service_tier=served_tier(response.usage),
-        )
         logger.info(
             f"Generated rationale ({len(rationale)} chars, "
-            f"{response.usage.input_tokens} in / {response.usage.output_tokens} out, "
-            f"~${cost:.4f})"
+            f"{spent['in']} in / {spent['out']} out, ~${spent['cost']:.4f})"
         )
-        return rationale, response.usage.input_tokens, response.usage.output_tokens, cost
+        return rationale, spent["in"], spent["out"], spent["cost"]
     except (Exception, FlexUnavailable) as e:   # a declined standard-tier fallback keeps the program
         logger.error(f"Explain step failed after retries: {e}")
-        return f"[Rationale generation failed: {e}]", 0, 0, 0.0
+        return f"[Rationale generation failed: {e}]", spent["in"], spent["out"], spent["cost"]
 
 
 def _explanation_max_tokens(settings) -> int:

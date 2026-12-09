@@ -24,12 +24,12 @@ def _pipeline(sections, *, resumable=None, principle_audit=True, quarantine=True
     p = object.__new__(IngestionPipeline)
     p.settings = SimpleNamespace(embedding_model="e", llm_model="m", template_model="", batch_size=50,
                                  validate_chunks=True)
-    p.max_pages, p.batch, p.classifier_name = 0, False, "heuristic"
+    p.max_pages, p.batch, p.classifier_name, p.contextualize = 0, False, "heuristic", False
     p.principle_audit, p.quarantine = principle_audit, quarantine
     p.structured_loader = MagicMock()
     p.structured_loader.upsert_source.return_value = 810
     p.structured_loader.create_run.return_value = 77
-    p.structured_loader.find_resumable_run.return_value = resumable
+    p._find_resumable_run = MagicMock(return_value=resumable)
     p.vector_loader = MagicMock()
     p.classifier = MagicMock()
     p.classifier.classify_sections.return_value = sections
@@ -181,3 +181,148 @@ def test_batch_mode_never_checkpoints_past_a_queued_principle_section(tmp_path):
     done = [c.kwargs["last_processed_page"] for c in p.structured_loader.update_run_progress.call_args_list]
     assert done[-2:] == [1, 1]          # S0 done → 1; S1 queued → stays at 1; S2 done → still 1 (S1 pending)
     p.structured_loader.fail_run.assert_called_once()
+
+
+# ── BUG-3: dropped sections are counted and the run resumes at the first one ──
+
+def test_a_failed_section_is_recorded_and_the_run_is_marked_failed_at_it(tmp_path):
+    p = _pipeline(_sections(4))
+
+    def flaky(section, target, stats, **_kw):
+        if section.metadata["title"] == "S1":
+            raise RuntimeError("principle call timed out")
+        stats["chunks_loaded"] += 1
+        return stats
+    p.sections.process.side_effect = flaky
+    with patch.object(p, "_rollback_connections"), patch.object(p, "_quarantine_source", return_value=0):
+        stats = p.ingest(_doc(tmp_path))
+    assert stats["chunks_loaded"] == 3                        # the later sections still ran
+    assert stats["sections_failed"] == [{"index": 1, "title": "S1", "error": "RuntimeError: principle call timed out"}]
+    # the checkpoint never passed the failed section: S0 → 1, then held at 1
+    done = [c.kwargs["last_processed_page"] for c in p.structured_loader.update_run_progress.call_args_list]
+    assert done[-3:] == [1, 1, 1]
+    p.structured_loader.complete_run.assert_not_called()
+    kwargs = p.structured_loader.fail_run.call_args.kwargs
+    assert "resume at section 1" in kwargs["error_message"]
+    assert kwargs["error_details"]["sections_failed"][0]["index"] == 1
+    assert kwargs["error_details"]["result"]["chunks_loaded"] == 3
+
+
+def test_a_clean_run_records_no_failed_sections(tmp_path):
+    p = _pipeline(_sections(2))
+    with patch.object(p, "_quarantine_source", return_value=0):
+        stats = p.ingest(_doc(tmp_path))
+    assert stats["sections_failed"] == []
+    p.structured_loader.complete_run.assert_called_once()
+    p.structured_loader.fail_run.assert_not_called()
+
+
+def test_batch_flush_does_not_checkpoint_past_a_failed_section(tmp_path):
+    p = _pipeline(_sections(4))
+    p.batch = True
+    p._flush_principle_batch = MagicMock(return_value=2)
+
+    def process(section, target, stats, queue_principles=None, **_kw):
+        if section.metadata["title"] == "S0":
+            queue_principles(section.content)
+        if section.metadata["title"] == "S2":
+            raise RuntimeError("bad table")
+        return stats
+    p.sections.process.side_effect = process
+    with patch.object(p, "_rollback_connections"), patch.object(p, "_quarantine_source", return_value=0):
+        p.ingest(_doc(tmp_path))
+    done = [c.kwargs["last_processed_page"] for c in p.structured_loader.update_run_progress.call_args_list]
+    assert done[-1] == 2                                      # after the flush: held at the failed S2, not 4
+    p.structured_loader.fail_run.assert_called_once()
+
+
+# ── BUG-4: Ctrl-C is resumable; stale runs are taken over; config must match ──
+
+def test_ctrl_c_marks_the_run_failed_and_reraises(tmp_path):
+    p = _pipeline(_sections(3))
+    p.sections.process.side_effect = KeyboardInterrupt
+    with patch.object(p, "_rollback_connections") as rb, pytest.raises(KeyboardInterrupt):
+        p.ingest(_doc(tmp_path))
+    assert p.sections.process.call_count == 1
+    rb.assert_called_once()                                   # a clean transaction before fail_run
+    assert p.structured_loader.fail_run.call_args.kwargs["error_message"] == "KeyboardInterrupt"
+    p.structured_loader.complete_run.assert_not_called()
+
+
+def test_config_snapshot_records_what_changes_the_sections(tmp_path):
+    p = _pipeline(_sections(1))
+    p.max_pages = 5
+    with patch.object(p, "_quarantine_source", return_value=0):
+        p.ingest(_doc(tmp_path))
+    config = p.structured_loader.create_run.call_args.kwargs["config_snapshot"]
+    assert config["max_pages"] == 5 and config["classifier"] == "heuristic" and config["contextualize"] is False
+    p._find_resumable_run.assert_called_once()
+    assert p._find_resumable_run.call_args.args[1] is config
+
+
+def _run(status="failed", stale=False, config=None, done=3):
+    return {"id": 66, "status": status, "last_processed_page": done, "stale": stale,
+            "config_snapshot": config if config is not None else {"embedding_model": "e", "max_pages": 0}}
+
+
+def test_resume_decision():
+    from pipeline import resume_decision
+
+    current = {"embedding_model": "e", "max_pages": 0, "batch": True, "classifier": "heuristic"}
+    assert resume_decision(None, current) == ("new", "")
+    assert resume_decision(_run(), current)[0] == "resume"
+    # a crashed run (no heartbeat for STALE_RUN_MINUTES) is resumed; a live one is left alone
+    assert resume_decision(_run("processing", stale=True), current)[0] == "resume"
+    assert resume_decision(_run("started", stale=True), current)[0] == "resume"
+    action, reason = resume_decision(_run("processing", stale=False), current)
+    assert action == "new" and "may still be running" in reason
+    # a --max-pages test run never donates its checkpoint to a full run
+    action, reason = resume_decision(_run(config={"embedding_model": "e", "max_pages": 5}), current)
+    assert action == "abandon" and "max_pages: 5 → 0" in reason
+    # an older snapshot without max_pages counts as a full run
+    assert resume_decision(_run(config={"embedding_model": "e"}), current)[0] == "resume"
+    assert resume_decision(_run(config={"embedding_model": "e"}), {**current, "max_pages": 5})[0] == "abandon"
+    assert resume_decision(_run(config={"embedding_model": "other"}), current)[0] == "abandon"
+    # batch / batch_size don't change what a section stores
+    assert resume_decision(_run(config={"embedding_model": "e", "batch": False, "batch_size": 9}), current)[0] == "resume"
+
+
+def test_find_resumable_run_takes_a_stale_processing_run(tmp_path):
+    import pipeline as pipeline_module
+    p = _pipeline([])
+    del p._find_resumable_run                                  # the real method
+    p.structured_loader.latest_unfinished_run.return_value = _run("processing", stale=True, done=4)
+    assert p._find_resumable_run("abc", {"embedding_model": "e", "max_pages": 0}) == (66, 4)
+    assert p.structured_loader.latest_unfinished_run.call_args.args == ("abc", pipeline_module.STALE_RUN_MINUTES)
+    p.structured_loader.fail_run.assert_not_called()
+
+
+def test_find_resumable_run_abandons_a_stale_run_with_other_settings(tmp_path):
+    p = _pipeline([])
+    del p._find_resumable_run
+    p.structured_loader.latest_unfinished_run.return_value = _run("processing", stale=True, config={"embedding_model": "e", "max_pages": 5})
+    assert p._find_resumable_run("abc", {"embedding_model": "e", "max_pages": 0}) is None
+    assert p.structured_loader.fail_run.call_args.args[0] == 66   # stops looking live
+    # a failed run with other settings is just not resumed
+    p.structured_loader.fail_run.reset_mock()
+    p.structured_loader.latest_unfinished_run.return_value = {**_run("failed", config={"embedding_model": "e", "max_pages": 5}), "id": 67}
+    assert p._find_resumable_run("abc", {"embedding_model": "e", "max_pages": 0}) is None
+    p.structured_loader.fail_run.assert_not_called()
+    p.structured_loader.latest_unfinished_run.return_value = None
+    assert p._find_resumable_run(None, {}) is None
+
+
+def test_checkpoints_go_through_the_loader():
+    p = _pipeline([])
+    p._checkpoint(77, pages_processed=2, last_processed_page=2)
+    p.structured_loader.update_run_progress.assert_called_once_with(77, pages_processed=2, last_processed_page=2)
+
+
+def test_a_resumed_run_keeps_its_checkpoint_until_it_passes_it(tmp_path):
+    """The post-extraction progress write used to reset last_processed_page to 0,
+    so a resumed run that crashed again restarted from section 0."""
+    p = _pipeline(_sections(5), resumable=(66, 3))
+    with patch.object(p, "_quarantine_source", return_value=0):
+        p.ingest(_doc(tmp_path))
+    done = [c.kwargs["last_processed_page"] for c in p.structured_loader.update_run_progress.call_args_list]
+    assert done == [3, 4, 5]

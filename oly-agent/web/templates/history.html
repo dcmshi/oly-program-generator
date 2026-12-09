@@ -14,7 +14,7 @@
 
 <!-- Summary strip -->
 {% if summary.total > 0 %}
-<div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
+<div class="grid grid-cols-2 sm:grid-cols-5 gap-3 mb-6">
 
   <div class="bg-paper rounded-xl border border-line shadow-sm px-4 py-3 text-center">
     <p class="text-2xl font-bold">{{ summary.total }}</p>
@@ -44,6 +44,17 @@
     {% else %}
       <p class="text-2xl font-bold text-ink-ghost">—</p>
       <p class="text-xs text-ink-muted mt-0.5">Not enough data</p>
+    {% endif %}
+  </div>
+
+  {# FEAT-8: how often it is made, not only how heavy #}
+  <div class="bg-paper rounded-xl border border-line shadow-sm px-4 py-3 text-center">
+    {% if summary.make_rate_pct is not none %}
+      <p class="text-2xl font-bold">{{ summary.make_rate_pct }}%</p>
+      <p class="text-xs text-ink-muted mt-0.5">Make rate ({{ summary.make_rate_n }} logged)</p>
+    {% else %}
+      <p class="text-2xl font-bold text-ink-ghost">—</p>
+      <p class="text-xs text-ink-muted mt-0.5">Make rate not logged</p>
     {% endif %}
   </div>
 
@@ -91,7 +102,7 @@
             {% if r.weight_deviation_kg is not none %}
               {% set dev = r.weight_deviation_kg | float %}
               <span class="text-xs {{ 'text-green-600' if dev >= 0 else 'text-amber-600' }}">
-                {{ '+' if dev > 0 else '' }}{{ '%g' | format(dev) }} kg
+                {{ dev | fmt_weight_delta }}
               </span>
             {% else %}
               <span class="text-ink-ghost">—</span>

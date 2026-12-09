@@ -327,8 +327,8 @@ def test_scope_less_rep_caps_never_reach_the_prompt():
     ({"total_reps_max": 50}, empty condition) was read as a 50-rep session cap.
     `total_reps_max` has no recorded scope, so it is hidden from the prompt
     line. A rule with nothing else to recommend is not selected."""
-    from generate import format_principle_line
     from principle_matcher import only_hidden_recommendation, prompt_recommendation
+    from session_prompt import format_principle_line
 
     rhabdo = _rule(700, "Avoid Extreme Volume That Risks Rhabdomyolysis", {},
                    {"total_reps_max": 50, "avoid_exercises": ["100-rep squat sets"]}, priority=10)

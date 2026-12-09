@@ -43,3 +43,19 @@ def test_a_line_cut_off_mid_write_is_skipped(tmp_path):
         f.write('{"key": "b", "val')                      # the abort landed mid-line
     again = Checkpoint(out, resume=True)
     assert again.get("a") == 1 and "b" not in again
+
+
+def test_put_after_a_torn_line_starts_a_new_line(tmp_path):
+    """BUG-21: the next paid item was appended straight after the torn line, so
+    the glued line was unreadable and that item was lost on the next resume."""
+    out = tmp_path / "result.json"
+    cp = Checkpoint(out, resume=False)
+    cp.put("a", 1)
+    with open(cp.path, "a", encoding="utf-8") as f:
+        f.write('{"key": "b", "val')                      # the abort landed mid-line
+    again = Checkpoint(out, resume=True)
+    again.put("c", 3)
+    again.put("d", 4)
+    third = Checkpoint(out, resume=True)
+    assert third.get("a") == 1 and third.get("c") == 3 and third.get("d") == 4 and "b" not in third
+    assert cp.path.read_text(encoding="utf-8").count("\n\n") == 0     # no blank line added after an intact one

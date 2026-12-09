@@ -8,7 +8,17 @@
     <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
     <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
   </svg>
+  {% if job.continued %}
+  The time limit was reached with sessions still to generate — continuing
+  {% if job.program_id %}<a href="/program/{{ job.program_id }}" class="underline">program #{{ job.program_id }}</a>{% endif %}
+  where it stopped. Job {{ job_id }}.
+  {% else %}
   Generating… this takes a few minutes. Job {{ job_id }}.
+  {% endif %}
+  {% if job.progress and job.progress.planned %}
+  <span class="ml-auto whitespace-nowrap font-medium">{{ job.progress.saved }} of {{ job.progress.planned }} sessions
+    · ${{ '%.2f' | format(job.progress.spent | float) }}</span>
+  {% endif %}
 </div>
 
 {% elif job.status == "done" %}
@@ -22,9 +32,22 @@
   {% endif %}
 </div>
 
+{% elif job.status == "stopped" %}
+<div id="gen-status" class="bg-amber-50 border border-amber-200 rounded-xl p-4 text-sm">
+  <p class="font-semibold text-amber-800 mb-1">Stopped before the end: {{ job.reason }}</p>
+  <p class="text-amber-800">The sessions generated so far are saved as a draft. Open it to resume generation
+    before activating it.</p>
+  <a href="/program/{{ job.program_id }}" class="text-blue-600 hover:underline">Open program #{{ job.program_id }} →</a>
+</div>
+
 {% else %}
 <div id="gen-status" class="bg-red-50 border border-red-200 rounded-xl p-4 text-sm">
   <p class="font-semibold text-red-800 mb-1">✗ Generation failed</p>
   <pre class="text-xs text-red-700 whitespace-pre-wrap mt-2">{{ job.error }}</pre>
+  {% if job.program_id %}
+  <p class="text-red-800 mt-2">It left a partial draft{% if job.reason %} ({{ job.reason }}){% endif %}:
+    <a href="/program/{{ job.program_id }}" class="text-blue-600 hover:underline">open program #{{ job.program_id }}</a>
+    to resume it.</p>
+  {% endif %}
 </div>
 {% endif %}

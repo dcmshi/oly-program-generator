@@ -5,7 +5,8 @@
 <div class="mt-8">
   <div class="flex items-center justify-between mb-3">
     <h2 class="text-lg font-semibold">Goal Progress</h2>
-    <a href="/profile" class="text-xs text-ink-faint hover:text-ink-sec">Edit goal →</a>
+    {# UX-12: padded to a 40 px tap target; the negative margins keep the layout #}
+    <a href="/profile" class="inline-block py-3 px-2 -my-3 -mr-2 text-xs text-ink-faint hover:text-ink-sec">Edit goal →</a>
   </div>
   <div class="bg-paper rounded-xl border border-line shadow-sm p-5">
 
@@ -22,6 +23,8 @@
         {% if goal_progress.competition_name %}
         <p class="text-xs font-medium text-ink-700">{{ goal_progress.competition_name }}</p>
         {% endif %}
+        {# FEAT-7 #}
+        <a href="/competition" class="text-xs text-blue-600 hover:underline">Attempts &amp; warm-up plan →</a>
         {% if goal_progress.days_to_comp is not none %}
           {% if goal_progress.days_to_comp > 0 %}
           <p class="text-xs text-ink-muted">{{ goal_progress.days_to_comp }} days away</p>
@@ -44,10 +47,10 @@
         <div class="flex items-center justify-between text-sm mb-1.5">
           <span class="font-medium text-ink-700">Snatch</span>
           <span class="text-ink-muted">
-            <span class="font-semibold text-ink">{{ s.current | int }} kg</span>
-            <span class="text-ink-faint"> / {{ s.target | int }} kg target</span>
+            <span class="font-semibold text-ink">{{ s.current | fmt_weight }}</span>
+            <span class="text-ink-faint"> / {{ s.target | fmt_weight }} target</span>
             {% if s.gap > 0 %}
-            <span class="ml-1 text-xs text-amber-600">−{{ s.gap }} kg</span>
+            <span class="ml-1 text-xs text-amber-600">{{ (0 - s.gap) | fmt_weight_delta }}</span>
             {% else %}
             <span class="ml-1 text-xs text-green-600">✓ reached</span>
             {% endif %}
@@ -61,7 +64,7 @@
         <div class="flex justify-between text-xs text-ink-faint mt-0.5">
           <span>0</span>
           <span>{{ s.pct }}%</span>
-          <span>{{ s.target | int }}</span>
+          <span>{{ '%g' | format(s.target) }}</span>
         </div>
       </div>
       {% endif %}
@@ -72,10 +75,10 @@
         <div class="flex items-center justify-between text-sm mb-1.5">
           <span class="font-medium text-ink-700">Clean &amp; Jerk</span>
           <span class="text-ink-muted">
-            <span class="font-semibold text-ink">{{ c.current | int }} kg</span>
-            <span class="text-ink-faint"> / {{ c.target | int }} kg target</span>
+            <span class="font-semibold text-ink">{{ c.current | fmt_weight }}</span>
+            <span class="text-ink-faint"> / {{ c.target | fmt_weight }} target</span>
             {% if c.gap > 0 %}
-            <span class="ml-1 text-xs text-amber-600">−{{ c.gap }} kg</span>
+            <span class="ml-1 text-xs text-amber-600">{{ (0 - c.gap) | fmt_weight_delta }}</span>
             {% else %}
             <span class="ml-1 text-xs text-green-600">✓ reached</span>
             {% endif %}
@@ -89,7 +92,7 @@
         <div class="flex justify-between text-xs text-ink-faint mt-0.5">
           <span>0</span>
           <span>{{ c.pct }}%</span>
-          <span>{{ c.target | int }}</span>
+          <span>{{ '%g' | format(c.target) }}</span>
         </div>
       </div>
       {% endif %}

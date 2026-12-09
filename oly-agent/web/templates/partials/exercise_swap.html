@@ -1,0 +1,17 @@
+{# FEAT-1: same-family swap for one exercise row (loaded into the row by hx-get) #}
+{% if options %}
+<form hx-post="/program/{{ program_id }}/exercise/{{ row.id }}/swap" class="flex flex-wrap items-center gap-2 mt-1">
+  <label for="swap-{{ row.id }}" class="text-xs text-ink-muted">Swap {{ row.exercise_name }} for</label>
+  <select id="swap-{{ row.id }}" name="exercise_name"
+          class="text-xs border border-line rounded px-2 py-1 bg-white max-w-[14rem]">
+    {% for name in options %}<option value="{{ name }}">{{ name }}</option>{% endfor %}
+  </select>
+  <button type="submit" class="text-xs bg-navy-700 text-white px-3 py-1 rounded hover:bg-navy-800">Swap</button>
+  <span class="text-xs text-ink-muted">Sets, reps and % stay; the load follows the new lift's max.</span>
+</form>
+{% else %}
+<p class="text-xs text-ink-muted mt-1">
+  {% if row.complex_id %}A complex can't be swapped piece by piece — regenerate the session instead.
+  {% else %}No other exercise in this movement family fits your catalogue.{% endif %}
+</p>
+{% endif %}

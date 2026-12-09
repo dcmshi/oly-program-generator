@@ -44,6 +44,26 @@ def test_jats_to_text_renders_headings_paragraphs_tables_and_drops_references():
     assert text.endswith("\n") and "\n\n\n" not in text
 
 
+def test_table_and_list_inside_a_paragraph_are_rendered_once_on_their_own_lines():
+    """BUG-18: _text descended into a <p>'s table-wrap / list, so the sentence read
+    "Loads were as follows.Table 1Snatch80% Clean85%" and the table was then
+    rendered a second time; a list inside a <p> was only ever inlined."""
+    xml = """<article><body><sec><title>Methods</title>
+      <p>Loads were as follows.<table-wrap id="T1"><label>Table 1</label>
+        <table><tr><td>Snatch</td><td>80%</td></tr><tr><td>Clean</td><td>85%</td></tr></table>
+      </table-wrap> Sessions ran twice weekly.</p>
+      <p>Lifts used:<list><list-item><p>power snatch<list><list-item><p>from blocks</p></list-item></list></p></list-item>
+        <list-item><p>back squat</p></list-item></list></p>
+      <p>See figure.<fig id="F1"><caption><p>Figure 1. Timeline.</p></caption></fig></p>
+    </sec></body></article>"""
+    text = jats_to_text(xml)
+    assert "Loads were as follows. Sessions ran twice weekly.\n\nTable 1\n\nSnatch\t80%\n\nClean\t85%" in text
+    assert text.count("Snatch\t80%") == 1 and "Snatch80%" not in text and "Table 1Snatch" not in text
+    assert "Lifts used:\n\n- power snatch\n\n- from blocks\n\n- back squat" in text
+    assert text.count("from blocks") == 1
+    assert "See figure.\n\nFigure 1. Timeline." in text
+
+
 def test_fetch_goes_through_the_polite_fetcher():
     """CLEAN-6: no private requests.get loop — web_fetch._get_with_retry, cached."""
     from unittest.mock import MagicMock, patch

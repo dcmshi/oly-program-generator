@@ -471,8 +471,8 @@ def test_every_template_day_has_accessory_families_covering_the_week():
 
 
 def test_session_template_section_names_the_accessories():
-    from generate import _session_template_section
     from models import SessionTemplate
+    from session_prompt import _session_template_section
 
     tmpl = SessionTemplate(1, "Snatch + Squat", "snatch", ["squat"], 0.3, notes="",
                            accessory_families=["hinge", "core"])

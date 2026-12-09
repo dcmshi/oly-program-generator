@@ -7,7 +7,7 @@
 <h1 class="text-2xl font-bold mt-2 mb-1">Log Session</h1>
 <p class="text-ink-muted text-sm mb-6">
   W{{ session.week_number }}D{{ session.day_number }} · {{ session.session_label }}
-  · ~{{ session.estimated_duration_minutes }} min
+  {% if session.estimated_duration_minutes %}· ~{{ session.estimated_duration_minutes }} min{% endif %}
 </p>
 
 {% if existing_log %}

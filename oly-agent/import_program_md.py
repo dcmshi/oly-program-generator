@@ -251,12 +251,14 @@ def resolve_ids(program: ParsedProgram, lookup: dict[str, int]) -> list[str]:
     return unmapped
 
 
-def activate(conn, program_id: int, athlete_id: int) -> list[int]:
-    """The program page's Activate: supersede the active program, activate this one."""
+def activate(conn, program_id: int, athlete_id: int, start_date: date) -> list[int]:
+    """The program page's Activate: supersede the active program, activate this
+    one. `start_date` is the import's own first-session date, which the shared
+    statement writes again (BUG-13: the web app passes the athlete's today)."""
     superseded = [r["id"] for r in fetch_all(
         conn, "SELECT id FROM generated_programs WHERE athlete_id = %s AND status = 'active' AND id != %s",
         (athlete_id, program_id))]
-    params = psycopg_params(athlete_id, program_id)
+    params = psycopg_params(athlete_id, program_id, start_date)
     execute(conn, psycopg(SUPERSEDE_OTHER_ACTIVE), params)      # one SQL text with the web app (CLEAN-3)
     execute(conn, psycopg(ACTIVATE_DRAFT), params)
     conn.commit()
@@ -298,15 +300,16 @@ def main(argv: list[str] | None = None) -> int:
             from import_program_csv import delete_import
             delete_import(conn, previous)
             logger.info(f"Deleted previous import(s) {previous}")
+        start_date = args.start_date or date.today()
         program_id = write_program(
             conn, args.athlete_id, program, name=name, phase=args.phase,
-            start_date=args.start_date or date.today(), source_name=source_name,
+            start_date=start_date, source_name=source_name,
             log_as_completed=False, make_rate=1.0, status="draft", source=SOURCE,
             label_fn=md_session_label, rationale=md_rationale(program, source_name, title_weeks),
             resolve_fn=resolve_ids)
         msg = f"imported program {program_id} for athlete {args.athlete_id} ({len(program.weeks)} weeks)"
         if args.activate:
-            superseded = activate(conn, program_id, args.athlete_id)
+            superseded = activate(conn, program_id, args.athlete_id, start_date)
             msg += " — active" + (f"; superseded {superseded}" if superseded else "")
         print(msg)
         return 0

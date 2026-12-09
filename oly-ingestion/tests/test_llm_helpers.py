@@ -416,6 +416,46 @@ def test_estimate_cost_is_per_model_and_counts_cache_tokens():
     assert abs(estimate_cost(0, 0, "claude-sonnet-4-6", cache_creation_tokens=1_000_000) - 3.75) < 1e-9
 
 
+def test_current_claude_and_openrouter_ids_have_prices_and_family_rules():
+    """BUG-5: the 2026-12 ids were priced by the wrong prefix (Opus 5.5 at Opus 5's
+    rate, Fable 5.2 at Fable 5's) or by the Sonnet 4.6 fallback, Opus 5.5 was sent
+    `thinking: disabled` (a 400 at every effort) and Haiku 5.5 kept `temperature`
+    (a 400) and its default thinking (which eats a small label budget)."""
+    from shared.llm import estimate_cost, pricing_for, sampling_kwargs, thinking_kwargs
+
+    for model, price in (
+        ("claude-haiku-5-5", (0.10, 0.50)), ("anthropic/claude-haiku-5.5", (0.10, 0.50)),
+        ("claude-opus-5-5", (4.0, 20.0)), ("anthropic/claude-opus-5.5", (4.0, 20.0)),
+        ("claude-opus-5", (5.0, 25.0)),
+        ("claude-fable-5-2", (8.0, 40.0)), ("claude-fable-5-1", (10.0, 50.0)),
+        ("openai/gpt-6.2-sol", (1.00, 5.00)), ("openai/gpt-6.1-terra", (1.00, 5.00)),
+        ("moonshotai/kimi-k3", (0.19, 15.90)), ("moonshotai/kimi-k3.1-pro", (0.25, 8.10)),
+    ):
+        assert pricing_for(model) == price, model
+    # Terra's entry is its standard rate: a standard-tier call is not doubled, Sol's is.
+    assert abs(estimate_cost(1_000_000, 0, "openai/gpt-6.1-terra", service_tier="standard") - 1.0) < 1e-9
+    assert abs(estimate_cost(1_000_000, 0, "openai/gpt-6.2-sol", service_tier="standard") - 2.0) < 1e-9
+
+    for haiku in ("claude-haiku-5-5", "anthropic/claude-haiku-5.5"):
+        assert sampling_kwargs(haiku, 0.2) == {}
+        assert thinking_kwargs(haiku, "disabled") == {"thinking": {"type": "disabled"}}
+        assert thinking_kwargs(haiku, "adaptive", "low") == {
+            "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}
+    assert thinking_kwargs("claude-haiku-4-5-20251001", "disabled") == {}      # 4.5 unchanged
+    assert sampling_kwargs("claude-haiku-4-5", 0.2) == {"temperature": 0.2}
+    for opus55 in ("claude-opus-5-5", "anthropic/claude-opus-5.5"):
+        assert thinking_kwargs(opus55, "disabled") == {
+            "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}
+        assert sampling_kwargs(opus55, 0.2) == {}
+    assert thinking_kwargs("claude-opus-5", "disabled") == {"thinking": {"type": "disabled"}}   # Opus 5 unchanged
+    assert thinking_kwargs("claude-fable-5-2", "disabled") == {}                 # always on
+    assert sampling_kwargs("claude-fable-5-2", 0.2) == {}
+    for gpt in ("openai/gpt-6.2-sol", "openai/gpt-6.1-terra"):
+        assert sampling_kwargs(gpt, 0.2) == {}
+        assert thinking_kwargs(gpt, "disabled") == {
+            "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}
+
+
 def test_usage_tokens_tolerates_missing_and_mocked_fields():
     from types import SimpleNamespace
     from unittest.mock import MagicMock

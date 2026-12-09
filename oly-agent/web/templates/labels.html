@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+{% block title %}Grade programs — Oly Agent{% endblock %}
+
+{% block content %}
+<div class="max-w-5xl mx-auto space-y-6">
+  <div>
+    <h1 class="text-xl font-semibold text-ink">Grade two programs</h1>
+    <p class="text-sm text-ink-muted mt-1 max-w-prose">Pick two programs, read them side by side, and say which is
+      better on each point. The sides are shuffled every time, so neither position wins by habit. These grades are
+      what the generator's changes are measured against.</p>
+  </div>
+
+  {% if saved %}<div class="bg-green-50 border border-green-200 rounded-xl px-4 py-3 text-sm text-green-800">Saved — thank you.</div>{% endif %}
+  {% if error %}<div class="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm text-red-700">{{ error }}</div>{% endif %}
+
+  {% if needs_migration %}
+  <div class="bg-paper-100 border border-line rounded-xl px-4 py-3 text-sm text-ink-sec">Grading needs one database
+    update first: run <code>make migrate</code> (migration 0024 adds the <code>coach_labels</code> table), then reload.</div>
+  {% elif programs | length < 2 %}
+  <p class="text-sm text-ink-muted">This athlete needs at least two programs with sessions to compare.</p>
+  {% else %}
+  <form method="get" action="/labels" class="bg-paper rounded-xl border border-line shadow-sm p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+    {% for field, label in (('x', 'One program'), ('y', 'The other')) %}
+    <div>
+      <label for="{{ field }}" class="block text-xs font-medium text-ink-sec mb-1">{{ label }}</label>
+      <select id="{{ field }}" name="{{ field }}" class="w-full border border-line-dark rounded-lg px-3 py-1.5 bg-paper text-sm">
+        {% for p in programs %}
+        <option value="{{ p.id }}" {% if p.id == (sel_x if field == 'x' else sel_y) %}selected{% endif %}>
+          #{{ p.id }} {{ p.name }} · {{ p.status }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    {% endfor %}
+    <button type="submit" class="px-4 py-2 bg-navy text-white text-sm font-medium rounded-lg hover:bg-navy-700">Compare</button>
+  </form>
+  {% endif %}
+
+  {% if left and right %}
+  <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+    {% for side, p, view in (('Left', left, left_view), ('Right', right, right_view)) %}
+    <div class="bg-paper rounded-xl border border-line shadow-sm p-4 min-w-0">
+      <p class="text-xs uppercase tracking-wide text-ink-faint">{{ side }}</p>
+      <h2 class="font-semibold text-ink">{{ p.name }}</h2>
+      <p class="text-xs text-ink-muted mb-2">{{ p.phase | option_label }} · {{ p.duration_weeks }} weeks · {{ p.status }}</p>
+      <div class="text-xs text-ink-sec font-mono whitespace-pre-wrap break-words max-h-[28rem] overflow-y-auto">{{ view }}</div>
+    </div>
+    {% endfor %}
+  </div>
+
+  {% if previous %}
+  <p class="text-xs text-ink-muted">You graded this pair before
+    ({{ 'tie' if previous.preferred == 'tie' else ('#' ~ (previous.program_a_id if previous.preferred == 'a' else previous.program_b_id) ~ ' better') }});
+    saving again replaces that grade.</p>
+  {% endif %}
+
+  <form method="post" action="/labels" class="bg-paper rounded-xl border border-line shadow-sm p-4 space-y-3">
+    <input type="hidden" name="left_id" value="{{ left.id }}">
+    <input type="hidden" name="right_id" value="{{ right.id }}">
+    <table class="w-full text-sm">
+      <thead>
+        <tr class="text-xs text-ink-faint border-b border-line-light">
+          <th class="text-left py-1 font-medium">Which is better?</th>
+          <th class="py-1 font-medium w-14">Left</th><th class="py-1 font-medium w-14">Tie</th><th class="py-1 font-medium w-14">Right</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-line-faint">
+        {% for key, title, hint in rubric %}
+        <tr>
+          <td class="py-2 pr-2"><span class="font-medium">{{ title }}</span>
+            <span class="block text-xs text-ink-muted">{{ hint }}</span></td>
+          {% for v in ('left', 'tie', 'right') %}
+          <td class="text-center"><input type="radio" name="crit_{{ key }}" value="{{ v }}" aria-label="{{ title }}: {{ v }}"
+                                         {% if v == 'tie' %}checked{% endif %}></td>
+          {% endfor %}
+        </tr>
+        {% endfor %}
+        <tr class="bg-paper-100">
+          <td class="py-2 pr-2 font-semibold">Overall</td>
+          {% for v in ('left', 'tie', 'right') %}
+          <td class="text-center"><input type="radio" name="overall" value="{{ v }}" required aria-label="Overall: {{ v }}"></td>
+          {% endfor %}
+        </tr>
+      </tbody>
+    </table>
+    <div>
+      <label for="note" class="block text-xs font-medium text-ink-sec mb-1">Why? (optional)</label>
+      <textarea id="note" name="note" rows="3" maxlength="2000"
+                class="w-full border border-line-dark rounded-lg px-3 py-1.5 bg-paper text-sm"></textarea>
+    </div>
+    <button type="submit" class="px-4 py-2 bg-navy text-white text-sm font-medium rounded-lg hover:bg-navy-700">Save grade</button>
+  </form>
+  {% endif %}
+
+  {% if recent %}
+  <div>
+    <h2 class="text-sm font-semibold text-ink mb-2">Your grades for this athlete</h2>
+    <ul class="text-xs text-ink-sec space-y-1">
+      {% for r in recent %}
+      <li><a class="hover:underline" href="/labels?x={{ r.program_a_id }}&amp;y={{ r.program_b_id }}">#{{ r.program_a_id }} {{ r.name_a }} vs #{{ r.program_b_id }} {{ r.name_b }}</a>
+        — {{ 'tie' if r.preferred == 'tie' else '#' ~ (r.program_a_id if r.preferred == 'a' else r.program_b_id) ~ ' better' }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

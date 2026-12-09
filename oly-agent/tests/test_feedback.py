@@ -11,6 +11,7 @@ answered by a fake that routes on the SQL text.
 
 import json
 import sys
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -89,6 +90,36 @@ def test_compute_outcome_trends_use_the_last_six_entries():
     with _fake_db(rpe_rows=rising_rpe):
         out = compute_outcome(7, 1, MagicMock())
     assert out.rpe_trend == "ascending"
+
+
+def test_compute_outcome_with_decimal_rows_from_psycopg2():
+    """BUG-11: psycopg2 returns NUMERIC as Decimal. A low make rate and a high
+    RPE deviation reach the subtractions in compute_load_deltas, where
+    float − Decimal raised TypeError and the completion 500'd."""
+    d = Decimal
+    with _fake_db(
+        prescribed=16, completed=10,
+        rpe_rows=[{"deviation": d("1.5")}, {"deviation": d("2.0")}, {"deviation": d("2.5")},
+                  {"deviation": d("1.0")}],
+        make_rows=[{"make_rate": d("0.50"), "intensity_reference": "snatch"},
+                   {"make_rate": d("0.60"), "intensity_reference": "snatch"},
+                   {"make_rate": d("0.70"), "intensity_reference": "clean_and_jerk"}],
+        weekly_rows=[{"week_number": 1, "weekly_reps": d("60")}, {"week_number": 2, "weekly_reps": 40}],
+    ):
+        out = compute_outcome(7, 1, MagicMock())
+    assert out.avg_make_rate == 0.6 and out.avg_rpe_deviation == 1.75
+    assert out.make_rate_by_lift == {"clean_and_jerk": 0.7, "snatch": 0.55}
+    assert out.avg_weekly_reps == 50.0
+    for value in (out.avg_make_rate, out.avg_rpe_deviation, out.avg_weekly_reps,
+                  *out.make_rate_by_lift.values()):
+        assert type(value) is float
+    adjustments = out.phase_verdict["adjustments"]
+    assert any("low make rate" in a for a in adjustments)
+    assert any("high RPE deviation" in a for a in adjustments)
+    # and it serialises (save_outcome validates through the pydantic schema)
+    with patch.object(feedback, "execute") as execute:
+        save_outcome(out, MagicMock())
+    assert json.loads(execute.call_args.args[2][0])["avg_make_rate"] == 0.6
 
 
 def test_save_outcome_writes_a_validated_summary_and_commits():

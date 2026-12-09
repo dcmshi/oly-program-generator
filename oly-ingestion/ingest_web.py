@@ -644,19 +644,21 @@ def _is_bot_check(soup: BeautifulSoup) -> bool:
     return bool(_BOT_CHECK_RE.search(soup.get_text(" ", strip=True)[:400]))
 
 
-def alternate_captures(original_url: str, before: str, limit: int = ALTERNATE_CAPTURES_TO_TRY) -> list[str]:
+def alternate_captures(original_url: str, before: str, limit: int = ALTERNATE_CAPTURES_TO_TRY) -> list[str] | None:
     """Earlier HTTP-200 text/html capture timestamps of one URL, newest first,
-    strictly before `before`; [] on a CDX failure."""
+    strictly before `before`; [] when the CDX answered with none, None when the
+    lookup failed (so the caller can tell "no other capture" from "couldn't ask",
+    BUG-15)."""
     resp, _ = _get_with_retry(WAYBACK_CDX_URL, timeout=60, params={
         "url": original_url, "output": "json", "fl": "timestamp", "to": "20241231",
         "filter": ["statuscode:200", "mimetype:text/html"],
     })
     if resp is None:
-        return []
+        return None
     try:
         rows = resp.json()
     except ValueError:
-        return []
+        return None
     stamps = sorted({r[0] for r in rows[1:] if r and r[0] < before}, reverse=True)
     return stamps[:limit]
 
@@ -670,8 +672,11 @@ def fetch_charniga_snapshot(original_url: str, timestamp: str, *, try_alternates
     or a suspiciously short extraction (Wayback hiccup, content-selector
     mismatch) — the URL must stay pending so a later run can retry it (ING-H1).
     A capture that is the site's bot-check page falls back to the URL's earlier
-    captures (CHARNIGA-STUBS); if every tried capture is the challenge page the
-    URL is reported permanent so re-runs stop retrying it.
+    captures (CHARNIGA-STUBS); the URL is reported permanent only when the CDX
+    answered and every earlier capture failed permanently (the challenge page, a
+    dead capture) — or there is none (captures are bounded at 2024, so that
+    can't change). A failed CDX lookup or a transient failure on any alternate
+    keeps it pending (BUG-15).
     """
     snapshot = WAYBACK_RAW_FMT.format(timestamp=timestamp, original=original_url)
     resp, permanent = _get_with_retry(snapshot, timeout=30, cache=True)
@@ -680,12 +685,21 @@ def fetch_charniga_snapshot(original_url: str, timestamp: str, *, try_alternates
     if _is_bot_check(BeautifulSoup(resp.content, "lxml")):
         if not try_alternates:
             return None, True
-        for alt in alternate_captures(original_url, timestamp):
+        alternates = alternate_captures(original_url, timestamp)
+        if alternates is None:
+            logger.warning(f"Bot-check capture of {original_url} and the CDX lookup failed — leaving pending")
+            return None, False
+        any_transient = False
+        for alt in alternates:
             article, permanent = fetch_charniga_snapshot(original_url, alt, try_alternates=False)
             if article is not None:
                 logger.info(f"Bot-check capture at {timestamp} for {original_url} — used capture {alt} instead")
                 return article, permanent
-        logger.warning(f"Every tried capture of {original_url} is the bot-check page — marking permanent")
+            any_transient = any_transient or not permanent
+        if any_transient:
+            logger.warning(f"Bot-check capture of {original_url}; an earlier capture failed transiently — leaving pending")
+            return None, False
+        logger.warning(f"Every capture of {original_url} is the bot-check page or unusable — marking permanent")
         return None, True
 
     # Bytes, not resp.text — requests defaults charset-less text/* to
@@ -794,13 +808,17 @@ def ingest_article(article: dict, pipeline_components: dict, run_stats: dict) ->
             context_model=light_model_for(settings, pipeline_components.get("context_model")) if contextualize else None,
         )
         stats = new_section_stats()
+        failed: list[dict] = []          # BUG-3: {index, title, error} per dropped section
 
-        for section in classifier.classify_sections(text, title):
+        for i, section in enumerate(classifier.classify_sections(text, title)):
             try:
                 processor.process(section, target, stats)
             except Exception as e:
                 logger.error(f"Section error in '{title}': {e}")
                 processor.rollback()
+                failed.append({"index": i, "title": str(section.metadata.get("title", "") or ""),
+                               "error": f"{type(e).__name__}: {e}"})
+        stats["sections_failed"] = failed
 
         # PRIN-AUDIT per article, against the article text itself
         if pipeline_components.get("principle_audit") and stats["principles"]:
@@ -810,6 +828,17 @@ def ingest_article(article: dict, pipeline_components: dict, run_stats: dict) ->
         # Jev junk pass per article, as pipeline.py does per source (JEV-1a)
         if pipeline_components.get("quarantine") and stats["chunks_loaded"]:
             stats["chunks_quarantined_jev"] = run_quarantine_pass(source_id, settings)
+
+        if failed:
+            # A dropped section used to leave the article `completed` and its URL
+            # in the progress file, so the section was never retried (BUG-3). The
+            # run is marked failed and the URL stays pending: the next run
+            # re-ingests the article, and the sections already stored dedupe.
+            run_stats["sections_failed"] = run_stats.get("sections_failed", 0) + len(failed)
+            logger.error(f"  {len(failed)} section(s) of '{title}' failed — run #{run_id} marked failed, URL stays pending")
+            sl.fail_run(run_id, error_message=f"{len(failed)} section(s) failed",
+                        error_details={"sections_failed": failed, "result": stats})
+            return run_stats, False
 
         sl.complete_run(run_id, stats)
         chunks_loaded = stats["chunks_loaded"]
@@ -1022,6 +1051,8 @@ def main():
     print(f"  Articles ingested: {run_stats['articles_ingested']}")
     print(f"  Chunks loaded:     {run_stats['chunks_total']}")
     print(f"  Principles:        {run_stats['principles_total']}")
+    if run_stats.get("sections_failed"):
+        print(f"  Sections failed:   {run_stats['sections_failed']} (those articles stay pending — re-run to retry)")
 
 
 if __name__ == "__main__":

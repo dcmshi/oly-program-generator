@@ -125,3 +125,37 @@ def test_context_diversity_main_text_and_json(capsys):
 def test_run_eval_hybrid_flag_forces_the_lexical_leg_on(tmp_path):
     _, loader, _ = _run(tmp_path, ["--hybrid"], PERFECT)
     assert loader.similarity_search.call_args_list[0].kwargs["hybrid"] is True
+
+
+# ── dosing_report: the final attempt comes from the shared reader (BUG-6 / REFAC-3)
+
+def test_dosing_report_counts_a_flagged_session_from_its_kept_attempt():
+    """`flagged` was always 0: the report looked for a 'flagged' status no row
+    ever has. It now reads each session's final attempt through
+    program_audit.load_final_attempts, whose `outcome` names a flagged one."""
+    from eval import dosing_report
+
+    log_rows = [{"week_number": 1, "day_number": d, "attempt_number": 1, "status": s, "validation_errors": None,
+                 "input_tokens": 1, "output_tokens": 1, "estimated_cost_usd": 0.01, "prompt_text": "p"}
+                for d, s in ((1, "success"), (2, "validation_error"), (3, "failed"))]
+    edits = {"exercises": [], "_dosing_edits": ["Snatch: 85% → 80% (week ceiling)"]}
+    finals = [{"week_number": 1, "day_number": 1, "prompt_text": "p", "raw_response": "", "parsed_response": {},
+               "outcome": "success"},
+              {"week_number": 1, "day_number": 2, "prompt_text": "p", "raw_response": "", "parsed_response": edits,
+               "outcome": "flagged"},
+              {"week_number": 1, "day_number": 3, "prompt_text": "p", "raw_response": "", "parsed_response": None,
+               "outcome": "failed"}]
+
+    def fake_fetch(conn, sql, params=None):
+        if "DISTINCT ON" in sql:
+            assert "_kept" in sql
+            return finals
+        if "FROM generation_log" in sql:
+            return log_rows
+        return []                                           # accessories
+
+    with patch.object(dosing_report, "fetch_all", side_effect=fake_fetch):
+        rep = dosing_report.program_report(MagicMock(), 57)
+    assert rep["flagged"] == 1
+    assert rep["dosing_edits_per_session"] == 0.5           # the failed session is left out
+    assert rep["edit_kinds"]["ceiling"] == 1
