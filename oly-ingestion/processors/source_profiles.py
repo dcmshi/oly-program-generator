@@ -71,6 +71,7 @@ SOURCE_PROFILE_MAP = {
     "The Training of the Weightlifter": SourceProfile.DATA_HEAVY_SOVIET,
     "A Textbook on Weightlifting": SourceProfile.THEORY_HEAVY,
     "Programming and Organization of Training": SourceProfile.THEORY_HEAVY,
+    "Special Strength Training": SourceProfile.THEORY_HEAVY,   # SRC-8 (2026-12-09)
     "Periodization of Strength Training for Sports": SourceProfile.PROGRAMMING_FOCUSED,
     "Weightlifting Training and Technique": SourceProfile.THEORY_HEAVY,
     "Weightlifting Training and Biomechanics": SourceProfile.THEORY_HEAVY,
@@ -110,4 +111,8 @@ SOURCE_PROFILE_MAP = {
     "Compatibility of Concurrent Aerobic and Strength Training": SourceProfile.RESEARCH,
     "Position Stand: protein and exercise": SourceProfile.RESEARCH,
     "position stand: caffeine and exercise performance": SourceProfile.RESEARCH,
+    # SRC-5 / SRC-6 / SRC-1 (2026-12-09)
+    "Weightlifting for Children and Adolescents": SourceProfile.RESEARCH,
+    "Nutrition guidelines for strength sports": SourceProfile.RESEARCH,
+    "Position Statement on Weightlifting for Sports Performance": SourceProfile.RESEARCH,   # SRC-1
 }

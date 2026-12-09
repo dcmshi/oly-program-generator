@@ -71,7 +71,7 @@ from shared.constants import (
     MAX_PRINCIPLES_IN_PROMPT,
 )
 from shared.db import execute, fetch_all, get_connection
-from shared.llm import FlexUnavailable, create_llm_client, estimate_cost
+from shared.llm import LLMRunStop, create_llm_client, estimate_cost
 
 logging.basicConfig(
     level=logging.INFO,
@@ -230,7 +230,7 @@ def run(
         return _finish_program(g, conn, outcomes, total_planned=total_planned, max_sessions=max_sessions,
                                saved_max_test=saved_max_test, t_gen_start=_t_gen_start)
 
-    except FlexUnavailable as e:
+    except LLMRunStop as e:
         logger.error(f"Generation stopped: {e}")
         conn.rollback()
         return None
@@ -612,7 +612,7 @@ def _repair_from_audit(g: "_GenerationRun", conn, report: dict | None) -> tuple[
         logger.info(f"Audit repair: {len(repaired)} of {len(targets)} kept, "
                     f"${g.spend.spent - spent_before:.4f}", extra={"program_id": program_id})
         return current, repaired
-    except (Exception, FlexUnavailable) as e:   # noqa: BLE001 — a repair never fails the program
+    except (Exception, LLMRunStop) as e:   # noqa: BLE001 — a repair never fails the program
         logger.warning(f"Audit repair failed (program kept as it was): {e}")
         try:
             conn.rollback()
@@ -989,7 +989,7 @@ def _run_weeks_concurrently(g: _GenerationRun, conn, rest: list[tuple], anchor: 
                         raise               # interrupted while waiting (Ctrl-C), not a worker error
                     error = error or e
                     # RESUME-1: keep what the failed week did finish, so a resume
-                    # doesn't pay for it again (FlexUnavailable is a BaseException)
+                    # doesn't pay for it again (LLMRunStop is a BaseException)
                     out, failed = getattr(e, "partial_week", None), True
                     if out is None:
                         continue

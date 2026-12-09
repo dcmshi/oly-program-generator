@@ -34,7 +34,7 @@ from processors.section_processor import (  # noqa: F401 — CHUNK_TYPE_KEYWORDS
 from shared.constants import INGEST_STALE_RUN_MINUTES as STALE_RUN_MINUTES
 from shared.exercise_mapping import ACCESSORY_FAMILIES, infer_movement_family
 from shared.llm import (
-    FlexUnavailable,
+    LLMRunStop,
     create_llm_client,
     create_message_growing,
     json_schema_kwargs,
@@ -642,10 +642,10 @@ class IngestionPipeline:
             logger.info(f"Ingestion complete in {fmt_duration(time.perf_counter() - run_started)}: {stats}")
             return stats
 
-        # FlexUnavailable and KeyboardInterrupt are BaseExceptions: stop, and leave
+        # LLMRunStop (flex declined, key expired, no credit) and KeyboardInterrupt are BaseExceptions: stop, and leave
         # the run failed so the next run resumes from its checkpoint (BUG-4 —
         # a Ctrl-C used to leave it `processing`, which nothing resumed).
-        except (Exception, FlexUnavailable, KeyboardInterrupt) as e:
+        except (Exception, LLMRunStop, KeyboardInterrupt) as e:
             import traceback
             # a SQL error leaves the connection in an aborted transaction, and
             # fail_run would then raise over the original error

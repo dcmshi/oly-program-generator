@@ -48,7 +48,7 @@ from weight_resolver import apply_projected_maxes
 
 from shared.config import Settings
 from shared.db import execute, fetch_all, get_connection
-from shared.llm import FlexUnavailable, create_llm_client
+from shared.llm import LLMRunStop, create_llm_client
 
 logger = logging.getLogger(__name__)
 
@@ -178,7 +178,7 @@ def regenerate_session(athlete_id: int, settings: Settings, program_id: int, wee
     except RegenerateError as e:
         conn.rollback()
         return {"ok": False, "status": "refused", "error": str(e), "cost_usd": 0.0, "session_id": None}
-    except FlexUnavailable as e:
+    except LLMRunStop as e:
         conn.rollback()
         return {"ok": False, "status": "failed", "error": f"Model unavailable: {e}", "cost_usd": 0.0,
                 "session_id": None}

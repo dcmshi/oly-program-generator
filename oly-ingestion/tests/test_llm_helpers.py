@@ -263,6 +263,54 @@ def test_flex_outage_aborts_without_approval_and_is_not_swallowed():
     _reset_flex_decision()
 
 
+def _status_error(code: int):
+    import anthropic
+    import httpx
+    response = httpx.Response(code, request=httpx.Request("POST", "https://openrouter.ai/api/v1/messages"))
+    cls = {401: anthropic.AuthenticationError, 403: anthropic.PermissionDeniedError}.get(code, anthropic.APIStatusError)
+    return cls("API key expired." if code == 401 else "refused", response=response, body=None)
+
+
+def test_account_refusal_stops_the_run_after_one_call():
+    """401 (expired key) and 402 (no credit) refuse the account, not the
+    request: one call, then LLMAccountError, which per-attempt `except
+    Exception` handlers can't swallow (2026-12-09: an expired OpenRouter key
+    was retried four times per session and logged as "parse failure"). The same
+    code in a 200 error body is treated alike. 403 is per request (an OpenRouter
+    moderation flag) and stays an ordinary API error."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    import anthropic
+
+    from shared.llm import LLMAccountError, LLMRunStop, create_message_with_retries
+
+    assert not issubclass(LLMAccountError, Exception) and issubclass(LLMAccountError, LLMRunStop)
+    body_402 = SimpleNamespace(type="error", content=None, error={"code": 402, "message": "Insufficient credits"})
+    for failure in (_status_error(401), _status_error(402), body_402):
+        client = MagicMock()
+        client.messages.create.side_effect = [failure] * 5
+        with patch("time.sleep"):
+            try:
+                try:
+                    create_message_with_retries(client, model="moonshotai/kimi-k3", max_tokens=10, messages=[])
+                except Exception:                       # noqa: BLE001 — what generate's attempt loop does
+                    raise AssertionError("LLMAccountError must not be an Exception") from None
+                raise AssertionError("expected LLMAccountError")
+            except LLMAccountError as e:
+                assert "40" in str(e)
+        assert client.messages.create.call_count == 1
+
+    client = MagicMock()
+    client.messages.create.side_effect = [_status_error(403)] * 5
+    try:
+        create_message_with_retries(client, model="moonshotai/kimi-k3", max_tokens=10, messages=[])
+        raise AssertionError("expected PermissionDeniedError")
+    except anthropic.PermissionDeniedError:
+        pass
+    assert client.messages.create.call_count == 1
+
+
 def test_flex_outage_asks_on_a_terminal_and_remembers_the_answer():
     from types import SimpleNamespace
     from unittest.mock import patch

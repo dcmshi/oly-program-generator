@@ -237,14 +237,30 @@ def _is_flex_unavailable(exc: "LLMErrorResponse") -> bool:
     return "flex" in msg or "standard processing" in msg
 
 
-class FlexUnavailable(BaseException):  # noqa: N818 — an operator stop, like KeyboardInterrupt
+class LLMRunStop(BaseException):  # noqa: N818 — an operator stop, like KeyboardInterrupt
+    """No further LLM call in this run can succeed: stop it. A BaseException on
+    purpose, like KeyboardInterrupt, so the per-section / per-attempt
+    `except Exception` handlers (which log and carry on) must not swallow it.
+    `pipeline.ingest` marks the run failed (resumable) and re-raises;
+    `orchestrator.run` fails the program (the draft stays resumable); EXPLAIN
+    records it in the rationale. Catch this base, not a subclass."""
+
+
+class FlexUnavailable(LLMRunStop):
     """The flex tier stayed unavailable and standard processing (2x) was not
-    approved (FLEX_FALLBACK). A BaseException on purpose, like
-    KeyboardInterrupt: it is a decision to stop the run, so the per-section /
-    per-attempt `except Exception` handlers (which log and carry on) must not
-    swallow it. `pipeline.ingest` marks the run failed (resumable) and
-    re-raises; `orchestrator.run` fails the program; EXPLAIN records it in the
-    rationale."""
+    approved (FLEX_FALLBACK)."""
+
+
+class LLMAccountError(LLMRunStop):
+    """The provider refused the account, not the request: an expired or invalid
+    key (401) or no credit left (402). Every later call fails the same way, so
+    retrying each session four times only stored empty sessions labelled
+    "parse failure" (2026-12-09: the OpenRouter key expired mid-session)."""
+
+
+# Account-level refusals: no retry, stop the run (403 is not here — OpenRouter
+# uses it for a moderation flag on one request)
+ACCOUNT_ERROR_STATUS_CODES = frozenset({401, 402})
 
 
 # One decision per process: once the operator chose standard or abort, every
@@ -586,7 +602,8 @@ def create_message_with_retries(client, *, max_attempts: int = 3, base_delay: fl
     policy decides — ask on the terminal / standard / fail — before anything
     is sent at standard processing (twice the price); none of it spends an
     attempt. A refusal to pay standard raises FlexUnavailable.
-    Non-retryable API errors (auth, bad request) raise immediately, as does the
+    An account refusal (401 / 402) raises LLMAccountError at once; other
+    non-retryable API errors (bad request) raise immediately, as does the
     last error once attempts are exhausted.
     """
     from anthropic import APIConnectionError, APIStatusError
@@ -616,6 +633,8 @@ def create_message_with_retries(client, *, max_attempts: int = 3, base_delay: fl
             return _restore_optional_shape(response, original_schema) if original_schema else response
         except LLMErrorResponse as e:
             last_exc = e
+            if e.error.get("code") in ACCOUNT_ERROR_STATUS_CODES:
+                raise LLMAccountError(f"{e.error.get('code')}: {e.error.get('message', '')}") from e
             if flex and _is_flex_unavailable(e) and request.get("extra_body", {}).get("service_tier") == "flex":
                 attempt -= 1
                 if flex_retries < FLEX_UNAVAILABLE_RETRIES and _flex_decision["choice"] != "standard":
@@ -636,6 +655,8 @@ def create_message_with_retries(client, *, max_attempts: int = 3, base_delay: fl
         except APIConnectionError as e:  # includes APITimeoutError
             last_exc = e
         except APIStatusError as e:  # includes RateLimitError (429), 5xx, 529
+            if e.status_code in ACCOUNT_ERROR_STATUS_CODES:
+                raise LLMAccountError(f"{e.status_code}: {e.message}") from e
             if e.status_code not in RETRYABLE_STATUS_CODES:
                 raise
             last_exc = e

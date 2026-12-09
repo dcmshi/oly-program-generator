@@ -22,7 +22,7 @@ from shared.constants import (
 )
 from shared.exercise_mapping import is_warmup_set
 from shared.llm import (
-    FlexUnavailable,
+    LLMRunStop,
     billed_cost,
     create_message_with_retries,
     estimate_cost,
@@ -123,7 +123,7 @@ def explain(
             f"{spent['in']} in / {spent['out']} out, ~${spent['cost']:.4f})"
         )
         return rationale, spent["in"], spent["out"], spent["cost"]
-    except (Exception, FlexUnavailable) as e:   # a declined standard-tier fallback keeps the program
+    except (Exception, LLMRunStop) as e:   # a declined standard-tier fallback keeps the program
         logger.error(f"Explain step failed after retries: {e}")
         return f"[Rationale generation failed: {e}]", spent["in"], spent["out"], spent["cost"]
 
