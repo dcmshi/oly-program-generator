@@ -34,6 +34,7 @@ from shared.llm import (
     create_message_growing,
     is_refusal,
     message_text,
+    record_spend,
     request_extras,
     run_message_batch,
     thinking_kwargs,
@@ -477,7 +478,7 @@ class PDFExtractor:
         # A group that stops on max_tokens is re-sent with a doubled budget
         # (up to LLM_MAX_TOKENS_CEILING) in a follow-up batch — five dense
         # pages overran 8,192 twice on the 2026-09-20 Medvedev run.
-        responses = run_message_batch(self._client, requests, label="Vision OCR")
+        responses = run_message_batch(self._client, requests, label="Vision OCR", spend_role="ocr")
         pages: list[str] = []
         for start, end in groups:
             response = responses.get(f"pages-{start + 1}-{end}")
@@ -496,7 +497,7 @@ class PDFExtractor:
                    images: list[bytes | tuple[bytes, bytes]] | None = None) -> list[str]:
         """Send a batch of pages to Claude vision and return extracted text per page."""
         response = create_message_growing(
-            self._client, label=f"Vision OCR pages {start + 1}–{end}",
+            self._client, spend_role="ocr", label=f"Vision OCR pages {start + 1}–{end}",
             max_attempts=OCR_REQUEST_ATTEMPTS, timeout=OCR_REQUEST_TIMEOUT_S,
             **self._ocr_request(doc, start, end, dpi=dpi, view=view, images=images),
         )
@@ -581,6 +582,7 @@ class PDFExtractor:
                     "Return only the corrected text.\n\n" + text
                 )}],
             )
+            record_spend("ocr_postcorrect", model, response)
             fixed = message_text(response).strip()
         except Exception as e:                       # noqa: BLE001 — never fail a page on post-correction
             logger.warning(f"Vision OCR: post-correction of page {index + 1} failed: {e}")

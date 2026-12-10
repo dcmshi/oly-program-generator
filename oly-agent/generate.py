@@ -349,6 +349,7 @@ def generate_session_with_retries(
         try:
             response = create_message_with_retries(
                 llm_client,
+                spend_role="generate",
                 base_delay=settings.retry_delay_seconds,
                 model=settings.generation_model,
                 max_tokens=max_tokens,

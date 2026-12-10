@@ -171,7 +171,7 @@ def grade_candidates(client, model: str, query: str, candidates: list[dict]) -> 
         for attempt in (1, 2):
             try:
                 message = create_message_with_retries(
-                    client, model=model, max_tokens=GOLDEN_GRADER_MAX_TOKENS,
+                    client, spend_role="judge", model=model, max_tokens=GOLDEN_GRADER_MAX_TOKENS,
                     messages=[{"role": "user", "content": prompt}],
                     **json_schema_kwargs(GRADING_SCHEMA, thinking_kwargs(model, "disabled")),
                 )

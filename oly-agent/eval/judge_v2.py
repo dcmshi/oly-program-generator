@@ -186,7 +186,7 @@ def grade_candidates_v2(client, model: str, query: str, candidates: list[dict],
             ids = {c["id"] for c in pending}
             try:
                 response = create_message_with_retries(
-                    client, model=model, max_tokens=max_tokens,
+                    client, spend_role="judge", model=model, max_tokens=max_tokens,
                     messages=[{"role": "user", "content": build_prompt(query, pending)}],
                     **json_schema_kwargs(GRADING_SCHEMA_V2, thinking_kwargs(model, "disabled")),
                 )

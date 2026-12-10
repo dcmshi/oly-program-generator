@@ -34,6 +34,7 @@ import psycopg2
 sys.path.insert(0, str(Path(__file__).parent))
 from config import Settings
 
+from shared import spend
 from shared.constants import RELABEL_MAX_TOKENS
 from shared.llm import (
     BatchRequestFailed,
@@ -225,7 +226,7 @@ def relabel(
     batched: dict[str, object] = {}
     if use_batch:
         batched = run_message_batch(
-            client, {str(start): _params(start) for start in offsets}, label="Relabel",
+            client, {str(start): _params(start) for start in offsets}, label="Relabel", spend_role="relabel",
         )
 
     for start in offsets:
@@ -239,7 +240,7 @@ def relabel(
                 if isinstance(message, BatchRequestFailed) or message is None:
                     raise RuntimeError(str(message))
             else:
-                message = create_message_with_retries(client, **_params(start))
+                message = create_message_with_retries(client, spend_role="relabel", **_params(start))
             if judge == "llm":
                 labels = parse_labels(message_text(message), set(range(1, len(batch) + 1)))
         except Exception as e:
@@ -295,5 +296,6 @@ if __name__ == "__main__":
                         help="llm = the light model (default); jev = TypeSafe's Jev, calibrated confidence, "
                              "~$0.08 for the corpus (needs TYPESAFE_API_KEY)")
     args = parser.parse_args()
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
     relabel(args.source_id, args.dry_run, args.batch_size, args.min_confidence, args.model, args.limit,
             use_batch=args.batch, judge=args.judge, min_id=args.min_id)

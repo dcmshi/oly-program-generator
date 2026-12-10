@@ -149,6 +149,22 @@ def test_citations_outside_the_prompt_are_errors_and_unsupported_ones_warnings()
     assert report["citations"]["cited_exercises"] == 2 and report["citations"]["unsupported"] == 1
 
 
+def test_a_population_chunk_citation_is_counted_not_checked_for_support():
+    """RAGX-8 population chunks advise on the athlete (masters recovery, youth
+    loading), so they name no exercise; the lexical support check called every
+    citation of one unsupported (MODEL-5a). Outside-prompt checks still apply."""
+    squat = _ex("Back Squat", 4, 5, 75, "back_squat", selection_rationale="Fewer sets for recovery [C1] [C3].")
+    sessions = [_session(1, 1, squat)]
+    rsets = {(1, 1): [{"label": "C1", "id": 11, "population": "masters"}, {"label": "C2", "id": 12}]}
+    texts = {11: "Older lifters recover more slowly between hard sessions.", 12: "x"}
+    report = audit_program(sessions, [SessionPlan(1, 1, 70, 80, False, None)],
+                           retrieval_sets=rsets, chunk_texts=texts)
+    cites = [(f["severity"], f["message"]) for f in report["findings"] if f["check"] == "citations"]
+    assert cites == [("error", "cites C3, which the prompt didn't show")]
+    assert report["citations"] == {"cited_exercises": 1, "citations": 2, "outside_prompt": 1,
+                                   "unsupported": 0, "checked": 0, "population": 1}
+
+
 def test_citation_support_by_name_family_or_fault():
     assert citation_supported("Do power snatches from the hang.", "Power Snatch", [])
     assert citation_supported("Snatch technique for beginners.", "Hang Power Snatch (above knee)", [])

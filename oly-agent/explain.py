@@ -98,6 +98,7 @@ def explain(
             call_kwargs = {"max_attempts": settings.max_generation_retries + 1, **call_kwargs}
             response = create_message_with_retries(
                 llm_client,
+                spend_role="explain",
                 base_delay=settings.retry_delay_seconds,
                 model=settings.explanation_model,
                 max_tokens=max_tokens,

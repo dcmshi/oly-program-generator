@@ -30,6 +30,8 @@ import logging
 import time
 from abc import ABC, abstractmethod
 
+from shared.spend import record_embedding
+
 logger = logging.getLogger(__name__)
 
 
@@ -91,6 +93,7 @@ class _OpenAIStyleEmbedder(Embedder):
             for attempt in range(self.MAX_ATTEMPTS):
                 try:
                     response = self.client.embeddings.create(model=self.model_name, input=batch, **self._kwargs())
+                    record_embedding(self.model_name, getattr(response, "usage", None))
                     out.extend(item.embedding for item in response.data)
                     break
                 except retryable as e:

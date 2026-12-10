@@ -1130,12 +1130,15 @@ def _session_principles(g: _GenerationRun, week_target, session_template) -> lis
 
 def _retrieval_set(session_chunks: list[dict]) -> list[dict]:
     """What this call was shown, labelled as in the prompt — logged with
-    every attempt so retrieval can be audited per call (RAG-M5)."""
+    every attempt so retrieval can be audited per call (RAG-M5). A population
+    chunk (RAGX-8) carries its `population`, which the audit's citation check
+    reads: it is advice for the athlete, so it names no exercise."""
     return [
         {
             "label": f"C{i}", "id": c.get("id"), "chunk_type": c.get("chunk_type"),
             "source_id": c.get("source_id"), "similarity": c.get("similarity"),
             "score": c.get("score"), "session_query": c.get("session_query"),
+            **({"population": c["population"]} if c.get("population") else {}),
         }
         for i, c in enumerate(session_chunks[:MAX_CONTEXT_CHUNKS], 1)
     ]

@@ -31,6 +31,9 @@ exercise and a reason):
                   didn't have                                                 error
                   the cited chunk mentions neither the exercise, its
                   family nor a targeted fault (lexical support, no model)     warning
+                  — not asked of a population chunk (RAGX-8: advice for the
+                  athlete's sex / age band, which names no exercise); those
+                  citations are counted in `citations.population`
   context         sessions whose prompt showed no knowledge chunks (a
                   failed / disabled vector search); the count is also
                   `sessions_without_context` in the report (RAGX-6)           warning
@@ -64,7 +67,8 @@ from shared.constants import (
 )
 from shared.exercise_mapping import MOVEMENT_FAMILY_PATTERNS, infer_movement_family, is_warmup_set
 
-AUDIT_VERSION = 2          # 2: the `context` check and `sessions_without_context` (RAGX-6)
+AUDIT_VERSION = 3          # 2: the `context` check and `sessions_without_context` (RAGX-6)
+                           # 3: population-chunk citations skip the support check (`citations.population`)
 SEVERITIES = ("error", "warning", "info")
 
 _FAMILY_PATTERN = {family: pattern for pattern, family in MOVEMENT_FAMILY_PATTERNS}
@@ -359,7 +363,8 @@ def audit_program(
                                         f"{len(weeks[week])} sessions planned, coach asked for {spw}", week))
 
     # citations
-    cite = {"cited_exercises": 0, "citations": 0, "outside_prompt": 0, "unsupported": 0, "checked": 0}
+    cite = {"cited_exercises": 0, "citations": 0, "outside_prompt": 0, "unsupported": 0, "checked": 0,
+            "population": 0}
     if retrieval_sets is not None:
         for s in sessions:
             rset = retrieval_sets.get((s.get("week"), s.get("day")))
@@ -380,6 +385,9 @@ def audit_program(
                         cite["outside_prompt"] += 1
                         findings.append(Finding("error", "citations", f"cites C{n}, which the prompt didn't show",
                                                 s.get("week"), s.get("day"), name))
+                        continue
+                    if entry.get("population"):
+                        cite["population"] += 1
                         continue
                     text = (chunk_texts or {}).get(entry.get("id"))
                     if text is None:

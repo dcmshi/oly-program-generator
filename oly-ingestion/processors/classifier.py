@@ -343,6 +343,7 @@ Respond with JSON only, no other text:
             model = light_model_for(self.settings)  # a 128-token label pick — Haiku-class is enough
             message = create_message_with_retries(
                 client,
+                spend_role="classify",
                 model=model,
                 max_tokens=CLASSIFIER_LLM_MAX_TOKENS,
                 messages=[{"role": "user", "content": prompt}],

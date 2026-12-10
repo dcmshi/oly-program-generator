@@ -107,6 +107,7 @@ def contextualize(
     def one(chunk):
         message = create_message_with_retries(
             client,
+            spend_role="contextualize",
             model=model,
             max_tokens=MAX_CONTEXT_TOKENS,
             system=system_block,

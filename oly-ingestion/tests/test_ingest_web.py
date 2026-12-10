@@ -322,7 +322,7 @@ def test_progress_flush_counts_successes():
     import inspect
 
     import ingest_web
-    src = inspect.getsource(ingest_web.main)
+    src = inspect.getsource(ingest_web._ingest_pending)
     assert "successes % 10" in src, \
         "a crash must lose at most 9 SUCCESSFUL ingests, not 9 pending items (ING-L2)"
 

@@ -97,6 +97,7 @@ AGENT_TESTS := \
 	tests/test_retrieve.py \
 	tests/test_explain.py \
 	tests/test_program_audit.py \
+	tests/test_program_judge.py \
 	tests/test_program_sql.py \
 	tests/test_exercise_aliases.py \
 	tests/test_orchestrator.py \
@@ -142,6 +143,7 @@ INGESTION_TESTS := \
 	tests/test_structured_loader_unit.py \
 	tests/test_structured_loader_rows.py \
 	tests/test_source_population.py \
+	tests/test_spend.py \
 	tests/test_ingest_web.py \
 	tests/test_template_model_compare.py \
 	tests/test_ocr_model_compare.py \

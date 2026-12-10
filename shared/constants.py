@@ -179,6 +179,13 @@ GOLDEN_GRADER_MAX_TOKENS: int = 512
 # EVAL-3 judge v2: a rationale + five scores per passage, GOLDEN_GRADE_BATCH_V2 passages a call.
 JUDGE_V2_MAX_TOKENS: int = 2048
 GOLDEN_GRADE_BATCH_V2: int = 8
+# EVAL-4 program judge (oly-agent/eval/program_judge.py). Programs are judged on
+# the eval athlete only (model-baseline drafts live there; athlete 1 is real).
+EVAL_ATHLETE_ID: int = 2
+PROGRAM_JUDGE_MAX_TOKENS: int = 4096           # one pairwise verdict: a reason + winner per criterion
+PROGRAM_JUDGE_RATIONALE_MAX_CHARS: int = 6_000  # the EXPLAIN text shown per program
+CITATION_JUDGE_BATCH: int = 10                 # (exercise, cited chunk) pairs per call
+CITATION_JUDGE_MAX_TOKENS: int = 3072
 
 # ── Session validation (oly-agent/validate.py) ──
 # Prilepin zones whose per-set rep limit (PRILEPIN_ZONES[*]["reps_per_set"][1],

@@ -146,6 +146,7 @@ def run_model(model: str, windows: list[dict], checkpoint=None) -> dict:
             t0 = time.perf_counter()
             try:
                 msg = create_message_growing(ext._get_client(), label=f"compare {model} {w['label']}",
+                                             spend_role="principle_compare",
                                              **ext._request_params(w["text"], w["title"]))
                 principles = ext._parse_response(msg, w["title"])
                 u = usage_tokens(msg.usage)

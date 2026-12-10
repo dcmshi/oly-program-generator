@@ -304,7 +304,8 @@ class PrincipleExtractor:
             f"Principle extraction: submitting {len(requests)} window(s) for "
             f"{len(items)} section(s) as one batch"
         )
-        responses = run_message_batch(self._get_client(), requests, label="Principle extraction")
+        responses = run_message_batch(self._get_client(), requests, label="Principle extraction",
+                                       spend_role="principles")
 
         out: dict[str, list[ExtractedPrinciple]] = {}
         for key, _text, source_title in items:
@@ -350,6 +351,7 @@ class PrincipleExtractor:
             for attempt in range(retries + 1):
                 message = create_message_growing(
                     client,
+                    spend_role="principles",
                     label=f"Principle extraction '{source_title}'",
                     **self._request_params(text, source_title),
                 )

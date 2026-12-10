@@ -622,6 +622,38 @@ def usage_tokens(usage) -> dict[str, int]:
         out[key] = value if isinstance(value, int) and not isinstance(value, bool) else 0
     return out
 
+# Message Batches bill half the synchronous rate; applied to the table
+# estimate only (a billed figure already reflects it).
+BATCH_PRICE_MULTIPLIER = 0.5
+
+
+def record_spend(role: str | None, model: str | None, response, *, batch: bool = False) -> None:
+    """Add one LLM response to the open spend ledgers (COST-2, `shared.spend`):
+    tokens, and USD from OpenRouter's bill when present, else `estimate_cost`.
+    A no-op when no ledger is open; never raises."""
+    from shared import spend
+
+    if not spend.recording():
+        return
+    try:
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return
+        tokens = usage_tokens(usage)
+        billed = billed_cost(usage)
+        usd = estimate_cost(tokens["input"], tokens["output"], model,
+                            cache_read_tokens=tokens["cache_read"], cache_creation_tokens=tokens["cache_creation"],
+                            billed_usd=billed, service_tier=served_tier(usage))
+        if billed is None and batch:
+            usd *= BATCH_PRICE_MULTIPLIER
+        spend.add(kind="llm", role=role, model=model, usd=usd,
+                  input_tokens=tokens["input"], output_tokens=tokens["output"],
+                  cache_read_tokens=tokens["cache_read"], cache_creation_tokens=tokens["cache_creation"],
+                  estimated=billed is None)
+    except Exception as e:  # noqa: BLE001 — bookkeeping never fails a billed call
+        logger.warning(f"spend ledger: could not record a {role or 'unlabelled'} call: {e}")
+
+
 # HTTP statuses worth retrying: rate limit, server errors, Anthropic overloaded
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 529})
 
@@ -639,6 +671,9 @@ def create_message_with_retries(client, *, max_attempts: int = 3, base_delay: fl
     An account refusal (401 / 402) raises LLMAccountError at once; other
     non-retryable API errors (bad request) raise immediately, as does the
     last error once attempts are exhausted.
+
+    `spend_role` (ocr / contextualize / principles / …) files the call in the
+    open spend ledgers (COST-2); it is not sent.
     """
     from anthropic import APIConnectionError, APIStatusError
 
@@ -649,6 +684,7 @@ def create_message_with_retries(client, *, max_attempts: int = 3, base_delay: fl
         RATE_LIMIT_RETRY_S,
     )
 
+    spend_role = kwargs.pop("spend_role", None)
     last_exc = None
     attempt = 0
     rate_limit_waits = 0
@@ -664,6 +700,7 @@ def create_message_with_retries(client, *, max_attempts: int = 3, base_delay: fl
             error = _error_body(response)
             if error is not None:
                 raise LLMErrorResponse(error)
+            record_spend(spend_role, request.get("model"), response)
             return _restore_optional_shape(response, original_schema) if original_schema else response
         except LLMErrorResponse as e:
             last_exc = e
@@ -767,7 +804,8 @@ def _batch_error_detail(result) -> str:
 
 def run_message_batch(client, requests: dict[str, dict], *, label: str = "batch",
                       poll_interval: float | None = None, timeout: float | None = None,
-                      grow: bool = True, ceiling: int | None = None) -> dict[str, object]:
+                      grow: bool = True, ceiling: int | None = None,
+                      spend_role: str | None = None) -> dict[str, object]:
     """Send `requests` ({custom_id: messages.create kwargs}) through the Message
     Batches API and return {custom_id: Message | BatchRequestFailed}.
 
@@ -779,7 +817,9 @@ def run_message_batch(client, requests: dict[str, dict], *, label: str = "batch"
     to `ceiling` (default LLM_MAX_TOKENS_CEILING) — the batch counterpart of
     `create_message_growing`. Requests that error, expire or are canceled come
     back as BatchRequestFailed so the caller can decide per item; a batch that
-    never ends within `timeout` raises TimeoutError.
+    never ends within `timeout` raises TimeoutError. Each succeeded reply is
+    filed under `spend_role` in the open spend ledgers (COST-2) at the batch
+    price.
     """
     from shared.constants import (
         BATCH_MAX_REQUESTS,
@@ -819,6 +859,7 @@ def run_message_batch(client, requests: dict[str, dict], *, label: str = "batch"
                 kind = getattr(result, "type", "errored")
                 if kind == "succeeded":
                     results[item.custom_id] = result.message
+                    record_spend(spend_role, pending.get(item.custom_id, {}).get("model"), result.message, batch=True)
                 else:
                     results[item.custom_id] = BatchRequestFailed(
                         item.custom_id, kind, _batch_error_detail(result)

@@ -134,7 +134,7 @@ class ListwiseReranker:
         if order is None:
             try:
                 resp = create_message_with_retries(
-                    self.client, max_attempts=RERANK_MAX_ATTEMPTS, **self._request(query, head)
+                    self.client, spend_role="rerank", max_attempts=RERANK_MAX_ATTEMPTS, **self._request(query, head)
                 )
                 order = parse_ranking(message_text(resp), len(head))
                 tok = usage_tokens(getattr(resp, "usage", None))

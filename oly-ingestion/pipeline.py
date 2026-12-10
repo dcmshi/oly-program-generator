@@ -31,6 +31,7 @@ from processors.section_processor import (  # noqa: F401 — CHUNK_TYPE_KEYWORDS
     run_quarantine_pass,
 )
 
+from shared import spend
 from shared.constants import INGEST_STALE_RUN_MINUTES as STALE_RUN_MINUTES
 from shared.exercise_mapping import ACCESSORY_FAMILIES, infer_movement_family
 from shared.llm import (
@@ -315,6 +316,7 @@ def parse_program_template_text(client, model: str, max_tokens: int, content: st
         # re-ingest ("Expecting ',' delimiter … char 13792").
         message = create_message_growing(
             client,
+            spend_role="template",
             model=model,
             max_tokens=max_tokens,
             messages=[{"role": "user", "content": prompt}],
@@ -452,6 +454,14 @@ class IngestionPipeline:
         )
 
     def ingest(self, source: SourceDocument) -> dict:
+        """Full ingestion pipeline for a single source document (`_ingest`),
+        with a spend ledger open for the run (COST-2): its totals go into the
+        run's stats as `spend`, so `ingestion_runs.result` (or
+        `error_details.result` on a failed run) records what the run paid."""
+        with spend.track() as ledger:
+            return self._ingest(source, ledger)
+
+    def _ingest(self, source: SourceDocument, ledger: spend.SpendLedger) -> dict:
         """Full ingestion pipeline for a single source document.
 
         Steps:
@@ -527,6 +537,7 @@ class IngestionPipeline:
                 count = self.structured_loader.load_json(source.path, source_id)
                 stats["tables_parsed"] = count
                 logger.info(f"Loaded {count} structured records from JSON")
+                stats["spend"] = ledger.totals()
                 self.structured_loader.complete_run(run_id, stats)
                 return stats
 
@@ -645,6 +656,7 @@ class IngestionPipeline:
             # in `result` to say so, and later checkpoints skipped it for good
             # (BUG-3). The checkpoint never passed the first failed section, so
             # marking the run failed makes the next run of this file resume there.
+            stats["spend"] = ledger.totals()
             if failed:
                 first = min(f["index"] for f in failed)
                 logger.error(
@@ -670,6 +682,7 @@ class IngestionPipeline:
             # a SQL error leaves the connection in an aborted transaction, and
             # fail_run would then raise over the original error
             self._rollback_connections()
+            stats["spend"] = ledger.totals()
             self.structured_loader.fail_run(
                 run_id,
                 error_message=str(e) or type(e).__name__,
@@ -1103,6 +1116,9 @@ if __name__ == "__main__":
         doc_type=args.type,
     )
     result = pipeline.ingest(doc)
-    print(f"\nIngestion result: {result}")
+    totals = result.get("spend")
+    print(f"\nIngestion result: { {k: v for k, v in result.items() if k != 'spend'} }")
+    if totals:
+        print(spend.summary(totals))
     if result.get("sections_failed"):
         raise SystemExit(1)        # the run is marked failed; re-run the same command to resume

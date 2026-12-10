@@ -155,7 +155,8 @@ def run_model(model: str, books: list[tuple[Path, dict]], plan: list[dict], reas
             if reasoning == "default":
                 params.pop("thinking", None)
                 params.pop("output_config", None)
-            msg = create_message_growing(ext._client, label=f"compare OCR {model_id} {g['label']}", **params)
+            msg = create_message_growing(ext._client, label=f"compare OCR {model_id} {g['label']}",
+                                         spend_role="ocr_compare", **params)
             stop_reason = getattr(msg, "stop_reason", None)
             ext.refused_pages = set()
             pages = ext._ocr_response_pages(msg, start, end)   # a decline comes back as blank pages

@@ -476,4 +476,6 @@ if __name__ == "__main__":
     parser.add_argument("--dry-run", action="store_true", help="Plan and cost estimate only — no calls, no writes")
     parser.add_argument("--resume", action="store_true", help="Keep the contexts a stopped run already paid for")
     parser.add_argument("--context-model", default=None, help="Override the light model")
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
     run(parser.parse_args())

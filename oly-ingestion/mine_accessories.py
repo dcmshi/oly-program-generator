@@ -74,6 +74,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+from shared import spend
 from shared.checkpoint import Checkpoint  # noqa: E402
 from shared.constants import (  # noqa: E402
     ACCESSORY_MINE_CONCURRENCY,
@@ -535,7 +536,7 @@ def _extract_batch(client, model: str, batch: list[tuple]) -> tuple[dict[int, li
 
     passages = [(i, text) for i, (_cid, text, _s) in enumerate(batch, start=1)]
     response = create_message_growing(
-        client, model=model, max_tokens=ACCESSORY_MINE_MAX_TOKENS, label="Accessory mining",
+        client, spend_role="mine_accessories", model=model, max_tokens=ACCESSORY_MINE_MAX_TOKENS, label="Accessory mining",
         messages=[{"role": "user", "content": build_prompt(passages)}],
         **json_schema_kwargs(MINE_SCHEMA, thinking_kwargs(model, "disabled")),
     )
@@ -715,6 +716,7 @@ if __name__ == "__main__":
                         help="Insert only candidates Catalyst's exercise library also lists (7 cached pages); "
                              f"--min-sources then defaults to {ACCESSORY_MINE_MIN_SOURCES_CONFIRMED}")
     args = parser.parse_args()
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
     if args.from_report:
         apply_report(args.from_report, args.min_sources, apply=args.apply, catalyst=args.catalyst)
     else:

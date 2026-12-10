@@ -72,6 +72,7 @@ from web_fetch import (  # noqa: F401 — re-exported: CLIs and tests use ingest
     configure_web_fetching,
 )
 
+from shared import spend
 from shared.llm import light_model_for
 
 logging.basicConfig(
@@ -757,6 +758,14 @@ def fetch_charniga_snapshot(original_url: str, timestamp: str, *, try_alternates
 # ── Ingestion ──────────────────────────────────────────────────
 
 def ingest_article(article: dict, pipeline_components: dict, run_stats: dict) -> tuple[dict, bool]:
+    """`_ingest_article` with a spend ledger open for the article (COST-2):
+    its totals go into the run's stats as `spend`."""
+    with spend.track() as ledger:
+        return _ingest_article(article, pipeline_components, run_stats, ledger)
+
+
+def _ingest_article(article: dict, pipeline_components: dict, run_stats: dict,
+                    ledger: spend.SpendLedger) -> tuple[dict, bool]:
     """Ingest a single article: classify, then route each section through the
     shared SectionProcessor (chunk → validate → embed, principle extraction).
 
@@ -829,6 +838,7 @@ def ingest_article(article: dict, pipeline_components: dict, run_stats: dict) ->
         if pipeline_components.get("quarantine") and stats["chunks_loaded"]:
             stats["chunks_quarantined_jev"] = run_quarantine_pass(source_id, settings)
 
+        stats["spend"] = ledger.totals()
         if failed:
             # A dropped section used to leave the article `completed` and its URL
             # in the progress file, so the section was never retried (BUG-3). The
@@ -854,7 +864,7 @@ def ingest_article(article: dict, pipeline_components: dict, run_stats: dict) ->
     except Exception as e:
         import traceback
         sl.fail_run(run_id, error_message=str(e),
-                    error_details={"traceback": traceback.format_exc()})
+                    error_details={"traceback": traceback.format_exc(), "spend": ledger.totals()})
         logger.error(f"Failed to ingest '{title}': {e}")
         return run_stats, False
 
@@ -993,7 +1003,22 @@ def main():
     }
 
     run_stats = {"articles_ingested": 0, "chunks_total": 0, "principles_total": 0}
+    with spend.track() as ledger:                       # the whole run, for the summary (COST-2)
+        _ingest_pending(args, pending, components, run_stats, ingested_urls, progress_file)
 
+    # ── Summary ──
+    print("\nWeb ingestion complete:")
+    print(f"  Articles ingested: {run_stats['articles_ingested']}")
+    print(f"  Chunks loaded:     {run_stats['chunks_total']}")
+    print(f"  Principles:        {run_stats['principles_total']}")
+    if run_stats.get("sections_failed"):
+        print(f"  Sections failed:   {run_stats['sections_failed']} (those articles stay pending — re-run to retry)")
+    print(ledger.summary())
+
+
+def _ingest_pending(args, pending: list, components: dict, run_stats: dict, ingested_urls: set[str],
+                    progress_file: Path) -> None:
+    """The ingest loop: fetch each pending URL, ingest it, record progress."""
     # ── Ingest loop ──
     successes = 0
     progress = Progress(len(pending), logger, label="article")
@@ -1045,14 +1070,6 @@ def main():
         time.sleep(args.delay)
 
     save_progress(ingested_urls, progress_file)
-
-    # ── Summary ──
-    print("\nWeb ingestion complete:")
-    print(f"  Articles ingested: {run_stats['articles_ingested']}")
-    print(f"  Chunks loaded:     {run_stats['chunks_total']}")
-    print(f"  Principles:        {run_stats['principles_total']}")
-    if run_stats.get("sections_failed"):
-        print(f"  Sections failed:   {run_stats['sections_failed']} (those articles stay pending — re-run to retry)")
 
 
 if __name__ == "__main__":

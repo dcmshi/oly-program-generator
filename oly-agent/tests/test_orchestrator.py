@@ -689,6 +689,8 @@ def test_orchestrator_builds_labelled_retrieval_set_for_generate_and_trace():
          "raw_content": "a", "session_query": "q"},
         {"id": 9, "chunk_type": "fault_correction", "source_id": 2, "similarity": 0.55, "score": 0.6,
          "raw_content": "b", "session_query": "q"},
+        {"id": 12, "chunk_type": "concept", "source_id": 3, "similarity": 0.5, "score": 0.5,
+         "raw_content": "c", "session_query": "q", "population": "masters"},
     ]
     with ExitStack() as stack:
         mocks = _full_mock_stack(stack)
@@ -699,6 +701,8 @@ def test_orchestrator_builds_labelled_retrieval_set_for_generate_and_trace():
     assert gen_kwargs["retrieval_set"] == [
         {"label": "C1", "id": 5, "chunk_type": "periodization", "source_id": 1, "similarity": 0.6, "score": 0.65, "session_query": "q"},
         {"label": "C2", "id": 9, "chunk_type": "fault_correction", "source_id": 2, "similarity": 0.55, "score": 0.6, "session_query": "q"},
+        {"label": "C3", "id": 12, "chunk_type": "concept", "source_id": 3, "similarity": 0.5, "score": 0.5, "session_query": "q",
+         "population": "masters"},
     ]
     attach_ctx = mocks["attach_source_chunk_ids"].call_args.args[1]
     assert attach_ctx["context_chunks"] == chunks

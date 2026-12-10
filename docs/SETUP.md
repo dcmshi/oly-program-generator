@@ -275,6 +275,22 @@ cd oly-ingestion && uv run pytest tests/test_pipeline.py            # both keys,
 # retrieval quality: oly-agent/eval/ (run_eval vs baseline.json) — docs/RETRIEVAL_EVAL.md
 ```
 
+Program quality (EVAL-4, paid; eval athlete only):
+
+```bash
+cd oly-agent
+PYTHONUTF8=1 uv run python -m eval.program_judge 65 66 --dry-run   # prompt sizes, no calls
+PYTHONUTF8=1 uv run python -m eval.program_judge 65 66             # every pair in both orders + citation faithfulness
+```
+
+Every paid ingestion run ends with a spend summary by role (COST-2); `pipeline.py` and
+`ingest_web.py` also store it in `ingestion_runs.result.spend`:
+
+```bash
+docker exec oly-postgres psql -U oly -d oly_programming -c \
+  "SELECT id, source_id, result->'spend'->>'usd' AS usd FROM ingestion_runs ORDER BY id DESC LIMIT 5"
+```
+
 A few tests inside otherwise-mocked files need real API calls or a live DB.
 They are gated behind `INTEGRATION_TESTS=1` and reported as SKIP otherwise:
 
@@ -369,6 +385,7 @@ oly-program-generator/
 │   ├── excerpt.py                   # Query-focused chunk excerpts for the prompt (AUD-2)
 │   ├── db.py                        # psycopg2 fetch_one / fetch_all / execute helpers
 │   ├── llm.py                       # LLM client (Anthropic SDK → Anthropic or OpenRouter), request helpers, batches, cost
+│   ├── spend.py                     # Spend ledger: what a paid run spent, by role and model (COST-2)
 │   ├── schema_enums.py              # Enum values for the structured-output schemas (mirrored against the migrations)
 │   ├── exercise_mapping.py          # EXERCISE_NAME_TO_INTENSITY_REF + COMP_LIFT_REFS, movement families
 │   ├── exercise_aliases.py          # Coach-sheet / note names → catalogue rows and max references (CLEAN-1)
@@ -458,6 +475,7 @@ oly-program-generator/
     │   ├── openrouter_prices.py     # Every OpenRouter endpoint's price, quantization and schema support
     │   ├── dosing_report.py         # What DOSE-1 dosing did to generated programs (from generation_log)
     │   ├── program_audit.py         # AGENT-0a audit of stored programs (plan read back from the prompts)
+    │   ├── program_judge.py         # EVAL-4 LLM grader: pairwise on the coach rubric + citation faithfulness
     │   ├── program_diff.py          # Side-by-side program comparison
     │   └── program_export.py        # Standalone HTML / PDF export of a program
     ├── migrations/                  # Alembic env + versions/ (`alembic history` for the chain)
