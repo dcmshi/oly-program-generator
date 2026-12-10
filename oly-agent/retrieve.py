@@ -24,10 +24,12 @@ from shared.constants import (
     MAX_CHUNKS_PER_SOURCE_IN_CONTEXT,
     MAX_CONTEXT_CHUNKS,
     MAX_FAULT_CHUNKS_IN_CONTEXT,
+    MAX_POPULATION_CHUNKS_IN_CONTEXT,
     MAX_SOURCE_SHARE_IN_PROGRAM,
     MAX_TEMPLATES_IN_PROMPT,
     RERANK_ENABLED,
     RERANK_TOP_N,
+    SESSION_CANDIDATES_PER_TOP_K,
     VECTOR_SEARCH_DEFAULT_TOP_K,
     VECTOR_SEARCH_MIN_SIMILARITY,
 )
@@ -53,9 +55,12 @@ def build_session_query(
 ) -> str:
     """The retrieval query for ONE session: movement, supporting work, phase,
     intensity band (rounded to INTENSITY_BAND_WIDTH_PCT so weeks in the same band
-    share a cache entry), level, sex / age-band qualifier (female, youth,
-    masters only), deload flag, faults, emphasis and limiters."""
-    from demographics import query_qualifiers
+    share a cache entry), level, deload flag, faults, emphasis and limiters.
+
+    No sex / age-band qualifier (RAGX-8): appending "masters athlete" pulled
+    general population advice over session prescriptions. A female / youth /
+    masters athlete's population knowledge comes from its own query
+    (`build_population_query`) and context slot instead."""
     lo = int(week_target.intensity_floor // INTENSITY_BAND_WIDTH_PCT * INTENSITY_BAND_WIDTH_PCT)
     hi = int(-(-week_target.intensity_ceiling // INTENSITY_BAND_WIDTH_PCT) * INTENSITY_BAND_WIDTH_PCT)
     secondary = ", ".join(_humanize(m) for m in session_template.secondary_movements) or "no supporting work"
@@ -65,9 +70,6 @@ def build_session_query(
         f"during the {_humanize(plan.phase)} phase at {lo}-{hi}% intensity",
         f"{athlete_context.level} athlete",
     ]
-    # AUD-5: "female athlete" / "youth athlete" / "masters athlete" only — a
-    # senior, junior, male or unknown athlete's query is unchanged.
-    parts.extend(query_qualifiers(athlete_context))
     if week_target.is_deload:
         parts.append("deload week")
     if athlete_context.technical_faults:
@@ -94,6 +96,17 @@ def build_limiter_query(limiter: str, level: str) -> str:
     """The retrieval query for one strength limiter (`squat_limited` → `squat`)."""
     term = limiter.replace("_limited", "").replace("_", " ").strip()
     return f"{term} strength development for {level} athlete weightlifter"
+
+
+def build_population_query(population: str) -> str:
+    """The retrieval query for one athlete population ('female', 'youth',
+    'masters'; RAGX-8). Level-free on purpose: what changes for a masters
+    athlete (recovery, volume, joint care) is the same at every level. The
+    phrasing was chosen on 2026-12-10 over two alternatives for pulling the
+    population sources (Everett's Masters / Women sections, the Masters book,
+    the youth review, Zatsiorsky's female athlete pages) rather than session
+    prescriptions."""
+    return f"how weightlifting training should be adapted for {_humanize(population)} athletes"
 
 
 SESSION_PREFERRED_TYPES = ["programming_rationale", "periodization"]
@@ -163,6 +176,8 @@ def compose_session_context(
     per_source_cap: int = MAX_CHUNKS_PER_SOURCE_IN_CONTEXT,
     state: ContextDiversityState | None = None,
     program_source_share: float = MAX_SOURCE_SHARE_IN_PROGRAM,
+    population_chunks: list[dict] | None = None,
+    max_population_chunks: int = MAX_POPULATION_CHUNKS_IN_CONTEXT,
 ) -> list[dict]:
     """Pick the chunks one session prompt will show.
 
@@ -175,6 +190,12 @@ def compose_session_context(
     in depth, and a shared cap let two fault chunks from it leave every
     "snatch variations" session with no session context at all (DOG-1).
 
+    Population chunks (RAGX-8; a female / youth / masters athlete's
+    ``population_chunks``, each tagged with its ``population``) come after the
+    fault chunks: up to ``max_population_chunks``, round-robin across the
+    athlete's populations and with their own per-source budget, like fault
+    chunks. Without population chunks the composition is unchanged.
+
     With a program-level ``state`` (AUD-3):
     - each fault's ranked list is walked least-shown-first (ties by rank), so the
       fault slots rotate through that fault's chunks across sessions instead of
@@ -186,18 +207,22 @@ def compose_session_context(
       session gets but never how many (the DOG-1 failure mode).
     Without ``state`` the result is the stateless composition above.
     """
+    population_chunks = population_chunks or []
     if state is None:
         return _compose(session_chunks, fault_chunks, has_faults, max_chunks,
-                        max_fault_chunks, per_source_cap, None, program_source_share)
+                        max_fault_chunks, per_source_cap, None, program_source_share,
+                        population_chunks, max_population_chunks)
     with state.lock:
         chosen = _compose(session_chunks, fault_chunks, has_faults, max_chunks,
-                          max_fault_chunks, per_source_cap, state, program_source_share)
+                          max_fault_chunks, per_source_cap, state, program_source_share,
+                          population_chunks, max_population_chunks)
         state.record(chosen)
     return chosen
 
 
 def _compose(session_chunks, fault_chunks, has_faults, max_chunks, max_fault_chunks,
-             per_source_cap, state, program_source_share) -> list[dict]:
+             per_source_cap, state, program_source_share,
+             population_chunks=(), max_population_chunks=0) -> list[dict]:
     chosen: list[dict] = []
     seen: set = set()
     session_sources: Counter = Counter()   # this session, both groups
@@ -222,29 +247,38 @@ def _compose(session_chunks, fault_chunks, has_faults, max_chunks, max_fault_chu
             return True
         return _take
 
-    n_fault = 0
-    if has_faults and fault_chunks:
-        by_fault: dict = {}
-        for c in fault_chunks:
-            by_fault.setdefault(c.get("fault", "_"), []).append(c)
-        uses = state.chunk_uses if state is not None else Counter()
-        # best first; with state, least-shown first (a stable sort keeps rank order on ties)
+    uses = state.chunk_uses if state is not None else Counter()
+
+    def _round_robin(chunks: list[dict], key: str, limit: int) -> int:
+        """Take up to `limit` of `chunks`, round-robin across their `key` groups
+        (faults, populations); each group best first, or least-shown first with
+        a state (a stable sort keeps rank order on ties). Own per-source budget."""
+        groups: dict = {}
+        for c in chunks:
+            groups.setdefault(c.get(key, "_"), []).append(c)
         ordered = [sorted(sorted(v, key=_rank, reverse=True), key=lambda c: uses[c.get("id")])
-                   for v in by_fault.values()]
-        fault_per_source: Counter = Counter()
+                   for v in groups.values()]
+        per_source: Counter = Counter()
+        taken = 0
         for respect in passes:
-            _take = _taker(fault_per_source, respect)
+            _take = _taker(per_source, respect)
             queues = [list(q) for q in ordered]
-            while n_fault < max_fault_chunks and any(queues):
+            while taken < limit and any(queues):
                 for q in queues:
-                    if n_fault >= max_fault_chunks:
+                    if taken >= limit:
                         break
                     while q:
                         if _take(q.pop(0)):
-                            n_fault += 1
+                            taken += 1
                             break
-            if n_fault >= max_fault_chunks:
+            if taken >= limit:
                 break
+        return taken
+
+    n_fault = _round_robin(fault_chunks, "fault", max_fault_chunks) if has_faults and fault_chunks else 0
+    n_lead = n_fault
+    if population_chunks and max_population_chunks > 0:
+        n_lead += _round_robin(population_chunks, "population", min(max_population_chunks, max_chunks - n_fault))
 
     session_per_source: Counter = Counter()   # session chunks get their own per-source budget
     ranked_session = sorted(session_chunks, key=_rank, reverse=True)
@@ -257,10 +291,10 @@ def _compose(session_chunks, fault_chunks, has_faults, max_chunks, max_fault_chu
         if len(chosen) >= max_chunks:
             break
 
-    # fault picks first, then session picks in rank order whichever pass took
-    # them; the [Cn] labels follow this list (RAG-M5)
-    session_part = sorted(chosen[n_fault:], key=_rank, reverse=True)
-    return (chosen[:n_fault] + session_part)[:max_chunks]
+    # fault picks first, then population picks, then session picks in rank
+    # order whichever pass took them; the [Cn] labels follow this list (RAG-M5)
+    session_part = sorted(chosen[n_lead:], key=_rank, reverse=True)
+    return (chosen[:n_lead] + session_part)[:max_chunks]
 
 
 def default_reranker(cache: dict | None, settings=None):
@@ -295,6 +329,27 @@ def rerank_candidates(query: str, candidates: list[dict], reranker, top_k: int |
         return candidates[:top_k] if top_k else candidates
 
 
+def search_session_candidates(vector_loader, query: str, top_k: int = VECTOR_SEARCH_DEFAULT_TOP_K,
+                              reranker=None, populations: list[str] | tuple[str, ...] = ()) -> list[dict]:
+    """The candidate list one session query composes from: top_k ×
+    SESSION_CANDIDATES_PER_TOP_K rows (headroom for the per-source cap and the
+    fault dedupe), reranked when a reranker is given. Shared with
+    `eval.run_eval --composed` so the eval composes from the same candidates.
+    `populations` (the athlete's, `demographics.athlete_populations`) sets the
+    RAGX-7 penalty: a source written for any other population is demoted.
+    Raises on a failed search; the caller decides what that means."""
+    keep = top_k * SESSION_CANDIDATES_PER_TOP_K
+    found = vector_loader.similarity_search(
+        query=query,
+        top_k=max(keep, RERANK_TOP_N) if reranker is not None else keep,
+        preferred_chunk_types=SESSION_PREFERRED_TYPES,
+        min_similarity=VECTOR_SEARCH_MIN_SIMILARITY,
+        hybrid=HYBRID_SEARCH_ENABLED,
+        athlete_populations=list(populations),
+    )
+    return rerank_candidates(query, found, reranker, top_k=keep) if reranker is not None else found
+
+
 def retrieve_session_context(
     vector_loader,
     athlete_context: AthleteContext,
@@ -327,20 +382,14 @@ def retrieve_session_context(
     state = state if state is not None else context_state_for(cache)
     reranker = reranker if reranker is not None else default_reranker(cache)
     top_k = top_k or VECTOR_SEARCH_DEFAULT_TOP_K
+    from demographics import athlete_populations
     query = build_session_query(athlete_context, plan, session_template, week_target)
     if query in cache:
         candidates = cache[query]
     else:
-        keep = top_k * 2  # headroom for the per-source cap + fault dedupe
         try:
-            found = vector_loader.similarity_search(
-                query=query,
-                top_k=max(keep, RERANK_TOP_N) if reranker is not None else keep,
-                preferred_chunk_types=SESSION_PREFERRED_TYPES,
-                min_similarity=VECTOR_SEARCH_MIN_SIMILARITY,
-                hybrid=HYBRID_SEARCH_ENABLED,
-            )
-            candidates = rerank_candidates(query, found, reranker, top_k=keep) if reranker is not None else found
+            candidates = search_session_candidates(vector_loader, query, top_k, reranker,
+                                                   populations=athlete_populations(athlete_context))
             cache[query] = candidates
         except Exception as e:
             # Not cached (BUG-2): a transient failure (embedding timeout, a
@@ -353,6 +402,7 @@ def retrieve_session_context(
         retrieval_context.fault_correction_chunks,
         has_faults=bool(athlete_context.technical_faults),
         state=state,
+        population_chunks=retrieval_context.population_chunks,
     )
     # copies, so the cached rows stay pristine; the query travels with each
     # chunk into generation_log.retrieval_set (RAG-M5)
@@ -387,6 +437,34 @@ def fetch_fault_chunks(vector_loader, faults: list[str], level: str, top_k: int,
             logger.warning(f"Vector search failed for fault '{fault}': {e}")
     return out
 
+
+
+def fetch_population_chunks(vector_loader, populations: list[str], top_k: int, reranker=None) -> list[dict]:
+    """Chunks for each of the athlete's populations (RAGX-8), deduped across
+    them, each tagged with its `population` (compose round-robins on it) and its
+    `retrieval_query` (the prompt excerpt focuses on it, AUD-2). No population
+    penalty here: these searches are meant to find population sources. A failed
+    search for one population is logged and skipped."""
+    out: list[dict] = []
+    seen: set = set()
+    for population in populations:
+        query = build_population_query(population)
+        try:
+            chunks = vector_loader.similarity_search(
+                query=query,
+                top_k=max(top_k, RERANK_TOP_N) if reranker is not None else top_k,
+                preferred_chunk_types=SESSION_PREFERRED_TYPES,
+                min_similarity=VECTOR_SEARCH_MIN_SIMILARITY,
+                hybrid=HYBRID_SEARCH_ENABLED,
+            )
+            chunks = rerank_candidates(query, chunks, reranker, top_k=top_k)
+            for c in chunks:
+                if c.get("id") not in seen:
+                    seen.add(c["id"])
+                    out.append({**c, "population": population, "retrieval_query": query})
+        except Exception as e:
+            logger.warning(f"Vector search failed for population '{population}': {e}")
+    return out
 
 
 def _fetch_complexes(conn, max_complexity: int) -> list[dict]:
@@ -567,6 +645,7 @@ def retrieve(
     # ── Path C: Vector search ─────────────────────────────────
     programming_rationale: list[dict] = []
     fault_correction_chunks: list[dict] = []
+    population_chunks: list[dict] = []
 
     if vector_loader is not None:
         seen_chunk_ids: set[int] = set()
@@ -586,6 +665,13 @@ def retrieve(
             fault_correction_chunks = fetch_fault_chunks(
                 vector_loader, athlete_context.technical_faults, athlete_context.level, top_k, reranker
             )
+
+        # Population knowledge (RAGX-8): one query per female / youth / masters
+        # population, composed into its own context slot
+        from demographics import athlete_populations
+        populations = athlete_populations(athlete_context)
+        if populations:
+            population_chunks = fetch_population_chunks(vector_loader, populations, top_k, reranker)
 
         # Strength limiter searches — pull targeted programming content per limiter
         for limiter in strength_limiters:
@@ -668,6 +754,7 @@ def retrieve(
         f"{len(template_references)} completed-program refs, "
         f"{len(programming_rationale)} rationale chunks, "
         f"{len(fault_correction_chunks)} fault chunks, "
+        f"{len(population_chunks)} population chunks, "
         f"{len(available_exercises)} available exercises"
     )
 
@@ -676,6 +763,7 @@ def retrieve(
         template_references=template_references,
         programming_rationale=programming_rationale,
         fault_correction_chunks=fault_correction_chunks,
+        population_chunks=population_chunks,
         available_substitutions=available_substitutions,
         active_principles=plan.active_principles,
         prilepin_targets=prilepin_targets,

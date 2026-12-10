@@ -13,6 +13,7 @@ import hashlib
 import logging
 import re
 from collections import OrderedDict
+from collections.abc import Collection
 from typing import Any
 
 import psycopg2
@@ -29,6 +30,8 @@ from shared.constants import (
     HNSW_ITERATIVE_SCAN,
     HYBRID_CANDIDATES_PER_LEG,
     HYBRID_LEXICAL_WEIGHT,
+    POPULATION_SOURCE_MISMATCH_PENALTY,
+    POPULATION_SOURCE_MISMATCH_PENALTY_RRF,
     RRF_K,
     VECTOR_SEARCH_CANDIDATE_MULTIPLIER,
     VECTOR_SEARCH_MIN_CANDIDATES,
@@ -351,6 +354,7 @@ class VectorLoader:
         lexical_weight: float | None = None,
         rrf_k: int | None = None,
         candidates_per_leg: int | None = None,
+        athlete_populations: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Retrieve similar chunks with optional pre-filtering.
 
@@ -384,6 +388,14 @@ class VectorLoader:
         CHUNK_TYPE_PREFERENCE_BOOST is added to preferred types and the pool is
         re-ranked; each row carries `score` (= similarity + boost) alongside the
         raw `similarity`. `chunk_types` remains available as a hard filter.
+
+        athlete_populations (RAGX-7): the populations ('female', 'youth',
+        'masters') the athlete belongs to — [] for none. When given, a chunk
+        whose source is written for another population (`sources.population`,
+        migration 0025) loses POPULATION_SOURCE_MISMATCH_PENALTY (RRF scale:
+        POPULATION_SOURCE_MISMATCH_PENALTY_RRF) from its score, in the same
+        re-ranked candidate pool as the chunk-type preference. None = no penalty
+        (fault, limiter and population queries; ingestion callers).
         """
         query_embedding = self._embed(query)
         cursor = self.conn.cursor()
@@ -427,6 +439,8 @@ class VectorLoader:
                 vec_where += " AND 1 - (embedding <=> %s::vector) >= %s"
                 vec_params += [query_embedding, min_similarity]
 
+            penalise = athlete_populations is not None
+            populations = sorted(athlete_populations or [])
             w_lex = HYBRID_LEXICAL_WEIGHT if lexical_weight is None else float(lexical_weight)
             k_rrf = RRF_K if rrf_k is None else int(rrf_k)
             per_leg = HYBRID_CANDIDATES_PER_LEG if candidates_per_leg is None else int(candidates_per_leg)
@@ -458,8 +472,11 @@ class VectorLoader:
                            k.chunk_type, k.topics, k.information_density, k.source_id,
                            coalesce(f.similarity, 1 - (k.embedding <=> %s::vector)) AS similarity,
                            f.lex_score, f.rrf,
-                           (f.rrf + CASE WHEN k.chunk_type::text = ANY(%s) THEN %s ELSE 0 END)::float8 AS score
+                           (f.rrf + CASE WHEN k.chunk_type::text = ANY(%s) THEN %s ELSE 0 END
+                                  - CASE WHEN s.population IS NOT NULL AND NOT (s.population = ANY(%s))
+                                         THEN %s ELSE 0 END)::float8 AS score
                     FROM fused f JOIN knowledge_chunks k ON k.id = f.id
+                    LEFT JOIN sources s ON s.id = k.source_id
                     ORDER BY score DESC, similarity DESC
                     LIMIT %s
                     """,
@@ -467,7 +484,8 @@ class VectorLoader:
                         query_embedding, query_embedding, *vec_params, query_embedding, per_leg,
                         lex_query, *params, per_leg,
                         k_rrf, w_lex, k_rrf,
-                        query_embedding, list(preferred_chunk_types or []), CHUNK_TYPE_PREFERENCE_BOOST_RRF, top_k,
+                        query_embedding, list(preferred_chunk_types or []), CHUNK_TYPE_PREFERENCE_BOOST_RRF,
+                        populations, POPULATION_SOURCE_MISMATCH_PENALTY_RRF if penalise else 0.0, top_k,
                     ],
                 )
                 columns = [desc[0] for desc in cursor.description]
@@ -485,19 +503,22 @@ class VectorLoader:
                 LIMIT %s
             """
 
-            if preferred_chunk_types:
+            if preferred_chunk_types or penalise:
                 pool = max(top_k * VECTOR_SEARCH_CANDIDATE_MULTIPLIER, VECTOR_SEARCH_MIN_CANDIDATES)
                 cursor.execute(
                     f"""
                     WITH candidates AS ({base_select})
-                    SELECT *,
-                           similarity + CASE WHEN chunk_type::text = ANY(%s) THEN %s ELSE 0 END AS score
-                    FROM candidates
+                    SELECT c.*,
+                           c.similarity + CASE WHEN c.chunk_type::text = ANY(%s) THEN %s ELSE 0 END
+                               - CASE WHEN s.population IS NOT NULL AND NOT (s.population = ANY(%s))
+                                      THEN %s ELSE 0 END AS score
+                    FROM candidates c LEFT JOIN sources s ON s.id = c.source_id
                     ORDER BY score DESC, similarity DESC
                     LIMIT %s
                     """,
                     [query_embedding, *vec_params, query_embedding, pool,
-                     list(preferred_chunk_types), CHUNK_TYPE_PREFERENCE_BOOST, top_k],
+                     list(preferred_chunk_types or []), CHUNK_TYPE_PREFERENCE_BOOST,
+                     populations, POPULATION_SOURCE_MISMATCH_PENALTY if penalise else 0.0, top_k],
                 )
             else:
                 cursor.execute(base_select, [query_embedding, *vec_params, query_embedding, top_k])

@@ -289,7 +289,7 @@ def test_load_program():
         "duration_weeks": 8,
         "sessions_per_week": 4,
         "program_structure": {
-            "weeks": [{"week_number": 1, "phase": "accumulation", "sessions": []}]
+            "weeks": [{"week_number": 1, "phase": "accumulation", "sessions": [{"day": "Day 1", "exercises": [{"name": "Snatch"}]}]}]
         },
     }
     prog_id = loader.load_program(program)
@@ -342,7 +342,7 @@ def test_load_program_dedup():
         "goal": "general_strength",
         "duration_weeks": 4,
         "sessions_per_week": 3,
-        "program_structure": {"weeks": []},
+        "program_structure": {"weeks": [{"week_number": 1, "sessions": [{"day": "Day 1", "exercises": [{"name": "Snatch"}]}]}]},
     }
     id1 = loader.load_program(program)
     assert isinstance(id1, int)
@@ -376,8 +376,8 @@ def test_load_program_same_name_distinct_structure_both_load():
         "duration_weeks": 4,
         "sessions_per_week": 3,
     }
-    id1 = loader.load_program({**base, "program_structure": {"weeks": [{"week_number": 1}]}})
-    id2 = loader.load_program({**base, "program_structure": {"weeks": [{"week_number": 2}]}})
+    id1 = loader.load_program({**base, "program_structure": {"weeks": [{"week_number": 1, "sessions": [{"day": "Day 1", "exercises": [{"name": "Snatch"}]}]}]}})
+    id2 = loader.load_program({**base, "program_structure": {"weeks": [{"week_number": 2, "sessions": [{"day": "Day 1", "exercises": [{"name": "Snatch"}]}]}]}})
     assert isinstance(id1, int)
     assert isinstance(id2, int), "distinct structure under the same auto-name must NOT be deduped"
 
@@ -406,7 +406,7 @@ def test_load_program_normalizes_legacy_goal():
         "goal": "accumulation",  # not in the DB CHECK list
         "duration_weeks": 4,
         "sessions_per_week": 3,
-        "program_structure": {"weeks": []},
+        "program_structure": {"weeks": [{"week_number": 1, "sessions": [{"day": "Day 1", "exercises": [{"name": "Snatch"}]}]}]},
     }
     pid = loader.load_program(program)
     assert isinstance(pid, int), "template with a legacy goal label must still load"

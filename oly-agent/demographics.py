@@ -3,7 +3,9 @@
 
 The web UI collects biological sex, date of birth, bodyweight and weight
 class; these helpers turn them into what ASSESS stores on AthleteContext, the
-Athlete Profile line of the session prompt, and the session-query qualifier.
+Athlete Profile line of the session prompt, and the athlete's populations
+(female / youth / masters), which drive the population retrieval (RAGX-8)
+and the population-source penalty (RAGX-7).
 Pure functions — no DB, no web imports.
 """
 
@@ -11,9 +13,9 @@ from datetime import date
 
 from shared.constants import (
     AGE_BAND_MASTERS,
-    AGE_BAND_QUERY_QUALIFIERS,
+    AGE_BAND_POPULATIONS,
     AGE_BANDS,
-    SEX_QUERY_QUALIFIERS,
+    SEX_POPULATIONS,
 )
 
 
@@ -66,15 +68,16 @@ def demographics_line(athlete_context) -> str:
     return ("Demographics: " + ", ".join(parts)) if parts else ""
 
 
-def query_qualifiers(athlete_context) -> list[str]:
-    """Session-query phrases that change what should be retrieved: female,
-    youth and masters athletes. Everyone else gets [] so their query is
-    byte-identical to the pre-AUD-5 builder."""
+def athlete_populations(athlete_context) -> list[str]:
+    """The populations with their own retrieval the athlete belongs to:
+    'female', 'youth', 'masters' (sex first, then age band). Everyone else
+    gets []: a senior / junior / male / unknown athlete has no population
+    query, and every population source counts as another population's."""
     out = []
     sex = getattr(athlete_context, "biological_sex", None)
-    if sex in SEX_QUERY_QUALIFIERS:
-        out.append(SEX_QUERY_QUALIFIERS[sex])
+    if sex in SEX_POPULATIONS:
+        out.append(SEX_POPULATIONS[sex])
     band = getattr(athlete_context, "age_band", None)
-    if band in AGE_BAND_QUERY_QUALIFIERS:
-        out.append(AGE_BAND_QUERY_QUALIFIERS[band])
+    if band in AGE_BAND_POPULATIONS:
+        out.append(AGE_BAND_POPULATIONS[band])
     return out

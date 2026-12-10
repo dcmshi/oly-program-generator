@@ -5,7 +5,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from processors.ocr_quality import assess_pages, choose_view, garbled_ratio, summarize, view_agreement
+from processors.ocr_quality import (
+    assess_pages,
+    choose_view,
+    garbled_ratio,
+    reads_upside_down,
+    reversed_pairs,
+    summarize,
+    view_agreement,
+)
 
 PAGE = ("The snatch is performed in one continuous movement from the floor to arms length overhead. "
         "The lifter pulls the bar, drops under it and recovers. ") * 12
@@ -57,3 +65,19 @@ def test_resolve_views_keeps_the_agreeing_pair():
     assert verdict == "agree" and text.endswith("tail.") and agreement > 0.8
     text, agreement, verdict = resolve_views(["", "", ""])
     assert verdict == "disagree" and text == ""
+
+
+def test_a_page_read_upside_down_is_flagged_and_forward_prose_is_not():
+    """OCR-FLIP: Vorobyev p. 181 came back as real words in reverse order —
+    no garble or non-ASCII signal fires, but "the of" pairs outnumber "of the"."""
+    flipped = ("on load of volume year a had lifters all ago, years 7-8 that shows\n"
+               "world the of lifters strongest the of loads the of Analysis\n"
+               ". sport of types all in rule the become has training year the round")
+    forward = ("Analysis of the loads of the strongest lifters of the world shows that 7-8 years ago, "
+               "all lifters had a year volume of load on the order of 2000 tons and more.")
+    assert reversed_pairs(flipped)[0] >= 3 and reads_upside_down(flipped)
+    assert not reads_upside_down(forward)
+    pages = [forward * 3, flipped * 3]
+    reasons = assess_pages(pages)[1].reasons
+    assert any(r.startswith("reads upside down") for r in reasons)
+    assert not assess_pages(pages)[0].reasons

@@ -21,6 +21,7 @@ from pathlib import Path
 from shared.constants import (
     OCR_CONCURRENCY,
     OCR_GARBLED_RATIO_MAX,
+    OCR_MIN_PAGE_CHARS,
     OCR_POSTCORRECT_MAX_TOKENS,
     OCR_REQUEST_ATTEMPTS,
     OCR_REQUEST_TIMEOUT_S,
@@ -50,13 +51,19 @@ _VISION_BATCH_SIZE = 5
 # old 4096, truncating (and losing) the tail pages of the batch.
 _VISION_MAX_TOKENS = 8192
 
+# OCR-FLIP: gate views at or above this id render the page rotated 180° (plus
+# the usual slight rotation of view id − _FLIPPED_VIEW), for a page that came
+# back reading upside down. Distinct ids keep them apart in the OCR cache.
+_FLIPPED_VIEW = 10
+
 class PDFExtractor:
     """Extract text from PDFs with a three-stage fallback chain."""
 
     def __init__(self, anthropic_client=None, *, vision_model: str,
                  batch: bool = False, ocr_cache: bool = True, force_vision: bool = False,
                  ocr_postcorrect: bool = False, postcorrect_model: str | None = None,
-                 split_spreads: bool = True):
+                 split_spreads: bool = True, blank_pages: frozenset[int] = frozenset(),
+                 flip_pages: frozenset[int] = frozenset()):
         """
         Args:
             anthropic_client: Optional Anthropic client instance. When provided,
@@ -82,6 +89,19 @@ class PDFExtractor:
                               a gutter as a left and a right half image
                               (extractors/spreads.py, OCR-ROLE part 2b). Pages
                               already in the OCR cache are not re-OCR'd.
+            blank_pages:      1-based pages a person has checked and found to carry
+                              no text (photo plates, chapter-opener photos, a back
+                              cover). The gate counts an inked page that every view
+                              reads as blank as unresolved; a page listed here is
+                              excused only when its final text is still under
+                              OCR_MIN_PAGE_CHARS — a listed page that produced text
+                              stays unresolved. Excused pages go to the report as
+                              `pages_declared_blank`.
+            flip_pages:       1-based pages scanned upside down (OCR-FLIP): rendered
+                              turned 180° for every view. A cached page listed here
+                              is re-OCR'd once unless the cache records it was read
+                              turned. Vorobyev's scanner marked each such page
+                              /Rotate 270 — the model read some of them reversed.
         """
         self._client = anthropic_client
         self._vision_model = vision_model
@@ -91,6 +111,8 @@ class PDFExtractor:
         self._ocr_postcorrect = ocr_postcorrect
         self._postcorrect_model = postcorrect_model
         self._split_spreads = split_spreads
+        self._blank_pages = frozenset(blank_pages)
+        self._flip = frozenset(p - 1 for p in flip_pages)      # 0-based
         self._gutters: dict[int, float] = {}       # page index → gutter fraction, for the current document
         self.heartbeat = None            # optional callable(pages_done, pages_total) — set by the pipeline per run
         self.last_ocr_report: dict | None = None   # OCR-QA report of the last _extract_with_vision
@@ -244,7 +266,12 @@ class PDFExtractor:
         if self._ocr_cache:
             from extractors.ocr_cache import OcrCache
             cache = OcrCache(path, self._vision_model)
-        pages: dict[int, str] = {i: text for i in range(n_pages) if cache and (text := cache.get(i)) is not None}
+        pages: dict[int, str] = {i: text for i in range(n_pages) if cache and (text := cache.get(i)) is not None
+                                 and (i not in self._flip or cache.turned(i) is not None)}
+        if stale := sorted(i + 1 for i in self._flip if i < n_pages and cache and cache.get(i) is not None
+                           and cache.turned(i) is None):
+            logger.info(f"Vision OCR: {len(stale)} cached page(s) listed in --flip-pages were read upright — "
+                        f"re-OCR'd turned 180°")
         # A group is re-sent whole when one of its pages is missing, so its
         # cached pages come back again — blank when the model declines or drops
         # them this time. A cached non-blank page always wins (BUG-19).
@@ -333,7 +360,14 @@ class PDFExtractor:
         # The second-view calls are single synchronous requests, so the gate
         # runs for --batch documents too.
         self.last_ocr_report = None
-        from processors.ocr_quality import assess_pages, choose_view, garbled_ratio, resolve_views, summarize
+        from processors.ocr_quality import (
+            assess_pages,
+            choose_view,
+            garbled_ratio,
+            reads_upside_down,
+            resolve_views,
+            summarize,
+        )
         texts = [pages.get(i, "") for i in range(n_pages)]
         ink = [self._page_has_ink(doc, i) for i in range(n_pages)]
         qualities = assess_pages(texts, ink)
@@ -344,11 +378,30 @@ class PDFExtractor:
                            f"{[(q.index + 1, q.reasons[0]) for q in suspects][:12]}")
         verdicts: dict[int, str] = {}
         for q in suspects:
-            second = self._gate_view(doc, cache, q.index, 1)
+            if reads_upside_down(texts[q.index]):
+                # OCR-FLIP: the scan is upside down, so the first view is real
+                # words in reverse order and any unrotated view would agree with
+                # it. Two views rotated 180° replace it — only when they agree
+                # with each other and no longer read reversed.
+                turn = q.index not in self._flip           # a listed page read reversed was upright after all
+                flipped = [self._gate_view(doc, cache, q.index, v + _FLIPPED_VIEW * turn) for v in (1, 2)]
+                text, agreement, verdict = choose_view(*flipped)
+                if verdict == "disagree" or reads_upside_down(text):
+                    text, verdict = texts[q.index], "disagree"
+                else:
+                    verdict = "flipped"
+                verdicts[q.index + 1] = f"{verdict} ({agreement:.2f})"
+                if text != texts[q.index]:
+                    pages[q.index] = text
+                    fresh.append((q.index, text))
+                    if cache is not None:
+                        cache.put(q.index, text, turned=turn)
+                continue
+            second = self._gate_view(doc, cache, q.index, self._oriented(q.index, 1))
             text, agreement, verdict = choose_view(texts[q.index], second)
             if verdict == "disagree":
                 # tie-break with a third independent view: keep the pair that agrees
-                third = self._gate_view(doc, cache, q.index, 2)
+                third = self._gate_view(doc, cache, q.index, self._oriented(q.index, 2))
                 text, agreement, verdict = resolve_views([texts[q.index], second, third])
             if verdict != "disagree" and self._ocr_postcorrect and garbled_ratio(text) > OCR_GARBLED_RATIO_MAX:
                 text = self._postcorrect(text, q.index) or text
@@ -357,13 +410,19 @@ class PDFExtractor:
                 pages[q.index] = text
                 fresh.append((q.index, text))
                 if cache is not None:
-                    cache.put(q.index, text)
+                    cache.put(q.index, text, turned=True if q.index in self._flip else None)
         report = summarize(qualities)
         report["verdicts"] = verdicts
         report["pages_refused"] = sorted(self.refused_pages)
-        report["pages_unresolved"] = sorted(
+        unresolved = sorted(
             p for p, v in verdicts.items() if v.startswith("disagree") or not pages.get(p - 1, "").strip()
         )
+        declared = [p for p in unresolved
+                    if p in self._blank_pages and len(pages.get(p - 1, "").strip()) < OCR_MIN_PAGE_CHARS]
+        report["pages_declared_blank"] = declared
+        report["pages_unresolved"] = [p for p in unresolved if p not in declared]
+        if declared:
+            logger.info(f"Vision OCR: {len(declared)} page(s) declared blank (--blank-pages) and excused: {declared}")
         self.last_ocr_report = report
         if cache is not None:                       # sits beside the page cache for ocr_audit.py
             report_path = cache.path.with_suffix(".report.json")
@@ -397,7 +456,12 @@ class PDFExtractor:
     def _cache_put(self, cache, index: int, text: str) -> None:
         """Cache a page — except a declined one still blank, so the next run asks again."""
         if text.strip() or index + 1 not in self.refused_pages:
-            cache.put(index, text)
+            cache.put(index, text, turned=True if index in self._flip else None)
+
+    def _oriented(self, index: int, view: int) -> int:
+        """The view id that renders `index` the right way up: a page listed in
+        --flip-pages is turned 180° (view + _FLIPPED_VIEW)."""
+        return view + _FLIPPED_VIEW if index in self._flip and view < _FLIPPED_VIEW else view
 
     def _ocr_groups_batched(self, doc, groups: list[tuple[int, int]]) -> list[str]:
         """OCR every page group through one Message Batch (COST-1).
@@ -476,11 +540,20 @@ class PDFExtractor:
         different zoom and a slight rotation) so a re-transcription is an
         independent probe of the same page, not a re-run of the same pixels
         (risk-controlled VLM OCR, arXiv 2603.19790)."""
+        return doc[index].get_pixmap(matrix=PDFExtractor._view_matrix(dpi, view)).tobytes("png")
+
+    @staticmethod
+    def _view_matrix(dpi: int, view: int):
+        """Render matrix for a view: zoom, plus a slight rotation for a gate
+        view, plus a half turn for a flipped one (view ≥ _FLIPPED_VIEW)."""
         import fitz
         mat = fitz.Matrix(dpi / 72, dpi / 72)
+        if view >= _FLIPPED_VIEW:
+            mat = mat.prerotate(180)
+            view -= _FLIPPED_VIEW
         if view:
             mat = mat.prerotate(OCR_VIEW_ROTATIONS_DEG[(view - 1) % len(OCR_VIEW_ROTATIONS_DEG)])
-        return doc[index].get_pixmap(matrix=mat).tobytes("png")
+        return mat
 
     @staticmethod
     def _page_has_ink(doc, index: int) -> bool:
@@ -525,8 +598,9 @@ class PDFExtractor:
         """PNGs for one page group — always on the main thread (PyMuPDF documents
         are not thread-safe); the request itself can then go to a worker. A
         two-page spread is a (left, right) pair split at its gutter."""
-        return [self._render_spread(doc, i, dpi, view) if i in self._gutters else self._render_png(doc, i, dpi, view)
-                for i in range(start, end)]
+        views = {i: self._oriented(i, view) if view == 0 else view for i in range(start, end)}
+        return [self._render_spread(doc, i, dpi, views[i]) if i in self._gutters
+                else self._render_png(doc, i, dpi, views[i]) for i in range(start, end)]
 
     def _render_spread(self, doc, index: int, dpi: int, view: int) -> tuple[bytes, bytes]:
         """Left and right halves of a spread page, each at the full DPI."""
@@ -534,11 +608,12 @@ class PDFExtractor:
         page = doc[index]
         r = page.rect
         x = r.x0 + r.width * self._gutters[index]
-        mat = fitz.Matrix(dpi / 72, dpi / 72)
-        if view:
-            mat = mat.prerotate(OCR_VIEW_ROTATIONS_DEG[(view - 1) % len(OCR_VIEW_ROTATIONS_DEG)])
-        return tuple(page.get_pixmap(matrix=mat, clip=clip).tobytes("png")
-                     for clip in (fitz.Rect(r.x0, r.y0, x, r.y1), fitz.Rect(x, r.y0, r.x1, r.y1)))
+        mat = self._view_matrix(dpi, view)
+        halves = [page.get_pixmap(matrix=mat, clip=clip).tobytes("png")
+                  for clip in (fitz.Rect(r.x0, r.y0, x, r.y1), fitz.Rect(x, r.y0, r.x1, r.y1))]
+        if view >= _FLIPPED_VIEW:          # turned half way round, the right half reads first
+            halves.reverse()
+        return halves[0], halves[1]
 
     def _ocr_request(self, doc, start: int, end: int, dpi: int = 150, view: int = 0,
                      images: list[bytes | tuple[bytes, bytes]] | None = None) -> dict:

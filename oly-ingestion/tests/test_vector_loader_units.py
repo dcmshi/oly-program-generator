@@ -111,10 +111,32 @@ def test_preferred_chunk_types_reranks_a_candidate_pool_instead_of_filtering():
     select_call = next(c for c in cur.execute.call_args_list if "FROM knowledge_chunks" in c.args[0])
     sql, params = select_call.args
     assert "WITH candidates AS" in sql and "AS score" in sql and "ORDER BY score DESC" in sql
-    assert "chunk_type::text = ANY(%s)" in sql.split("SELECT *,")[1], "boost must be in the re-rank, not the WHERE"
+    assert "chunk_type::text = ANY(%s)" in sql.split("SELECT c.*,")[1], "boost must be in the re-rank, not the WHERE"
     assert "chunk_type::text = ANY(%s)" not in sql.split("WITH candidates AS")[1].split(")")[0]
     pool = max(5 * VECTOR_SEARCH_CANDIDATE_MULTIPLIER, VECTOR_SEARCH_MIN_CANDIDATES)
-    assert params[-4:] == [pool, ["periodization"], CHUNK_TYPE_PREFERENCE_BOOST, 5], params[-4:]
+    # no athlete_populations → the population penalty is 0
+    assert params[-6:] == [pool, ["periodization"], CHUNK_TYPE_PREFERENCE_BOOST, [], 0.0, 5], params[-6:]
+
+
+def test_population_penalty_demotes_other_populations_sources_in_the_pool():
+    """RAGX-7: with athlete_populations, a chunk from a source written for a
+    population the athlete is not in loses POPULATION_SOURCE_MISMATCH_PENALTY in
+    the re-rank (never a WHERE filter); [] penalises every population source."""
+    from shared.constants import POPULATION_SOURCE_MISMATCH_PENALTY
+
+    vl, cur = _loader_with_mock_cursor()
+    vl.similarity_search("q", top_k=5, preferred_chunk_types=["periodization"], athlete_populations={"masters"})
+    sql, params = next(c for c in cur.execute.call_args_list if "FROM knowledge_chunks" in c.args[0]).args
+    assert "LEFT JOIN sources s ON s.id = c.source_id" in sql
+    assert "s.population IS NOT NULL AND NOT (s.population = ANY(%s))" in sql.split("SELECT c.*,")[1]
+    assert "population" not in sql.split("WITH candidates AS")[1].split(")")[0]
+    assert params[-3:] == [["masters"], POPULATION_SOURCE_MISMATCH_PENALTY, 5]
+
+    # no chunk-type preference: the penalty alone still takes the pool path
+    vl, cur = _loader_with_mock_cursor()
+    vl.similarity_search("q", top_k=5, athlete_populations=[])
+    sql, params = next(c for c in cur.execute.call_args_list if "FROM knowledge_chunks" in c.args[0]).args
+    assert "WITH candidates AS" in sql and params[-3:] == [[], POPULATION_SOURCE_MISMATCH_PENALTY, 5]
 
 
 def test_hard_chunk_types_filter_still_available():
@@ -242,7 +264,15 @@ def test_hybrid_search_fuses_two_legs_with_rrf():
     assert "embedding_model = %s" in lex_leg, "metadata filters apply to both legs"
     assert params.count(HYBRID_CANDIDATES_PER_LEG) == 2 and params.count(RRF_K) == 2
     assert "snatch | pull | prilepin" in params
-    assert params[-3:] == [["periodization"], CHUNK_TYPE_PREFERENCE_BOOST_RRF, 5]
+    assert params[-5:] == [["periodization"], CHUNK_TYPE_PREFERENCE_BOOST_RRF, [], 0.0, 5]
+
+
+def test_hybrid_applies_the_population_penalty_on_the_rrf_scale():
+    from shared.constants import POPULATION_SOURCE_MISMATCH_PENALTY_RRF
+
+    sql, params = _hybrid_call(athlete_populations=["female", "masters"])
+    assert "LEFT JOIN sources s ON s.id = k.source_id" in sql
+    assert params[-3:] == [["female", "masters"], POPULATION_SOURCE_MISMATCH_PENALTY_RRF, 5]
 
 
 def test_hybrid_falls_back_to_dense_when_query_has_no_terms():

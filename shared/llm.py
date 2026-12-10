@@ -456,6 +456,37 @@ def json_schema_kwargs(schema: dict, base: dict | None = None) -> dict:
     return out
 
 
+_SCHEMA_DROP_KEYS = frozenset({"title", "default"})
+
+
+def schema_from_model(model) -> dict:
+    """A pydantic model's JSON schema in the structured-output dialect (EVAL-3).
+
+    `model.model_json_schema()` nests models through `$defs` / `$ref` and adds
+    `title` / `default`; this inlines every `$ref`, drops those keys and sets
+    `additionalProperties: false` on every object (declare models with
+    `extra="forbid"` anyway, so validation matches). Keep constraints the API
+    rejects (`ge`, `max_length`, `pattern`) out of the models; use `Literal`
+    for bounded scores. Takes the model class, so this module needs no pydantic
+    import."""
+    raw = model.model_json_schema()
+    defs = raw.get("$defs", {})
+
+    def convert(node):
+        if isinstance(node, list):
+            return [convert(v) for v in node]
+        if not isinstance(node, dict):
+            return node
+        if "$ref" in node:
+            return convert(defs[node["$ref"].rsplit("/", 1)[-1]])
+        out = {k: convert(v) for k, v in node.items() if k not in _SCHEMA_DROP_KEYS and k != "$defs"}
+        if out.get("type") == "object" or "properties" in out:
+            out["additionalProperties"] = False
+        return out
+
+    return convert(raw)
+
+
 def all_required_schema(schema):
     """`schema` in OpenAI's strict dialect: every property listed in `required`,
     the ones that were optional made nullable (`anyOf [..., null]`)."""

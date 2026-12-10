@@ -176,6 +176,9 @@ COACH_SESSIONS_PER_WEEK_RANGE: tuple[int, int] = (1, 7)
 INTENSITY_CAP_RANGE: tuple[int, int] = (60, 100)
 # eval/build_golden.py: one grading reply (a JSON list of {id, grade} for a batch)
 GOLDEN_GRADER_MAX_TOKENS: int = 512
+# EVAL-3 judge v2: a rationale + five scores per passage, GOLDEN_GRADE_BATCH_V2 passages a call.
+JUDGE_V2_MAX_TOKENS: int = 2048
+GOLDEN_GRADE_BATCH_V2: int = 8
 
 # ── Session validation (oly-agent/validate.py) ──
 # Prilepin zones whose per-set rep limit (PRILEPIN_ZONES[*]["reps_per_set"][1],
@@ -329,6 +332,19 @@ PROMPT_HIDDEN_RECOMMENDATION_KEYS: frozenset[str] = frozenset({"total_reps_max"}
 MAX_CONTEXT_CHUNKS: int = 4
 MAX_FAULT_CHUNKS_IN_CONTEXT: int = 2
 MAX_CHUNKS_PER_SOURCE_IN_CONTEXT: int = 2
+# RAGX-8: slots a population athlete's context gives to the population query's
+# chunks (rotated across the program's sessions like fault chunks).
+MAX_POPULATION_CHUNKS_IN_CONTEXT: int = 1
+# RAGX-7: a session search subtracts this from the score of a chunk whose source
+# is written for a population (`sources.population`) the athlete is not in — a
+# masters book in a 25-year-old's session context. Soft: equal to the chunk-type
+# boost, so a population chunk can still win on similarity. Measured offline
+# on the v2 golden set (2026-12-10): any value 0.03–0.05 matches dropping the
+# Masters book from non-masters queries (session 0.756 → 0.773).
+POPULATION_SOURCE_MISMATCH_PENALTY: float = 0.05
+# A session search keeps top_k × this many candidates: headroom for the per-source
+# cap and the fault-chunk dedupe in compose_session_context.
+SESSION_CANDIDATES_PER_TOP_K: int = 2
 INTENSITY_BAND_WIDTH_PCT: int = 5  # session queries share a cache entry within this band
 
 # ── Hybrid retrieval (RAG-M1) ───────────────────────────────────
@@ -344,6 +360,7 @@ HYBRID_SEARCH_ENABLED: bool = False
 RRF_K: int = 60
 HYBRID_CANDIDATES_PER_LEG: int = 20
 CHUNK_TYPE_PREFERENCE_BOOST_RRF: float = 0.004  # ≈ moving up ~15 ranks in one leg
+POPULATION_SOURCE_MISMATCH_PENALTY_RRF: float = 0.004  # the RAGX-7 penalty on the hybrid (RRF) scale
 
 # ── Token accounting (RAG-M2) ───────────────────────────────────
 # Chunk sizes and the embedding cap are counted with the embedding model's own
@@ -428,6 +445,12 @@ OCR_NON_ASCII_RATIO_MAX: float = 0.10     # Cyrillic table headers in translatio
 OCR_VIEW_AGREEMENT_MIN: float = 0.5       # 3-shingle Jaccard between the two views to call them consistent
 OCR_SECOND_VIEW_DPI: int = 200            # first view renders at 150 DPI (_ocr_request)
 OCR_VIEW_ROTATIONS_DEG: tuple[float, ...] = (1.5, -1.5)   # second / third view: zoom + slight rotation = independent probe
+# OCR-FLIP: a page scanned upside down comes back as real words in reverse
+# order ("the of", "next the to"), which no other signal catches. A page with
+# at least this many reversed function-word pairs ("the of") outnumbering the
+# forward ones ("of the") is re-OCR'd rotated 180°. Vorobyev's 18 flipped pages
+# scored 8–42 reversed vs 0–1 forward; no page of the six other scans had one.
+OCR_REVERSED_PAIRS_MIN: int = 3
 
 # ── Two-page spreads (OCR-ROLE part 2b) ────────────────────────────
 # A scan of open-book spreads (Kono: 149 of 149 pages landscape) is sent to
@@ -545,15 +568,19 @@ AGE_BANDS: tuple[tuple[int, str], ...] = (
     (35, "senior"),
 )
 AGE_BAND_MASTERS: str = "masters"
-# Only these change what a session should retrieve. Senior / junior / male /
-# unknown athletes keep today's query byte-identical, so the golden eval set
-# stays valid for them.
-AGE_BAND_QUERY_QUALIFIERS: dict[str, str] = {
-    "youth": "youth athlete",
-    "masters": "masters athlete",
+# The athlete populations with their own retrieval (RAGX-8): female, youth and
+# masters athletes. Senior / junior / male / unknown athletes belong to none.
+# Each population gets a dedicated query (`retrieve.build_population_query`)
+# whose chunks take up to MAX_POPULATION_CHUNKS_IN_CONTEXT slots of the session
+# context; the session query itself carries no population qualifier (appending
+# one, AUD-5, pulled general population advice over session prescriptions:
+# the population family scored 0.730 nDCG@5 qualified vs ≈ 0.785 without).
+AGE_BAND_POPULATIONS: dict[str, str] = {
+    "youth": "youth",
+    "masters": "masters",
 }
-SEX_QUERY_QUALIFIERS: dict[str, str] = {
-    "female": "female athlete",
+SEX_POPULATIONS: dict[str, str] = {
+    "female": "female",
 }
 
 # ── Ingestion request budgets and heuristics (AUD-6) ─────────────────

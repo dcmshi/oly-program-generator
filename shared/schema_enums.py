@@ -27,6 +27,10 @@ PRINCIPLE_CATEGORIES: tuple[str, ...] = (
 # athlete_level enum values. Moved from shared/constants.py (CLEAN-1).
 NOVICE_LEVELS: frozenset[str] = frozenset({"beginner", "novice", "youth"})
 RULE_TYPES: tuple[str, ...] = ("hard_constraint", "guideline", "heuristic")
+# `sources.population` (migration 0025, a CHECK, not an enum type): the athlete
+# population a source is written for (RAGX-7). Mirrors the AGE_BAND_POPULATIONS /
+# SEX_POPULATIONS values in shared/constants.py.
+SOURCE_POPULATIONS: tuple[str, ...] = ("female", "youth", "masters")
 CHUNK_TYPES: tuple[str, ...] = (
     "concept", "methodology", "periodization", "programming_rationale",
     "biomechanics", "case_study", "fault_correction",

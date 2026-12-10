@@ -10,6 +10,7 @@ Web articles never consult the map — ingest_web sizes them with
 `SemanticChunker.for_web_article(word_count)`.
 """
 
+import re
 from enum import Enum
 from typing import TypedDict
 
@@ -79,6 +80,8 @@ SOURCE_PROFILE_MAP = {
     "A De-Masculinization of Strength": SourceProfile.THEORY_HEAVY,
     "Weightlifting, Olympic Style": SourceProfile.PROGRAMMING_FOCUSED,
     "Junior Weightlifting": SourceProfile.PROGRAMMING_FOCUSED,
+    "Olympic Weightlifting for Masters": SourceProfile.PROGRAMMING_FOCUSED,   # SRC-2 (2026-12-09)
+    "Chinese Weightlifting: Technical Mastery": SourceProfile.PROGRAMMING_FOCUSED,   # SRC-3 (2026-12-09)
     "Science and Practice of Strength Training": SourceProfile.THEORY_HEAVY,
     "Supertraining": SourceProfile.THEORY_HEAVY,
     "Weightlifting Encyclopedia": SourceProfile.THEORY_HEAVY,
@@ -116,3 +119,31 @@ SOURCE_PROFILE_MAP = {
     "Nutrition guidelines for strength sports": SourceProfile.RESEARCH,
     "Position Statement on Weightlifting for Sports Performance": SourceProfile.RESEARCH,   # SRC-1
 }
+
+
+# ── Source population (RAGX-7) ───────────────────────────────────
+# `sources.population` marks a source written for one athlete population; a
+# session search penalises it for an athlete outside that population
+# (POPULATION_SOURCE_MISMATCH_PENALTY). Inferred from the title at insert
+# (StructuredLoader.get_or_create_source) and backfilled by
+# tag_source_population.py. Unlike SOURCE_PROFILE_MAP these are patterns, so a
+# new Catalyst masters article is tagged without an entry here.
+_POPULATION_TITLE_PATTERNS: dict[str, re.Pattern] = {
+    "masters": re.compile(r"\bmasters?\b|\bolder (?:athletes|adults|lifters)\b|\bget(?:ting)? older\b|\baging\b", re.I),
+    "youth": re.compile(r"\byouth\b|\bchild(?:ren)?\b|\badolescen|\bkids\b", re.I),
+    "female": re.compile(r"\bwomen(?:'s|’s)?\b|\bfemale\b|\bgirls?\b", re.I),
+}
+# A title naming men too is about both (a male vs female comparison); a
+# championship report on the women's events is competition commentary, not
+# training written for women.
+_POPULATION_TITLE_EXCLUDE = re.compile(r"\bmale\b|\bmen\b|\bcham\w*pionships?\b", re.I)   # also 519's "Chamnpionships"
+
+
+def infer_source_population(title: str | None) -> str | None:
+    """'masters' / 'youth' / 'female' when the title says the source is written
+    for that population, else None — also when it names more than one (an
+    injury survey of youth and older adults is about neither alone)."""
+    if not title or _POPULATION_TITLE_EXCLUDE.search(title):
+        return None
+    hits = [pop for pop, pattern in _POPULATION_TITLE_PATTERNS.items() if pattern.search(title)]
+    return hits[0] if len(hits) == 1 else None

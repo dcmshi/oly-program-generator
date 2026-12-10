@@ -950,3 +950,90 @@ def test_block_lifts_dropped_for_an_athlete_without_blocks():
     with patch("retrieve.fetch_all", side_effect=[list(rows), [], [], [], [], list(rows)]):
         result = retrieve(with_blocks, _plan(), conn=None, vector_loader=None)
     assert len(result.available_exercises) == 3 and len(result.fault_exercises["snatch"]) == 3
+
+
+# ── RAGX-7 / RAGX-8: population retrieval ────────────────────────────────────
+
+def _pop(id_, source_id, score, population):
+    return {**_c(id_, source_id, score), "population": population}
+
+
+def test_population_query_is_level_free_and_humanised():
+    from retrieve import build_population_query
+    assert build_population_query("masters") == "how weightlifting training should be adapted for masters athletes"
+
+
+def test_compose_gives_population_chunks_their_own_slot_after_fault_chunks():
+    faults = [_c(101, 20, 0.95, "fault_correction", fault="early_arm_bend"),
+              _c(102, 21, 0.94, "fault_correction", fault="early_arm_bend")]
+    pops = [_pop(201, 868, 0.70, "masters"), _pop(202, 868, 0.69, "masters")]
+    session = [_c(1, 30, 0.9), _c(2, 31, 0.8), _c(3, 32, 0.7)]
+    out = compose_session_context(session, faults, has_faults=True, population_chunks=pops)
+    assert [c["id"] for c in out] == [101, 102, 201, 1], "2 fault + 1 population + session"
+    out = compose_session_context(session, [], has_faults=False, population_chunks=pops)
+    assert [c["id"] for c in out] == [201, 1, 2, 3]
+    # without population chunks nothing changes
+    assert [c["id"] for c in compose_session_context(session, [], has_faults=False)] == [1, 2, 3]
+
+
+def test_population_slot_has_its_own_source_budget_and_rotates_with_state():
+    from retrieve import ContextDiversityState
+
+    pops = [_pop(201, 507, 0.70, "masters"), _pop(202, 507, 0.69, "masters"), _pop(203, 868, 0.68, "masters")]
+    session = [_c(1, 507, 0.9), _c(2, 507, 0.8), _c(3, 30, 0.7)]
+    out = compose_session_context(session, [], has_faults=False, population_chunks=pops)
+    assert [c["id"] for c in out] == [201, 1, 2, 3], "the population pick doesn't use the session's 507 budget"
+    state = ContextDiversityState()
+    firsts = [compose_session_context(session, [], has_faults=False, population_chunks=pops, state=state,
+                                      program_source_share=1.0)[0]["id"] for _ in range(3)]
+    assert firsts == [201, 202, 203], firsts
+
+
+def test_compose_round_robins_across_two_populations():
+    pops = [_pop(201, 868, 0.9, "masters"), _pop(202, 868, 0.8, "masters"), _pop(301, 817, 0.7, "female")]
+    out = compose_session_context([_c(1, 30, 0.9)], [], has_faults=False, population_chunks=pops,
+                                  max_population_chunks=2)
+    assert [c["id"] for c in out] == [201, 301, 1]
+
+
+def test_population_athlete_gets_population_searches_and_penalised_session_search():
+    """retrieve() runs one population search per population (no penalty); the
+    session search carries the athlete's populations for the RAGX-7 penalty,
+    and its query has no population qualifier."""
+    ctx = _ctx()
+    ctx.biological_sex, ctx.age_band = "female", "masters"
+    vl = _mock_vector_loader([_c(5, 868, 0.7)])
+    with patch("retrieve.fetch_all", return_value=[]):
+        rc = retrieve(ctx, _plan(), conn=None, vector_loader=vl)
+    pop_calls = vl.similarity_search.call_args_list
+    assert [c.kwargs["query"] for c in pop_calls] == [
+        "how weightlifting training should be adapted for female athletes",
+        "how weightlifting training should be adapted for masters athletes"]
+    assert all("athlete_populations" not in c.kwargs for c in pop_calls)
+    assert [(c["id"], c["population"]) for c in rc.population_chunks] == [(5, "female")], "deduped across populations"
+
+    plan = _plan()
+    vl.similarity_search.reset_mock()
+    out = retrieve_session_context(vl, ctx, plan, plan.session_templates[0], plan.weekly_targets[0], rc, cache={})
+    call = vl.similarity_search.call_args
+    assert call.kwargs["athlete_populations"] == ["female", "masters"]
+    assert "masters" not in call.kwargs["query"] and "female" not in call.kwargs["query"]
+    assert out[0]["id"] == 5 and out[0]["retrieval_query"].endswith("female athletes")
+
+
+def test_athlete_outside_every_population_penalises_all_population_sources():
+    vl = _mock_vector_loader()
+    plan = _plan()
+    with patch("retrieve.fetch_all", return_value=[]):
+        rc = retrieve(_ctx(), plan, conn=None, vector_loader=vl)
+    assert rc.population_chunks == [] and vl.similarity_search.call_count == 0
+    retrieve_session_context(vl, _ctx(), plan, plan.session_templates[0], plan.weekly_targets[0], rc, cache={})
+    assert vl.similarity_search.call_args.kwargs["athlete_populations"] == []
+
+
+def test_failed_population_search_is_skipped():
+    from retrieve import fetch_population_chunks
+    vl = MagicMock()
+    vl.similarity_search.side_effect = [RuntimeError("down"), [_c(9, 868, 0.7)]]
+    out = fetch_population_chunks(vl, ["female", "masters"], top_k=5)
+    assert [(c["id"], c["population"]) for c in out] == [(9, "masters")]

@@ -1,0 +1,225 @@
+{
+ "adjudicator": "anthropic/claude-opus-5",
+ "note": "EVAL-3 (2026-12-09): Opus 5, v1 grading prompt, on the 124 pairs where judge v2 round 1 disagreed with the unanimous DeepSeek / Kimi / GLM grade",
+ "cost_usd": 0.447,
+ "adjudicated": {
+  "session:accumulation:d1:snatch": {
+   "6513": 1
+  },
+  "session:accumulation:d3:snatch": {
+   "12845": 0,
+   "12830": 2,
+   "4701": 2
+  },
+  "session:intensification:d3:snatch": {
+   "12845": 1
+  },
+  "session:intensification:d4:clean": {
+   "12839": 2
+  },
+  "session:realization:d1:snatch": {
+   "12833": 2
+  },
+  "session:realization:d2:clean": {
+   "8848": 1
+  },
+  "session:realization:d3:snatch": {
+   "4689": 2,
+   "4674": 1,
+   "12845": 0
+  },
+  "session:general_prep:d1:snatch": {
+   "5168": 1
+  },
+  "session:general_prep:d2:clean": {
+   "4711": 2,
+   "4752": 2
+  },
+  "session:general_prep:d3:snatch": {
+   "12845": 0,
+   "12830": 2,
+   "11514": 2
+  },
+  "session:general_prep:d4:clean": {
+   "11931": 2,
+   "4738": 1
+  },
+  "fault:forward_balance_off_floor": {
+   "4540": 1
+  },
+  "fault:hips_rising_fast": {
+   "4507": 2,
+   "7279": 1,
+   "4518": 0,
+   "7219": 2
+  },
+  "fault:slow_turnover": {
+   "12262": 0
+  },
+  "fault:early_arm_bend": {
+   "4547": 2,
+   "4522": 0,
+   "4508": 0
+  },
+  "fault:not_finishing_pull": {
+   "7368": 2
+  },
+  "fault:lost_back_tightness": {
+   "4518": 0,
+   "4531": 1,
+   "4532": 2
+  },
+  "fault:bar_crashing": {
+   "7272": 2,
+   "4530": 2
+  },
+  "fault:jumping_backward": {
+   "4586": 0,
+   "7369": 2,
+   "4514": 2,
+   "4585": 0,
+   "4511": 1
+  },
+  "fault:passive_hip_extension": {
+   "4402": 2,
+   "4522": 1,
+   "7199": 0,
+   "4518": 0,
+   "5079": 0
+  },
+  "fault:soft_receiving_position": {
+   "12290": 1
+  },
+  "fault:missed_lockout": {
+   "4507": 1,
+   "4525": 2
+  },
+  "fault:dip_forward": {
+   "4544": 2,
+   "4522": 0,
+   "4514": 0,
+   "7458": 0
+  },
+  "limiter:squat_limited": {
+   "8819": 2
+  },
+  "limiter:pull_limited": {
+   "11514": 2
+  },
+  "limiter:overhead_limited": {
+   "12824": 1,
+   "12821": 1,
+   "12931": 1,
+   "10897": 2
+  },
+  "limiter:jerk_limited": {
+   "7471": 2,
+   "4752": 1
+  },
+  "limiter:clean_limited": {
+   "4711": 2
+  },
+  "limiter:positional_strength": {
+   "12824": 1,
+   "7292": 2
+  },
+  "legacy:01": {
+   "10748": 0,
+   "10771": 1,
+   "10772": 1
+  },
+  "legacy:02": {
+   "10901": 1,
+   "7368": 2
+  },
+  "legacy:04": {
+   "5841": 0
+  },
+  "legacy:05": {
+   "12859": 0
+  },
+  "legacy:07": {
+   "4531": 2,
+   "4740": 1,
+   "4731": 0
+  },
+  "legacy:08": {
+   "4578": 2,
+   "3749": 2
+  },
+  "legacy:09": {
+   "4830": 1,
+   "10796": 0,
+   "6234": 2,
+   "6232": 1,
+   "10797": 2,
+   "6359": 0,
+   "7941": 2
+  },
+  "legacy:10": {
+   "12867": 2,
+   "12872": 1
+  },
+  "legacy:11": {
+   "12921": 1,
+   "12116": 0,
+   "12904": 1,
+   "12894": 1,
+   "12905": 1,
+   "12925": 0
+  },
+  "legacy:12": {
+   "11537": 0
+  },
+  "legacy:13": {
+   "5181": 0,
+   "10772": 1
+  },
+  "legacy:15": {
+   "7373": 2,
+   "7220": 0,
+   "3951": 0,
+   "4531": 0,
+   "4709": 0,
+   "4430": 1
+  },
+  "legacy:16": {
+   "7423": 2,
+   "4527": 2,
+   "4709": 0
+  },
+  "legacy:17": {
+   "4767": 0,
+   "10861": 0,
+   "12855": 0,
+   "8024": 1,
+   "4766": 1
+  },
+  "legacy:18": {
+   "12920": 0,
+   "12905": 1,
+   "12872": 1,
+   "12923": 0,
+   "12870": 1,
+   "12931": 2
+  },
+  "legacy:19": {
+   "12043": 0,
+   "4590": 1,
+   "4591": 1,
+   "4584": 0,
+   "12029": 0
+  },
+  "legacy:20": {
+   "11539": 2,
+   "11535": 1
+  },
+  "legacy:22": {
+   "10860": 1,
+   "10891": 1,
+   "10861": 1,
+   "12854": 2,
+   "4334": 0
+  }
+ }
+}

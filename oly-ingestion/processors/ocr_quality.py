@@ -30,6 +30,7 @@ from shared.constants import (  # noqa: E402
     OCR_GARBLED_RATIO_MAX,
     OCR_MIN_PAGE_CHARS,
     OCR_NON_ASCII_RATIO_MAX,
+    OCR_REVERSED_PAIRS_MIN,
     OCR_SHORT_VS_NEIGHBOURS,
     OCR_VIEW_AGREEMENT_MIN,
 )
@@ -37,6 +38,7 @@ from shared.constants import (  # noqa: E402
 _WORD_RE = re.compile(r"[A-Za-z]+")
 _TOKEN_RE = re.compile(r"\S+")
 _VOWELS = set("aeiouyAEIOUY")
+UPSIDE_DOWN_REASON = "reads upside down"
 # A short page made of captions is a figure page, not a lost one.
 _CAPTION_RE = re.compile(r"^\s*(diag(ram)?|fig(ure)?|table|photo|plate|chart)\b", re.I | re.M)
 
@@ -71,6 +73,24 @@ def garbled_ratio(text: str) -> float:
         elif re.search(r"[^aeiouyAEIOUY\W\d]{6,}", letters):
             bad += 1
     return bad / len(tokens)
+
+
+_ARTICLES = r"(?:the|a|an)"
+_PREPOSITIONS = r"(?:of|in|to|on|for|with|by|from|at|into)"
+_REVERSED_PAIR_RE = re.compile(rf"\b{_ARTICLES}\s+{_PREPOSITIONS}\b", re.I)
+_FORWARD_PAIR_RE = re.compile(rf"\b{_PREPOSITIONS}\s+{_ARTICLES}\b", re.I)
+
+
+def reversed_pairs(text: str) -> tuple[int, int]:
+    """(reversed, forward) article / preposition pairs: "the of" vs "of the".
+    English almost never puts an article before a preposition, so a page where
+    those pairs outnumber the forward ones was read upside down (OCR-FLIP)."""
+    return len(_REVERSED_PAIR_RE.findall(text)), len(_FORWARD_PAIR_RE.findall(text))
+
+
+def reads_upside_down(text: str) -> bool:
+    reversed_, forward = reversed_pairs(text)
+    return reversed_ >= OCR_REVERSED_PAIRS_MIN and reversed_ > forward
 
 
 def non_ascii_ratio(text: str) -> float:
@@ -130,6 +150,9 @@ def assess_pages(pages: list[str], has_ink: list[bool] | None = None) -> list[Pa
         na = non_ascii_ratio(text)
         if na > OCR_NON_ASCII_RATIO_MAX:
             q.reasons.append(f"non-ascii {na:.0%}")
+        if reads_upside_down(text):
+            reversed_, forward = reversed_pairs(text)
+            q.reasons.append(f"{UPSIDE_DOWN_REASON} ({reversed_} reversed vs {forward} forward word pairs)")
         out.append(q)
     return out
 

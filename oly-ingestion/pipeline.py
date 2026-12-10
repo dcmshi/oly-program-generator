@@ -412,8 +412,10 @@ class IngestionPipeline:
                  contextualize: bool = False, context_model: str | None = None,
                  batch: bool = False, classifier: str = "heuristic", ocr_cache: bool = True,
                  force_vision: bool = False, ocr_postcorrect: bool = False, quarantine: bool = True,
-                 principle_audit: bool = True, split_spreads: bool = True):
+                 principle_audit: bool = True, split_spreads: bool = True,
+                 blank_pages: frozenset[int] = frozenset(), flip_pages: frozenset[int] = frozenset()):
         self.settings = settings
+        self.flip_pages = frozenset(flip_pages)
         self.max_pages = max_pages
         # COST-1: principle extraction (the dominant ingestion spend) and vision
         # OCR go through the Message Batches API at half price. Principle
@@ -435,6 +437,7 @@ class IngestionPipeline:
             anthropic_client=_anthropic_client, vision_model=settings.vision_model, batch=batch, ocr_cache=ocr_cache,
             force_vision=force_vision, ocr_postcorrect=ocr_postcorrect,
             postcorrect_model=light_model_for(settings, None), split_spreads=split_spreads,
+            blank_pages=blank_pages, flip_pages=self.flip_pages,
         )
         self.quarantine = quarantine
         self.principle_audit = principle_audit
@@ -500,6 +503,8 @@ class IngestionPipeline:
             "classifier": self.classifier_name,
             "contextualize": self.contextualize,
         }
+        if self.flip_pages:     # changes the page text; absent when unused so older snapshots still match
+            config_snapshot["flip_pages"] = sorted(self.flip_pages)
 
         # Resume a failed or crashed run of the same file under the same settings
         resume_from = 0
@@ -545,6 +550,8 @@ class IngestionPipeline:
                         stats["ocr_pages"] = ocr_report["pages"]
                         stats["ocr_pages_suspect"] = ocr_report["pages_suspect"]
                         stats["ocr_pages_unresolved"] = ocr_report["pages_unresolved"]
+                        if ocr_report.get("pages_declared_blank"):
+                            stats["ocr_pages_declared_blank"] = ocr_report["pages_declared_blank"]
                         stats["ocr_pages_refused"] = ocr_report.get("pages_refused", [])
                         stats["ocr_verdicts"] = ocr_report["verdicts"]
                 elif source.path.suffix in (".html", ".htm"):
@@ -1010,6 +1017,26 @@ def _is_chapter_heading_name(name: str) -> bool:
     return bare.lower() in _GENERIC_MOVEMENT_HEADINGS
 
 
+def _page_list(value: str) -> frozenset[int]:
+    """argparse type for `--blank-pages 15,33,50` / `--flip-pages 40,47-57,118-319`:
+    a set of 1-based page numbers; `a-b` is an inclusive range."""
+    pages: set[int] = set()
+    try:
+        for part in (v.strip() for v in value.split(",")):
+            if not part:
+                continue
+            lo, _, hi = part.partition("-")
+            first, last = int(lo), int(hi or lo)
+            if last < first:
+                raise argparse.ArgumentTypeError(f"range {part!r} runs backwards")
+            pages.update(range(first, last + 1))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected comma-separated page numbers or ranges, got {value!r}") from None
+    if any(p < 1 for p in pages):
+        raise argparse.ArgumentTypeError("page numbers start at 1")
+    return frozenset(pages)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Ingest weightlifting programming source material")
     parser.add_argument("--source", required=True, help="Path to source file (PDF, JSON, HTML, EPUB, TXT)")
@@ -1042,6 +1069,15 @@ if __name__ == "__main__":
                         help="Keep principle numbers the source text never states (skip the PRIN-AUDIT pass)")
     parser.add_argument("--no-split-spreads", action="store_true",
                         help="Send two-page spread scans to vision OCR whole instead of as left / right halves")
+    parser.add_argument("--blank-pages", type=_page_list, default=frozenset(), metavar="N,N,...",
+                        help="OCR-QA: 1-based pages checked by eye that carry no text (photo plates, "
+                             "chapter-opener photos, a back cover). Every view reads them as blank, which "
+                             "otherwise fails the run as unresolved; a listed page that produced text "
+                             "still fails it")
+    parser.add_argument("--flip-pages", type=_page_list, default=frozenset(), metavar="N,N-M,...",
+                        help="OCR-FLIP: 1-based pages scanned upside down — rendered turned 180° before vision "
+                             "OCR (cached pages listed here are re-OCR'd once). The OCR gate turns a page it "
+                             "reads reversed on its own; list the rest (Vorobyev: every /Rotate 270 page)")
     parser.add_argument("--no-ocr-cache", action="store_true",
                         help="Ignore sources/.ocr_cache and transcribe every page again (ING-M5)")
     parser.add_argument("--classifier", choices=("heuristic", "jev"), default="heuristic",
@@ -1057,7 +1093,8 @@ if __name__ == "__main__":
                                  force_vision=args.force_vision, ocr_postcorrect=args.ocr_postcorrect,
                                  quarantine=not args.no_quarantine,
                                  principle_audit=not args.no_principle_audit,
-                                 split_spreads=not args.no_split_spreads)
+                                 split_spreads=not args.no_split_spreads,
+                                 blank_pages=args.blank_pages, flip_pages=args.flip_pages)
 
     doc = SourceDocument(
         path=Path(args.source),

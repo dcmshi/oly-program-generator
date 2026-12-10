@@ -15,6 +15,8 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 _INTEGRATION = os.getenv("INTEGRATION_TESTS", "").lower() in ("1", "true")
@@ -422,6 +424,133 @@ def test_vision_retries_blank_pages_singly(tmp_path):
     assert [p.split(" The")[0] for p in pages] == ["page 1", "recovered page 2", "page 3", "page 5"]  # page 4 omitted
     assert extractor.last_ocr_report["pages_unresolved"] == [4]
     assert extractor.last_ocr_report["verdicts"][2].startswith("recovered")
+
+
+def test_declared_blank_pages_are_excused_only_while_blank(tmp_path):
+    """--blank-pages: a photo-only page every view reads as blank is excused when
+    listed; an unlisted blank page, and a listed page whose views produced text
+    that disagrees, stay unresolved."""
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    extractor = PDFExtractor(anthropic_client=MagicMock(), vision_model="m", ocr_cache=False,
+                             split_spreads=False, blank_pages=frozenset({2, 4}))
+    doc = MagicMock()
+    doc.__len__ = lambda self: 5
+    body = "The lifter pulls the bar and drops under it in one continuous movement. " * 6
+    other = ["x", "Jerk dip speed matters more than depth for most intermediate athletes here. " * 6]
+
+    def fake_ocr(d, start, end, dpi=150, view=0, images=None):
+        if end - start > 1:                      # group pass: pages 2, 3 and 4 lost
+            return [f"page {i + 1} {body}" if i not in (1, 2, 3) else "" for i in range(start, end)]
+        if start == 1:                           # page 2: views disagree, the third keeps real text
+            return [other[view - 1]]
+        return [""]                              # pages 3 and 4: blank in every view
+
+    fz = MagicMock()
+    fz.open.return_value = doc
+    with patch.dict(sys.modules, {"fitz": fz}), patch.object(extractor, "_ocr_batch", side_effect=fake_ocr), \
+         patch.object(extractor, "_render_group", return_value=[b"png"] * 5), \
+         patch.object(extractor, "_page_has_ink", return_value=True):
+        extractor._extract_with_vision(pdf)
+    assert extractor.last_ocr_report["pages_declared_blank"] == [4]
+    assert extractor.last_ocr_report["pages_unresolved"] == [2, 3]
+
+
+def test_upside_down_page_is_replaced_by_two_agreeing_flipped_views(tmp_path):
+    """OCR-FLIP: a page read upside down is re-OCR'd rotated 180° (views 11 and
+    12), never by an unrotated view that would agree with the reversed text; a
+    page whose flipped views still read reversed stays unresolved."""
+    from extractors.pdf_extractor import _FLIPPED_VIEW
+
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    extractor = PDFExtractor(anthropic_client=MagicMock(), vision_model="m", ocr_cache=False, split_spreads=False)
+    doc = MagicMock()
+    doc.__len__ = lambda self: 3
+    forward = ("Analysis of the loads of the strongest lifters of the world shows that the volume "
+               "of load in the year has grown from the earlier figures to the present day. ") * 4
+    flipped = ("world the of lifters strongest the of loads the of Analysis shows that day present "
+               "the to figures earlier the from grown has year the in load of volume ") * 4
+    views = []
+
+    def fake_ocr(d, start, end, dpi=150, view=0, images=None):
+        if end - start > 1:                      # group pass: pages 2 and 3 upside down
+            return [f"page one {forward}", flipped, flipped + " x"]
+        views.append((start, view))
+        if start == 1:
+            return [forward]                     # page 2: the flipped views read it right
+        return [flipped]                         # page 3: still reversed
+
+    fz = MagicMock()
+    fz.open.return_value = doc
+    with patch.dict(sys.modules, {"fitz": fz}), patch.object(extractor, "_ocr_batch", side_effect=fake_ocr), \
+         patch.object(extractor, "_render_group", return_value=[b"png"] * 3), \
+         patch.object(extractor, "_page_has_ink", return_value=True):
+        pages = extractor._extract_with_vision(pdf)
+    assert {v for _, v in views} == {_FLIPPED_VIEW + 1, _FLIPPED_VIEW + 2}
+    assert pages[1] == forward
+    report = extractor.last_ocr_report
+    assert report["verdicts"][2].startswith("flipped")
+    assert report["pages_unresolved"] == [3]
+
+
+def test_flip_pages_render_turned_and_reocr_cached_pages_read_upright(tmp_path):
+    """OCR-FLIP: a page in --flip-pages is rendered at the flipped view id; its
+    cached text is re-OCR'd once (no orientation recorded), then kept."""
+    from extractors.ocr_cache import OcrCache
+    from extractors.pdf_extractor import _FLIPPED_VIEW
+
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    words = ("snatch", "clean", "jerk", "squat", "pull", "press", "hang", "block", "split", "drive")
+    page = {i: f"page {i + 1} " + " ".join(f"{w}{i}{k}" for k, w in enumerate(words * 4)) for i in range(3)}
+    cache = OcrCache(pdf, "m", cache_dir=tmp_path / "cache")
+    for i in range(3):
+        cache.put(i, "old " + page[i])
+    cache.save()
+    extractor = PDFExtractor(anthropic_client=MagicMock(), vision_model="m", split_spreads=False,
+                             flip_pages=frozenset({2}))
+    doc = MagicMock()
+    doc.__len__ = lambda self: 3
+    rendered = []
+
+    def fake_render_png(d, index, dpi=150, view=0):
+        rendered.append((index, view))
+        return b"png"
+
+    fz = MagicMock()
+    fz.open.return_value = doc
+    with patch.dict(sys.modules, {"fitz": fz}), \
+         patch("extractors.ocr_cache.OcrCache", lambda path, model: OcrCache(path, model, cache_dir=tmp_path / "cache")), \
+         patch.object(PDFExtractor, "_render_png", staticmethod(fake_render_png)), \
+         patch.object(extractor, "_ocr_batch", side_effect=lambda d, s, e, dpi=150, view=0, images=None:
+                      [page[i] for i in range(s, e)]), \
+         patch.object(extractor, "_page_has_ink", return_value=True):
+        pages = extractor._extract_with_vision(pdf)
+        assert pages == ["old " + page[0], page[1], "old " + page[2]]     # only page 2 was re-OCR'd
+        assert (1, _FLIPPED_VIEW) in rendered and (0, 0) in rendered
+        assert OcrCache(pdf, "m", cache_dir=tmp_path / "cache").turned(1) is True
+        extractor._ocr_batch.reset_mock()
+        assert extractor._extract_with_vision(pdf)[1] == page[1]        # recorded as turned: kept
+        extractor._ocr_batch.assert_not_called()
+
+
+def test_flipped_view_matrix_turns_the_page_half_way_round():
+    from extractors.pdf_extractor import _FLIPPED_VIEW
+
+    fitz = pytest.importorskip("fitz")
+    doc = fitz.open()
+    page = doc.new_page(width=200, height=300)
+    page.insert_text((20, 40), "TOP", fontsize=30)
+    upright = PDFExtractor._view_matrix(72, 0)
+    turned = PDFExtractor._view_matrix(72, _FLIPPED_VIEW)
+    top = fitz.Point(30, 30) * upright
+    assert abs(top.y - 30) < 1
+    pix = page.get_pixmap(matrix=turned)
+    assert (pix.width, pix.height) == (200, 300)
+    gray = page.get_pixmap(matrix=turned, colorspace=fitz.csGRAY)
+    dark_rows = [y for y in range(gray.height) if any(gray.pixel(x, y)[0] < 128 for x in range(0, gray.width, 2))]
+    assert dark_rows and min(dark_rows) > gray.height / 2     # the text now sits at the bottom
 
 
 def test_reocr_of_a_partly_cached_group_never_blanks_cached_pages(tmp_path):

@@ -3,6 +3,7 @@
 State of the ingested source material backing retrieval. Update this file after
 any ingest, re-ingest, or bulk delete.
 
+**Totals (2026-12-09, late):** 7,987 chunks (7,552 live, 435 quarantined) · 5,099 principles (94 marked duplicate, over 72 canonical rows) · 762 sources · 47 templates. Vorobyev (#21) re-OCR'd and re-ingested that evening (OCR-FLIP: 216 upside-down pages; 121 → 133 chunks, 182 → 235 principles). Earlier that day: Since 2026-10-12: Catalyst top-ups and the *Snatch Error Correction Manual* (#30, 852), then the 2026-12-09 corpus-gap batch, rows #31–#36 (sources 864–869: the SRC-1/2/3/5/6/8 items in TODO.md). `dedupe_principles.py` re-run after the batch: 10 new links, all within the batch's own sources. The golden set was extended the same day; the baseline was not re-frozen (`docs/RETRIEVAL_EVAL.md`).
 **Totals (2026-10-12):** 7,292 chunks (6,969 live, 323 quarantined) · 4,205 principles (81 marked duplicate) · 744 sources · 45 templates; every vector on `text-embedding-3-large` (EMBED-1; the `-small` rollback table `emb_backup_small_20260922` was dropped 2026-10-12). Since 2026-09-22: Kono (#27, source 807) re-OCR'd with GPT-6.1 Sol and re-ingested — 201 → 238 chunks, 174 → 113 principles (audit: 0 unsupported), its 2 templates (one Chapter 4 workout parsed twice) now stored as prose; `dedupe_principles.py` re-run (81 links, 63 canonical rules); golden set extended over the new Kono candidates, gate unchanged (nDCG@5 0.7953).
 **Snapshot 2026-09-22, evening:** 7,255 chunks (6,933 live, 322 quarantined) · 4,266 principles (99 marked duplicate) · 744 sources · 47 templates. Since that morning: test-fixture source 46 deleted, Cissik's Medvedyev summary (#28), 12 open-access papers (#29, AUD-5).
 There is one corpus database — the machine this repo runs on. Earlier notes about a separate
@@ -54,7 +55,7 @@ size.
 | 18 | Kono — *Championship Weightlifting* excerpt (Catalyst) | Web | — | web (dynamic) | 2 | 0 |
 | 19 | Roman — *The Training of the Weightlifter* (1986, tr. 1988) | PDF (vision OCR, scan) | 799 | soviet | 150 (+5 quarantined) | 421 |
 | 20 | Verkhoshansky — *Programming and Organization of Training* (1985, tr. 1988) | PDF (vision OCR, `--force-vision`) | 800 | theory_heavy | 89 (+6) | 31 |
-| 21 | Vorobyev — *A Textbook on Weightlifting* (1978) | PDF (vision OCR, scan) | 801 | theory_heavy | 121 | 182 |
+| 21 | Vorobyev — *A Textbook on Weightlifting* (1978) | PDF (vision OCR, scan; `--flip-pages 40,44,47-57,83,118-319` — 216 pages scanned upside down, re-OCR'd turned and re-ingested 2026-12-09, OCR-FLIP) | 801 | theory_heavy | 123 (+10) | 235 |
 | 22 | Bompa & Buzzichelli — *Periodization of Strength Training for Sports*, 4th ed. | EPUB (Kobo) | 802 | programming | 250 | 536 |
 | 23 | Zhekov / Charniga — *Weightlifting Training and Technique* | EPUB (Kobo) | 803 | theory_heavy | 81 | 86 (+2 templates) |
 | 24 | Charniga — *Weightlifting Training and Biomechanics* | EPUB (Kobo) | 804 | theory_heavy | 113 | 0 |
@@ -64,6 +65,12 @@ size.
 | 28 | Cissik — blog summary of Medvedyev's *A System of Multi-Year Training* (2026), stopgap for row 8 below | Web + 7 hand-transcribed table images (`sources/url_lists/cissik_medvedyev.py`) | 808 | web (dynamic) | 4 | 52 (14 recommendations cleared 2026-09-22 — see note) |
 | 29 | AUD-5 open-access papers (12, Europe PMC JATS): deload — Bell 2023 Delphi consensus, Rogerson 2024 survey, Coleman 2024 RCT; sleep — Doherty 2021; injury — Lee 2026 youth/adult surveillance, Huebner 2022 older lifters, Tung 2024 systematic review; RIR-RPE — Helms 2016; female athletes — Colenso-Semple 2023 menstrual cycle; concurrent training — Schumann 2022; ISSN protein 2017 and caffeine 2021 position stands | Europe PMC text | 809–820 | research (the first papers to actually get it — see note) | 379 (+37) | 32 |
 | 30 | Everett — *Snatch Error Correction Manual* (Catalyst, 2018 PDF) | PDF (text layer, `--contextualize`) | 852 | programming | 34 (25 `fault_correction`, 9 `concept`; 0 quarantined) | 17 (13 `technique`) |
+| 31 | Pierce, Hornsby & Stone — *Weightlifting for Children and Adolescents: A Narrative Review* (Sports Health 2022; SRC-5) | PDF (text layer, saved by hand, `--contextualize`) | 864 | research | 21 (+8) | 25 |
+| 32 | Verkhoshansky & Verkhoshansky — *Special Strength Training: Manual for Coaches* (2011; SRC-8) | PDF (vision OCR, image-only scan; `--max-pages 134` leaves out the photo-only back cover) | 865 | theory_heavy | 65 (+8) | 210 (its 6 templates, all jump / rowing / American football / tennis programs, deleted 2026-12-09 as not weightlifting) |
+| 33 | Slater & Phillips — *Nutrition guidelines for strength sports* (J Sports Sci 2011; SRC-6) | PDF (text layer, saved by hand) | 866 | research | 20 (+15: cover sheet, references) | 0 (no principle category covers nutrition) |
+| 34 | Comfort et al. — *NSCA Position Statement on Weightlifting for Sports Performance* (JSCR 2023; SRC-1) | PDF (text layer) | 867 | research | 60 (+23: references, download banners) | 23 |
+| 35 | Foreman — *Olympic Weightlifting for Masters: Training at 30, 40, 50 & Beyond* (Catalyst, 2014; SRC-2) | EPUB | 868 | programming | 128 (+5) | 151 (+3 templates) |
+| 36 | Buitrago & Ma — *Chinese Weightlifting: Technical Mastery and Training* (Ma Strength, 2018; SRC-3) | PDF (vision OCR, `--force-vision`: the text layer is glyph-shifted garbage; `--blank-pages` for the 18 chapter-opener photos) | 869 | programming | 222 (+43: TOC, figure lists, bibliography) | 415 |
 
 Papers (#16, #17, #29): until 2026-09-22 `pipeline.py --type article` sized every article by word count and never consulted `SOURCE_PROFILE_MAP`, so rows 16–17 were chunked with the web profiles despite being mapped to `research`; `_select_chunker` now lets a mapped title win (#29 is the first batch on `research` 700/150). Rows 16–17 keep their chunks until a re-ingest. #29 yielded few principles (32 from 12 papers) — reviews and surveys state findings, not rules.
 
@@ -107,7 +114,10 @@ for new books, and make the `--title` you pass match the `SOURCE_PROFILE_MAP` ke
 | 23–26 | `Ilya Zhekov, Andrew Charniga - Weightlifting Training and Technique (2020, Sportivny Press).epub`, `Andrew Charniga - {Weightlifting Training and Biomechanics, There Is No System, A De-Masculinization of Strength} (2019, Sportivny Press).epub` |
 | 27 | `Tommy Kono - Weightlifting, Olympic Style (2010, Hawaii Kono Weightlifting, scan).pdf` |
 | 30 | `Greg Everett - Snatch Error Correction Manual (2018, Catalyst Athletics).pdf` |
-| 16–17 | `research/<Author Year - short title (journal)>.pdf|.txt` |
+| 32 | `Y. Verkhoshansky, N. Verkhoshansky - Special Strength Training_ Manual for Coaches (2011, Verkhoshansky SSTM, scan).pdf` |
+| 35 | `Matt Foreman - Olympic Weightlifting for Masters_ Training at 30, 40, 50 & Beyond (2014, Catalyst Athletics).epub` |
+| 36 | `Manuel Buitrago, Ma Jianping - Chinese Weightlifting_ Technical Mastery and Training (2018, Ma Strength).pdf` |
+| 16–17, 31, 33, 34 | `research/<Author Year - short title (journal)>.pdf|.txt` |
 
 `sources` rows with no chunks, kept for the run history: 3 and 53 (March 2026 Laputin attempts;
 499 is the live one), 4 (Zatsiorsky; 51 is live), 5 (*A System of Multi-Year Training* — a
@@ -199,7 +209,7 @@ silently stall the gap it was meant to fill.
 | 7 Roman | ✅ 2026-09-21 — used print scan, `--vision` | #19 (`source_id` 799) |
 | 8 Medvedev *A System of…* | ◐ **Book not obtained** (print and ebook both unavailable 2026-09-22; `sources` row 5 is an empty placeholder). Stopgap: Cissik's summary with its tables — stages, GPP share, NL per month by class, pre-competition weekly variants, intensity-zone and exercise-category distributions | #28 (808) |
 | 9 Vorobyev | ✅ 2026-09-21 — *A Textbook on Weightlifting* (1978) scan, `--vision` | #21 (801) |
-| 10 Verkhoshansky | ◐ 2026-09-21 — *Programming and Organization of Training* (scan, `--force-vision`) instead of *Special Strength Training*; the latter not obtained | #20 (800) |
+| 10 Verkhoshansky | ✅ *Programming and Organization of Training* 2026-09-21 (scan, `--force-vision`); *Special Strength Training* 2026-12-09 (bought scan, `--vision`) | #20 (800), #32 (865) |
 | 11 Kono | ◐ *Weightlifting, Olympic Style* ✅ 2026-09-21 (scan, `--vision`); *Championship Weightlifting* only as the free Catalyst excerpt | #27 (807), #18 |
 | 12 Bompa | ✅ 2026-09-21 — Kobo EPUB (4th ed.) | #22 (802) |
 | — Charniga compilations (Kobo) | ✅ 2026-09-21 — the four still-sold Sportivny Press ebooks | #23–#26 (803–806) |

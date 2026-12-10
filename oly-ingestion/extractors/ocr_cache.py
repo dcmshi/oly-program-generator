@@ -57,8 +57,16 @@ class OcrCache:
     def has(self, page_index: int) -> bool:
         return str(page_index) in self._data["pages"]
 
-    def put(self, page_index: int, text: str) -> None:
+    def put(self, page_index: int, text: str, turned: bool | None = None) -> None:
         self._data["pages"][str(page_index)] = text
+        if turned is not None:
+            self._data.setdefault("turned", {})[str(page_index)] = turned
+
+    # OCR-FLIP: whether a page's text was read from the page turned 180°
+    # (`--flip-pages`, or the gate's flipped views). None = transcribed before
+    # orientation was recorded, so a page now listed as upside down is re-OCR'd.
+    def turned(self, page_index: int) -> bool | None:
+        return self._data.get("turned", {}).get(str(page_index))
 
     # The OCR-QA gate's extra views of a suspect page (RESUME-1): cached so a
     # re-ingest, or a run resumed after an abort, doesn't pay for them again.

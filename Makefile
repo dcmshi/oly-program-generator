@@ -109,6 +109,8 @@ AGENT_TESTS := \
 	tests/test_log.py \
 	tests/test_principle_matcher.py \
 	tests/test_eval_harness.py \
+	tests/test_judge_v2.py \
+	tests/test_judge_holdout.py \
 	tests/test_model_baseline.py \
 	tests/test_openrouter_prices.py \
 	tests/test_coach.py \
@@ -139,6 +141,7 @@ INGESTION_TESTS := \
 	tests/test_pipeline_ingest.py \
 	tests/test_structured_loader_unit.py \
 	tests/test_structured_loader_rows.py \
+	tests/test_source_population.py \
 	tests/test_ingest_web.py \
 	tests/test_template_model_compare.py \
 	tests/test_ocr_model_compare.py \

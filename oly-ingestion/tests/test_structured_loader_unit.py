@@ -34,7 +34,7 @@ VALID_PROGRAM = {
     "goal": "general_strength",
     "duration_weeks": 4,
     "sessions_per_week": 4,
-    "program_structure": {"weeks": []},
+    "program_structure": {"weeks": [{"week_number": 1, "sessions": [{"day": "Day 1", "exercises": [{"name": "Snatch"}]}]}]},
 }
 
 

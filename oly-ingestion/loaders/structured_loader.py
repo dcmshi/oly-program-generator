@@ -11,9 +11,34 @@ import logging
 from pathlib import Path
 
 import psycopg2
+from processors.source_profiles import infer_source_population
 from psycopg2.extras import Json
 
+from shared.exercise_mapping import is_olympic_lift_work
+
 logger = logging.getLogger(__name__)
+
+
+def _exercise_names(node):
+    """Every exercise `name` anywhere in a parsed program structure."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "name" and isinstance(value, str):
+                yield value
+            else:
+                yield from _exercise_names(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _exercise_names(value)
+
+
+def is_weightlifting_program(structure) -> bool:
+    """True when a parsed template prescribes any snatch, clean or jerk work.
+    The corpus holds general strength books, so the template parser also
+    returns programs for jumpers, rowers, tennis players or powerlifters
+    (Verkhoshansky's *Special Strength Training*, a taper study on strength
+    athletes); program_templates is for weightlifting programming only."""
+    return any(is_olympic_lift_work(name) for name in _exercise_names(structure))
 
 
 def _json_safe(obj):
@@ -106,13 +131,14 @@ class StructuredLoader:
         }
         db_type = type_map.get(source_type, "book")
 
+        # RAGX-7: the population the source is written for, from its title
         cursor.execute(
             """
-            INSERT INTO sources (title, author, source_type, url)
-            VALUES (%s, %s, %s, %s)
+            INSERT INTO sources (title, author, source_type, url, population)
+            VALUES (%s, %s, %s, %s, %s)
             RETURNING id
             """,
-            (title, author, db_type, url),
+            (title, author, db_type, url, infer_source_population(title)),
         )
         source_id = cursor.fetchone()[0]
         self.conn.commit()
@@ -203,6 +229,10 @@ class StructuredLoader:
                 f"duration_weeks={duration_weeks}, sessions_per_week={sessions_per_week} "
                 f"(must have duration_weeks>=1 and sessions_per_week 1-14)"
             )
+            return None
+        if not is_weightlifting_program(program.get("program_structure")):
+            logger.warning(f"Skipping program '{program.get('name')}': no snatch, clean or jerk work "
+                           "— not a weightlifting program")
             return None
 
         goal = str(program.get("goal") or "general_strength").strip().lower()

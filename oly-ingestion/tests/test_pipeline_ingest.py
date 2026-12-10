@@ -26,6 +26,7 @@ def _pipeline(sections, *, resumable=None, principle_audit=True, quarantine=True
                                  validate_chunks=True)
     p.max_pages, p.batch, p.classifier_name, p.contextualize = 0, False, "heuristic", False
     p.principle_audit, p.quarantine = principle_audit, quarantine
+    p.flip_pages = frozenset()
     p.structured_loader = MagicMock()
     p.structured_loader.upsert_source.return_value = 810
     p.structured_loader.create_run.return_value = 77
@@ -150,6 +151,26 @@ def test_unresolved_ocr_pages_fail_before_classification_and_keep_stats(tmp_path
     kwargs = p.structured_loader.fail_run.call_args.kwargs
     assert kwargs["error_details"]["result"]["ocr_pages_unresolved"] == [4, 9]
     assert kwargs["error_details"]["result"]["ocr_pages_refused"] == [4]
+
+
+def test_declared_blank_pages_are_recorded_and_do_not_fail_ingest(tmp_path):
+    report = {"pages": 10, "pages_suspect": 2, "pages_unresolved": [], "pages_declared_blank": [3, 7],
+              "pages_refused": [], "verdicts": {3: "disagree (1.00)", 7: "disagree (1.00)"}}
+    p = _pdf_pipeline(["Recovered page text"], report)
+    stats = p.ingest(_pdf_doc(tmp_path))
+    assert stats["ocr_pages_declared_blank"] == [3, 7] and stats["ocr_pages_unresolved"] == []
+    p.structured_loader.complete_run.assert_called_once()
+
+
+def test_blank_pages_cli_type_parses_page_numbers():
+    import argparse
+
+    from pipeline import _page_list
+    assert _page_list("15, 33,50,") == frozenset({15, 33, 50})
+    assert _page_list("40,47-50,83") == frozenset({40, 47, 48, 49, 50, 83})     # --flip-pages ranges
+    for bad in ("15,x", "0,3", "9-4", "0-3"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            _page_list(bad)
 
 
 def test_empty_pdf_extraction_fails_with_vision_hint(tmp_path):
@@ -372,3 +393,17 @@ def test_a_resumed_run_keeps_its_checkpoint_until_it_passes_it(tmp_path):
         p.ingest(_doc(tmp_path))
     done = [c.kwargs["last_processed_page"] for c in p.structured_loader.update_run_progress.call_args_list]
     assert done == [3, 4, 5]
+
+
+def test_flip_pages_join_the_config_snapshot_only_when_used(tmp_path):
+    """OCR-FLIP: --flip-pages changes the page text, so a run resumes only under
+    the same list — but an unused flag leaves the snapshot as older runs wrote it."""
+    p = _pipeline(_sections(1))
+    with patch.object(p, "_quarantine_source", return_value=0), patch("principle_audit.run_audit_pass", return_value={}):
+        p.ingest(_doc(tmp_path))
+    assert "flip_pages" not in p.structured_loader.create_run.call_args.kwargs["config_snapshot"]
+    p = _pipeline(_sections(1))
+    p.flip_pages = frozenset({5, 3})
+    with patch.object(p, "_quarantine_source", return_value=0), patch("principle_audit.run_audit_pass", return_value={}):
+        p.ingest(_doc(tmp_path))
+    assert p.structured_loader.create_run.call_args.kwargs["config_snapshot"]["flip_pages"] == [3, 5]

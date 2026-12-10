@@ -17,7 +17,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from assess import assess, athlete_demographics
-from demographics import age_band, age_from_dob, demographics_line, query_qualifiers
+from demographics import age_band, age_from_dob, athlete_populations, demographics_line
 from models import AthleteContext, ProgramPlan, RetrievalContext, SessionTemplate, WeekTarget
 from principle_matcher import KNOWN_CONDITION_KEYS, build_session_state
 from retrieve import build_session_query
@@ -143,22 +143,24 @@ def test_prompt_without_demographics_is_unchanged():
 
 # ── Session query ────────────────────────────────────────────────────────────
 
-def test_session_query_qualifier_for_female_youth_masters():
-    base = build_session_query(_ctx(), _plan(), _TMPL, _WEEK)
-    fem = build_session_query(_ctx(biological_sex="female", age_band="masters"), _plan(), _TMPL, _WEEK)
-    assert fem == base.replace("intermediate athlete", "intermediate athlete, female athlete, masters athlete")
-    youth = build_session_query(_ctx(age_band="youth"), _plan(), _TMPL, _WEEK)
-    assert "youth athlete" in youth
+def test_athlete_populations_for_female_youth_masters():
+    assert athlete_populations(_ctx(biological_sex="female", age_band="masters")) == ["female", "masters"]
+    assert athlete_populations(_ctx(age_band="youth")) == ["youth"]
+    for demo in ({}, {"biological_sex": "male"}, {"age_band": "senior", "age_years": 30},
+                 {"age_band": "junior", "age_years": 19}):
+        assert athlete_populations(_ctx(**demo)) == [], demo
 
 
-def test_default_senior_male_unknown_queries_unchanged():
+def test_session_query_is_the_same_for_every_population():
+    """RAGX-8: no population qualifier in the session query — population
+    knowledge has its own query and context slot."""
     base = build_session_query(_ctx(), _plan(), _TMPL, _WEEK)
     assert base == ("exercise selection for a snatch session with squat support, "
                     "during the accumulation phase at 70-85% intensity, intermediate athlete")
     for demo in ({"biological_sex": "male"}, {"age_band": "senior", "age_years": 30},
-                 {"age_band": "junior", "age_years": 19}, {"bodyweight_kg": 89.0, "weight_class": "89"}):
+                 {"age_band": "junior", "age_years": 19}, {"bodyweight_kg": 89.0, "weight_class": "89"},
+                 {"biological_sex": "female", "age_band": "masters"}, {"age_band": "youth"}):
         assert build_session_query(_ctx(**demo), _plan(), _TMPL, _WEEK) == base, demo
-    assert query_qualifiers(_ctx(biological_sex="male", age_band="senior")) == []
 
 
 def test_golden_session_queries_still_match_production_builder():

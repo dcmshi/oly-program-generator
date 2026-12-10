@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from loaders.structured_loader import StructuredLoader, _json_safe
+from loaders.structured_loader import StructuredLoader, _json_safe, is_weightlifting_program
 
 
 class Cursor:
@@ -82,11 +82,18 @@ def test_upsert_source_slug_collision_falls_back_to_a_url_hash():
 def test_upsert_source_truncates_and_maps_doc_types():
     cur = Cursor(fetches=[None, (3,)])
     loader_with(cur).upsert_source("x" * 400, "y" * 250, "program")
-    title, author, db_type, url = cur.sql("INSERT INTO sources")[0][1]
+    title, author, db_type, url, population = cur.sql("INSERT INTO sources")[0][1]
+    assert population is None
     assert len(title) == 300 and len(author) == 200 and db_type == "manual" and url is None
     cur = Cursor(fetches=[None, None, (4,)])
     loader_with(cur).upsert_source("T", "A", "unknown-type", url="u" * 600)
-    assert cur.sql("INSERT INTO sources")[0][1][2:] == ("book", "u" * 500)
+    assert cur.sql("INSERT INTO sources")[0][1][2:] == ("book", "u" * 500, None)
+
+
+def test_upsert_source_tags_the_population_its_title_names():
+    cur = Cursor(fetches=[None, (5,)])
+    loader_with(cur).upsert_source("Olympic Weightlifting for Masters: Training at 30, 40, 50 & Beyond", "F", "book")
+    assert cur.sql("INSERT INTO sources")[0][1][4] == "masters"
 
 
 # ── principles ───────────────────────────────────────────────────
@@ -106,7 +113,7 @@ def test_load_principles_counts_real_inserts_and_isolates_bad_rows():
 
 # ── programs ─────────────────────────────────────────────────────
 
-PROGRAM = {"name": "P", "source_id": 2, "duration_weeks": 4, "sessions_per_week": 4, "program_structure": {"weeks": []}}
+PROGRAM = {"name": "P", "source_id": 2, "duration_weeks": 4, "sessions_per_week": 4, "program_structure": {"weeks": [{"week_number": 1, "sessions": [{"day": "Day 1", "exercises": [{"name": "Snatch"}]}]}]}}
 
 
 def test_load_program_coerces_goal_and_level_and_returns_id():
@@ -126,6 +133,31 @@ def test_load_program_duplicate_and_failure_return_none():
     ld.conn.rollback.assert_called_once()
     assert loader_with(Cursor()).load_program({**PROGRAM, "duration_weeks": "x"}) is None   # un-castable
 
+
+
+def _structure(*names):
+    return {"weeks": [{"week_number": 1, "sessions": [{"day": "Day 1",
+                                                       "exercises": [{"name": n} for n in names]}]}]}
+
+
+def test_weightlifting_program_needs_snatch_clean_or_jerk_work():
+    assert is_weightlifting_program(_structure("Back Squat", "Power Clean"))
+    assert is_weightlifting_program(_structure("Snatch Pull", "Front Squat"))
+    assert is_weightlifting_program(_structure("1. P. Sn., Ab. Kn.", "B. Sq."))     # Soviet shorthand
+    assert is_weightlifting_program(_structure("C&J"))
+    # Verkhoshansky's jump / rowing programs and a powerlifting-style taper (2026-12-09)
+    assert not is_weightlifting_program(_structure("Drop jump", "Squat jumps with bar on shoulders"))
+    assert not is_weightlifting_program(_structure("Back Squat", "Bench Press", "Deadlift", "Rack Pull"))
+    assert not is_weightlifting_program(_structure("GPP Exercise 1"))
+    assert not is_weightlifting_program({"weeks": []}) and not is_weightlifting_program(None)
+
+
+def test_load_program_skips_a_program_with_no_olympic_lifts():
+    cur = Cursor(fetches=[(13,)])
+    program = {**PROGRAM, "name": "6.8 Program for High Level Tennis Players",
+               "program_structure": _structure("Warm-up", "Medicine ball throws", "Barbell squats")}
+    assert loader_with(cur).load_program(program) is None
+    assert cur.sql("INSERT INTO program_templates") == []
 
 # ── exercises ────────────────────────────────────────────────────
 

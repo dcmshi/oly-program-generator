@@ -154,6 +154,8 @@ file stays empty until the process exits.
 | `--no-principle-audit` | `pipeline.py`, `ingest_web.py` | Skip the end-of-ingest pass that strips principle numbers the source text never states (PRIN-AUDIT) |
 | `--no-quarantine` | `pipeline.py`, `ingest_web.py` | Skip the Jev junk pass that runs over the new source's chunks at the end of every ingest (per article on the web path) |
 | `--force-vision` | `pipeline.py` | With `--vision`: ignore the PDF's text layer and OCR every page — for old scans whose embedded OCR is one block per line (paragraphs lost) or spaced digits |
+| `--flip-pages N,N-M,…` | `pipeline.py` | OCR-FLIP: 1-based pages scanned upside down (ranges allowed). They render turned 180° before vision OCR, and a cached page listed here is re-OCR'd once. The OCR gate turns a page it reads in reverse word order on its own; list the pages whose lines came back bottom-to-top. Vorobyev: `40,44,47-57,83,118-319` (every `/Rotate 270` page) |
+| `--blank-pages N,N,…` | `pipeline.py` | OCR-QA: 1-based pages checked by eye that carry no text (photo plates, chapter-opener photos, a back cover). Every view reads them as blank, which otherwise fails the run as unresolved. A listed page that produced text still fails it; excused pages are recorded as `ocr_pages_declared_blank` |
 | `--no-ocr-cache` | `pipeline.py` | Ignore `sources/.ocr_cache/` and transcribe every page again; by default vision-OCR text is cached per file hash + model, so a re-ingest of an unchanged scanned PDF costs no OCR (ING-M5) |
 | `--classifier jev` | `pipeline.py` | Routes sections with one calibrated Jev `Choice` each instead of heuristics + LLM fallback (JEV-1c; beat the heuristic 13:4 on adjudicated disagreements); needs `TYPESAFE_API_KEY`, ~$0.002 per book |
 | `--judge jev` | `relabel_chunk_types.py` | Labels through TypeSafe's Jev instead of the light model: one calibrated `Choice` per passage, ~185 ms and ~$0.19 for the corpus; needs `TYPESAFE_API_KEY`. Re-freeze the golden set / baseline after applying it (labels feed the chunk-type preference boost) |
@@ -187,6 +189,18 @@ no re-embedding and no API cost:
 PYTHONUTF8=1 uv run python retag_chunks.py               # all chunks
 PYTHONUTF8=1 uv run python retag_chunks.py --source-id 499
 PYTHONUTF8=1 uv run python retag_chunks.py --dry-run     # preview only
+```
+
+### Tagging source populations
+
+`sources.population` (female / youth / masters) is set from the title when a
+source is inserted (`source_profiles.infer_source_population`). After changing
+those patterns, or after a restore from a dump older than migration 0025,
+re-tag the stored rows (RAGX-7; free, no re-embedding):
+
+```bash
+PYTHONUTF8=1 uv run python tag_source_population.py          # dry run: list the changes
+PYTHONUTF8=1 uv run python tag_source_population.py --apply
 ```
 
 ---
@@ -373,6 +387,7 @@ oly-program-generator/
 │   ├── web_fetch.py                 # Polite fetching for every web path: robots.txt, spacing, page cache (WEB-POLITE)
 │   ├── kobo_import.py               # Kobo .acsm → DRM-free EPUB via Calibre (docs/KOBO-IMPORT.md)
 │   ├── retag_chunks.py              # Re-tag stored chunks after KEYWORD_TO_TOPIC changes
+│   ├── tag_source_population.py     # Backfill sources.population from titles (RAGX-7)
 │   ├── relabel_chunk_types.py       # Re-label chunk_type with the light model or Jev
 │   ├── reembed.py                   # Re-embed chunks under a new embedding model (RAG-M8 / EMBED-1)
 │   ├── normalize_rep_notation.py    # Rewrite Roman's fraction-notation sets in stored chunks + re-embed (DOG-2r)

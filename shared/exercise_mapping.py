@@ -120,6 +120,19 @@ def infer_movement_family(exercise_name) -> str | None:
     return None
 
 
+OLYMPIC_LIFT_FAMILIES: frozenset[str] = frozenset({"snatch", "clean", "jerk"})
+# Soviet-translation shorthand ("P. Sn.", "Cl. pu.", "C&J") that the substring
+# patterns above don't match.
+_OLYMPIC_LIFT_ABBREV = re.compile(r"\b(sn|cl|je)\.|\bc\s*&\s*j\b", re.I)
+
+
+def is_olympic_lift_work(exercise_name) -> bool:
+    """True when an exercise name is snatch, clean or jerk work: the lift, a
+    variant, a pull or a complex, by name or by its translated abbreviation."""
+    name = exercise_name or ""
+    return infer_movement_family(name) in OLYMPIC_LIFT_FAMILIES or bool(_OLYMPIC_LIFT_ABBREV.search(name))
+
+
 def needs_blocks(exercise_name) -> bool:
     """True for a lift from blocks ("Block Snatch (knee)", "Power Snatch from
     Blocks (knee)"). `retrieve` drops these for an athlete whose equipment has

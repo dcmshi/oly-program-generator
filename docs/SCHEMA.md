@@ -1,6 +1,6 @@
 # Database Schema Documentation
 
-Postgres 16 + pgvector. **24 tables** (plus Alembic's own `alembic_version`), all created by the Alembic chain in `oly-agent/migrations/versions/` — head `0024_coach_labels` (0018 moves the `knowledge_chunks.embedding_model` default to `text-embedding-3-large`; 0019 dedupes `exercise_complexes`, adds `UNIQUE(name)`, `movement_family`, `complexity_level` and seeds 9 complexes; 0020 adds `macrocycles` and `generated_programs.macrocycle_id` / `macrocycle_block_index`; 0021 adds `coach_athletes`; 0022 adds `athletes.olympic_lifting_experience`; 0023 seeds 24 accessory exercises — presses, upper back, hinge, single-leg, core, carries; 0024 adds `coach_labels`).
+Postgres 16 + pgvector. **24 tables** (plus Alembic's own `alembic_version`), all created by the Alembic chain in `oly-agent/migrations/versions/` — head `0025_source_population` (0018 moves the `knowledge_chunks.embedding_model` default to `text-embedding-3-large`; 0019 dedupes `exercise_complexes`, adds `UNIQUE(name)`, `movement_family`, `complexity_level` and seeds 9 complexes; 0020 adds `macrocycles` and `generated_programs.macrocycle_id` / `macrocycle_block_index`; 0021 adds `coach_athletes`; 0022 adds `athletes.olympic_lifting_experience`; 0023 seeds 24 accessory exercises — presses, upper back, hinge, single-leg, core, carries; 0024 adds `coach_labels`; 0025 adds `sources.population` — female / youth / masters / NULL, the population a source is written for, RAGX-7).
 
 **The Alembic migrations are the source of truth.** This page summarises them; where it and a migration disagree, the migration wins (`cd oly-agent && uv run alembic history`). The pre-Alembic `schema.sql` files were deleted on 2026-11-06 (CLEAN-10); `0000_ingestion_schema` holds what the ingestion one created.
 
@@ -27,6 +27,7 @@ erDiagram
         varchar author
         source_type source_type
         int credibility_score
+        text population
         timestamp created_at
     }
 
@@ -177,7 +178,7 @@ erDiagram
 
 | Table | Rows | Description |
 |-------|------|-------------|
-| `sources` | 732 | Source books, papers and web articles (one row per article). Seed: 6 canonical texts. |
+| `sources` | 732 | Source books, papers and web articles (one row per article). Seed: 6 canonical texts. `population` (0025) marks a source written for female / youth / masters athletes: a session search penalises it for an athlete outside that population (RAGX-7). Set from the title at insert; `tag_source_population.py --apply` backfills. |
 | `prilepin_chart` | 4 | Prilepin's intensity zones (55–65, 70–80, 80–90, 90–100%; seed data). The runtime source of truth is `shared/prilepin.py`'s in-memory table, which additionally covers the 65–70 transition band — nothing reads this table at runtime. |
 | `exercises` | 70+ | Full exercise taxonomy: competition lifts, variants, pulls, strength, accessory, plyometrics. Self-referencing hierarchy via `parent_exercise_id`. 45 rows from the 0000 seed; 27 coach-block variants (deficit / block / extension / pull-to-hip lifts, jumps, rows, split squats …) from migration 0014 (DOG-1f). Rows the structured loader adds from books are filtered by `pipeline._parse_exercise` (no all-caps or bare-movement chapter headings). |
 | `exercise_substitutions` | 10+ | Injury/equipment/fatigue substitution pairs with context. |

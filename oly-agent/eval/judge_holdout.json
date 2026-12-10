@@ -1,0 +1,1839 @@
+{
+ "meta": {
+  "adjudicator": "anthropic/claude-opus-5.5",
+  "rubric": "v2",
+  "prompt_sha": "971ba1c871bf",
+  "excerpt": "focused",
+  "seed": 6,
+  "cost_usd": 0.8488,
+  "note": "EVAL-6 hold-out: fresh pairs (none from the September truth set), graded once by the adjudicator; never tune a judge on them"
+ },
+ "queries": {
+  "deload:accumulation:d3:snatch": "exercise selection for a snatch session with pull, accessory support, during the accumulation phase at 65-75% intensity, intermediate athlete, deload week",
+  "fault:jumping_backward": "correcting jumping backward in weightlifting, intermediate athlete",
+  "legacy:04": "When should a beginner transition from learning technique to structured programming?",
+  "level:accumulation:d1:snatch:advanced": "exercise selection for a snatch session with squat support, during the accumulation phase at 70-80% intensity, advanced athlete",
+  "limiter:overhead_limited": "overhead strength development for intermediate athlete weightlifter",
+  "population:accumulation:d4:clean:female": "exercise selection for a clean session with jerk, squat support, during the accumulation phase at 70-80% intensity, intermediate athlete, female athlete",
+  "session:accumulation:d3:snatch": "exercise selection for a snatch session with pull, accessory support, during the accumulation phase at 70-80% intensity, intermediate athlete",
+  "deload:accumulation:d1:snatch": "exercise selection for a snatch session with squat support, during the accumulation phase at 65-75% intensity, intermediate athlete, deload week",
+  "fault:dip_forward": "correcting dip forward in weightlifting, intermediate athlete",
+  "legacy:20": "How do I use RPE to autoregulate training intensity from session to session?",
+  "level:accumulation:d3:snatch:beginner": "exercise selection for a snatch session with pull, accessory support, during the accumulation phase at 60-75% intensity, beginner athlete",
+  "limiter:jerk_limited": "jerk strength development for intermediate athlete weightlifter",
+  "population:accumulation:d3:snatch:masters": "exercise selection for a snatch session with pull, accessory support, during the accumulation phase at 70-80% intensity, intermediate athlete, masters athlete",
+  "session:intensification:d4:clean": "exercise selection for a clean session with jerk, squat support, during the intensification phase at 75-85% intensity, intermediate athlete",
+  "deload:accumulation:d2:clean": "exercise selection for a clean session with jerk, pull support, during the accumulation phase at 65-75% intensity, intermediate athlete, deload week",
+  "fault:soft_receiving_position": "correcting soft receiving position in weightlifting, intermediate athlete",
+  "legacy:09": "How should an athlete select opening attempts and second attempts at a competition?",
+  "level:accumulation:d4:clean:advanced": "exercise selection for a clean session with jerk, squat support, during the accumulation phase at 70-80% intensity, advanced athlete",
+  "limiter:positional_strength": "positional strength strength development for intermediate athlete weightlifter",
+  "population:accumulation:d1:snatch:youth": "exercise selection for a snatch session with squat support, during the accumulation phase at 70-80% intensity, intermediate athlete, youth athlete"
+ },
+ "pairs": {
+  "deload:accumulation:d3:snatch": {
+   "4672": {
+    "rationale": "Block snatch pulls/high-pulls explicitly suggested to reduce load for recovery, fitting a deload snatch pull session.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4689": {
+    "rationale": "Snatch variant exercises (segment, slow pull snatch, snatch balance) with some rep guidance; usable snatch exercise selection.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4690": {
+    "rationale": "Snatch balance placement and snatch bench pull at 90-120%, heavier than a deload context suits.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "4695": {
+    "rationale": "Snatch high-pull prescription of 2-5 reps at 70-85%, matching the intensity range.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4700": {
+    "rationale": "Snatch pull and snatch press prescriptions, concrete pull and accessory guidance.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4701": {
+    "rationale": "Snatch pull-down description with cautions, little prescription.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "5171": {
+    "rationale": "Exercise ordering principles for a session starting with snatch, plus basing intensities on the snatch.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "7802": {
+    "rationale": "Fragment of a weekly program, mostly clean and squat work with no context for snatch pulls.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 1
+   },
+   "10450": {
+    "rationale": "Abbreviated program log with snatch pulls at 80-110%, hard to interpret and heavy for a deload.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "11514": {
+    "rationale": "Pulling derivative selection by periodization phase, as research background.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   }
+  },
+  "fault:jumping_backward": {
+   "4404": {
+    "rationale": "Discusses jumping forward and notes moderate backward jump can be acceptable; mostly about forward jump and grip, little on correcting backward jump.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "4540": {
+    "rationale": "Jerk faults (pushing bar forward, short split); different lift and fault.",
+    "topic": 0,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 0
+   },
+   "7382": {
+    "rationale": "Early jump and forward displacement causes; neighbouring fault in pull, some cues.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "7383": {
+    "rationale": "Drills for early jump (partials, flat-footed pulls, complexes); neighbouring fault, not backward jump.",
+    "topic": 1,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "7460": {
+    "rationale": "Corrective exercises for jumping forward/receiving position; opposite fault.",
+    "topic": 1,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "13711": {
+    "rationale": "Barrier corrections for jumping forward in snatch; opposite fault.",
+    "topic": 1,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 0
+   },
+   "13713": {
+    "rationale": "Forward-jump corrections, warns against excessive backward weight shift; related but not correcting backward jump.",
+    "topic": 1,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "13719": {
+    "rationale": "Directly addresses jumping backward: when it's an error, distinguishing from feet-only movement, cause being balance too far back in pull; exercises truncated.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   }
+  },
+  "legacy:04": {
+   "4281": {
+    "rationale": "Discusses teaching textbook technique early but not when to move to structured programming.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "4286": {
+    "rationale": "Directly addresses how long learning takes and what follows, e.g., moving into training cycles with loading vs. prolonged light work, hang-only phases.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "5855": {
+    "rationale": "Covers learning sequence and transition to a refining/overlearning stage after faults corrected; fragmented but relevant.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "6143": {
+    "rationale": "Gives concrete beginner loading (6x3-4 at 40-50%, adding exercises over weeks) and progress expectations, bridging learning to training.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "6417": {
+    "rationale": "Motor learning and rep selection for learning technique, not the transition timing.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "7692": {
+    "rationale": "Recommends beginners follow standard programming with basic lifts 3-4x/week and later individualize.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "7796": {
+    "rationale": "Describes stages: after basic learning weight increases, then training exercises dominate once proficiency reached.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "8073": {
+    "rationale": "Defines technique stages with criterion of handling 80%+ with sound technique before mastery stage training.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "10912": {
+    "rationale": "Beginner session structure: 3-5 sessions/week, 2-4 exercises, positions, full lifts and squats.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "13852": {
+    "rationale": "Beginner learning principles (accuracy before speed, fundamentals) without transition criteria.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 0
+   }
+  },
+  "level:accumulation:d1:snatch:advanced": {
+   "4669": {
+    "rationale": "Describes 2/3-position snatch variations and purpose, with little concrete prescription.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "4684": {
+    "rationale": "Muscle snatch and overhead squat selection, placement, and 1-3 rep sets; this is concrete snatch-session exercise guidance.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "4685": {
+    "rationale": "Power snatch and power snatch into overhead squat programming at 1-3 reps, with complex suggestions.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4687": {
+    "rationale": "Push jerk in snatch, a receiving-position exercise, with notes on placement relative to pulls and squats.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "4689": {
+    "rationale": "Segment power snatch at 1-3 reps and 70-100%, plus snatch balance; these are concrete snatch exercise options.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4700": {
+    "rationale": "Snatch press and snatch pull, with rep ranges and placement before squats.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "7790": {
+    "rationale": "Sample sessions combining snatch, pulls, and squats with sets x reps, plus exercise selection reasoning.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "7802": {
+    "rationale": "A program fragment with some snatch and squat percentages, but it is mixed with clean work and is not focused on the snatch.",
+    "topic": 1,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "12824": {
+    "rationale": "Snatch exercise selection by percentage of volume per qualification level and period; this is principle-level guidance.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 0
+   },
+   "12844": {
+    "rationale": "Mainly clean and jerk combination exercises, a different lift.",
+    "topic": 0,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 1
+   }
+  },
+  "limiter:overhead_limited": {
+   "7292": {
+    "rationale": "Position-specific strength principle, mostly about pulls/squats, barely touches overhead.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 0
+   },
+   "7423": {
+    "rationale": "Lists overhead strengthening lifts, holds, and upper back work for overhead position.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "10896": {
+    "rationale": "Recommends split-position press, Sotts press, dumbbell pressing, snatch grip push press for overhead strength.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "10913": {
+    "rationale": "General strength development philosophy for weightlifters, not overhead-specific.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "11279": {
+    "rationale": "Argues against excessive upper-body strength; background without prescriptions.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "13504": {
+    "rationale": "Mostly high pull content; brief overhead support principle.",
+    "topic": 1,
+    "actionable": 0,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 0
+   },
+   "13738": {
+    "rationale": "Overhead structure and holding lifts overhead to build overhead strength and stability.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "13739": {
+    "rationale": "Concrete overhead strengthening methods: holds, adding OHS/snatch balance, presses, carries.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "13835": {
+    "rationale": "Strength-endurance phase programming of derivatives, not overhead strength.",
+    "topic": 0,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 0
+   },
+   "13838": {
+    "rationale": "General strength phase programming mentioning overhead pressing derivatives only in passing.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   }
+  },
+  "population:accumulation:d4:clean:female": {
+   "4712": {
+    "rationale": "Clean variation exercises (block power clean, bench pull) with rep guidance; clean pull prescriptions above the session range but useful selection options.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4738": {
+    "rationale": "Muscle clean, power clean, power clean into front squat with rep prescriptions \u2014 clean exercise selection.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "4742": {
+    "rationale": "Slow pull clean at 70-80% and split clean for jerk footwork \u2014 concrete clean variants fitting the intensity range.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4752": {
+    "rationale": "Pause jerk and power jerk with sets and percentages from 70% and ordering relative to clean variants \u2014 jerk component of the session.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4764": {
+    "rationale": "Front squat and clean-grip overhead squat purpose and programming, including lighter squat days in preparation \u2014 the squat support for the session.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 0
+   },
+   "8848": {
+    "rationale": "Squat to clean and jerk ratios and squat volume share; background without session prescriptions.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "12844": {
+    "rationale": "Session structure with a clean + front squat + jerk complex at 45-75% and jerk placement \u2014 concrete for this session.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "12859": {
+    "rationale": "Back accessory loads (good mornings, hyperextensions) and a note on jumping; peripheral to clean selection.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 0
+   },
+   "13834": {
+    "rationale": "Clean pulls in cluster sets for a strength-endurance phase, written for S&C athletes; related but not weightlifting-specific.",
+    "topic": 1,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "13835": {
+    "rationale": "Strength-endurance pulling derivatives for S&C athletes, noting full lifts are rarely used; partial relevance.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   }
+  },
+  "session:accumulation:d3:snatch": {
+   "4672": {
+    "rationale": "Block snatch high-pull/pull purpose and programming as reduced-load pull variations; relevant snatch pull selection with modest specifics.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "4697": {
+    "rationale": "Snatch long pull as primer or accessory with 3-5 reps per set; concrete snatch supporting-exercise guidance.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "4703": {
+    "rationale": "Describes snatch pull on riser variations, snatch push press and segment deadlift; exercise options for a snatch session but few prescriptions.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "4705": {
+    "rationale": "Snatch segment pull 2-5 reps with pauses at 70-110%, plus the snatch shrug as a lower-load pull option; concrete prescriptions.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "5171": {
+    "rationale": "Covers exercise ordering in a workout and basing snatch-related intensities on the snatch, but has no specific prescriptions.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "10901": {
+    "rationale": "Lists snatch accessory and pull exercises (competition pull, paused pulls, snatch-grip RDL) with their purposes; useful exercise selection.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "12844": {
+    "rationale": "Workout-ordering advice whose prescriptions are mostly for the jerk and power clean, a different lift.",
+    "topic": 0,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 1
+   },
+   "12847": {
+    "rationale": "Gives Soviet guidance on snatch pull intensity (90-95%) and suggests substituting power snatches for pulls; relevant pull loading.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "13834": {
+    "rationale": "Strength-endurance phase use of pulling derivatives, framed for S&C athletes, with clean pull prescriptions only.",
+    "topic": 1,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "13835": {
+    "rationale": "Strength-endurance rationale for choosing pulling derivatives; principles only, no specific prescriptions.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   }
+  },
+  "deload:accumulation:d1:snatch": {
+   "4684": {
+    "rationale": "Describes muscle snatch, overhead squat programming (1-3 reps, placement before squats), power snatch \u2014 concrete snatch-session exercise selection with squat support.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4687": {
+    "rationale": "Push jerk in snatch: a snatch overhead/squat accessory with placement guidance, but no loading specifics.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "4764": {
+    "rationale": "Clean-grip overhead squat and front squat descriptions; tangentially relevant squat support, mostly clean/jerk oriented.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 0
+   },
+   "5171": {
+    "rationale": "General session ordering principles with squats, no snatch-specific prescriptions for this context.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "7790": {
+    "rationale": "Example weekly program with snatch, pulls, squats with sets x reps and exercise pruning; concrete snatch+squat selection though not deload-specific.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "10901": {
+    "rationale": "Lists snatch accessory exercises (push press+OHS, pulls, recoveries) without loading prescriptions.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "12830": {
+    "rationale": "Soviet guidance on snatch lift counts, starting percentages and frequency; snatch programming background.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "12831": {
+    "rationale": "Concrete snatch and power snatch schemes at 55-80% with overhead squats added, fits 65-75% range.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "12833": {
+    "rationale": "Snatch schemes largely at maximal intensities, contradicting deload, with some moderate examples.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "13835": {
+    "rationale": "S&C strength-endurance phase advice on pulling derivatives for athletes, not weightlifting session specifics.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 1
+   }
+  },
+  "fault:dip_forward": {
+   "4509": {
+    "rationale": "Covers jumping forward and first-pull weight shift in the snatch, not the jerk dip; a different lift phase.",
+    "topic": 0,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 1
+   },
+   "5080": {
+    "rationale": "Covers forward lean in the squat, a different subject from the jerk dip.",
+    "topic": 0,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 1
+   },
+   "7199": {
+    "rationale": "Covers squat forward tipping caused by leg strength, not the jerk dip.",
+    "topic": 0,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 1
+   },
+   "7314": {
+    "rationale": "Directly addresses forward shift in the jerk dip, with cues on dip initiation and complexes (push press + split jerk, power jerk + split jerk).",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "7483": {
+    "rationale": "Covers dip-phase faults, including lunging forward onto the toes, and gives the dip-pause push press as a fix, though its main focus is elbow drop.",
+    "topic": 1,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "7350": {
+    "rationale": "Covers pull posture and leg strength, not the jerk dip.",
+    "topic": 0,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 0
+   },
+   "12815": {
+    "rationale": "Covers barbell trajectory feedback training for the pull, not the dip.",
+    "topic": 0,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 1
+   },
+   "13711": {
+    "rationale": "Gives barriers for jumping forward in the snatch, which is a different lift.",
+    "topic": 0,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 1
+   },
+   "13713": {
+    "rationale": "Gives over-correction cues for jumping forward in the snatch, not the jerk dip.",
+    "topic": 0,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 2
+   }
+  },
+  "legacy:20": {
+   "3840": {
+    "rationale": "Hypertrophy time-saving strategies, not RPE autoregulation.",
+    "topic": 0,
+    "actionable": 1,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 0
+   },
+   "10608": {
+    "rationale": "APRE autoregulation with concrete load increments based on plus-set reps; related autoregulation method, mentions RPE/RIR.",
+    "topic": 1,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "10617": {
+    "rationale": "Introduces autoregulation and readiness factors conceptually, no specific RPE method.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "10619": {
+    "rationale": "RPE history and anchoring; background on accurate RPE use, little application.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "10629": {
+    "rationale": "Background on RIR accuracy and history of effort quantification, no prescriptive method.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "11531": {
+    "rationale": "Fragmented discussion of load adjustment methods, little RPE specifics.",
+    "topic": 1,
+    "actionable": 0,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "11544": {
+    "rationale": "Fragmented mention of RPE/RIR for daily readiness adjustment, no specifics.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "13239": {
+    "rationale": "Explains RPE scales and session RPE use for prescribing and adjusting intensity; principled but limited specifics.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "14115": {
+    "rationale": "Equipment use (sleeves, straps), unrelated.",
+    "topic": 0,
+    "actionable": 1,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 0
+   },
+   "14284": {
+    "rationale": "Weightlifting text on using 1-10 RPE to inform loading decisions session to session and weekly; relevant principles.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   }
+  },
+  "level:accumulation:d3:snatch:beginner": {
+   "4672": {
+    "rationale": "Describes block snatch high-pull and block pull purposes and substitution reasons, but gives no sets, reps or loads.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "4677": {
+    "rationale": "Floating snatch pull with a prescription of 2-5 reps at 80-110% of best snatch; a concrete pull option for the session.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4684": {
+    "rationale": "Muscle snatch programming (3-5 reps, as primer or accessory) and the power snatch as a beginner learning progression; fits a beginner snatch session.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4689": {
+    "rationale": "Segment power snatch and slow pull snatch as technique exercises with a rep prescription; useful for a beginner session.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4690": {
+    "rationale": "Snatch balance placement and snatch bench pull prescription (90-120%); a rare pull variation of limited fit for a beginner.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "4695": {
+    "rationale": "Snatch high-pull at 2-5 reps of 70-85%, with riser use early in a cycle; directly applicable.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4703": {
+    "rationale": "Variations of the snatch pull on riser and the snatch push press as accessory work, with technique notes but no loading.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "12833": {
+    "rationale": "Example snatch workouts with % loads and guidance on ordering pulls and power snatches, though mostly heavy and fragmented.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 0
+   },
+   "13834": {
+    "rationale": "Pulling derivatives in a strength-endurance phase for less-experienced athletes, but the prescriptions are for clean pulls and aimed at strength and conditioning.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "13836": {
+    "rationale": "General pulling-derivative discussion for strength-endurance and strength-speed phases, aimed at other sports.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 1
+   }
+  },
+  "limiter:jerk_limited": {
+   "4592": {
+    "rationale": "Shoulder prehab, hip activation, grip work; tangential to jerk strength.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 0
+   },
+   "4744": {
+    "rationale": "Jerk exercises (drop to split, front squat-jerk) with loads and reps for strengthening jerk.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "11272": {
+    "rationale": "Discusses assistance exercise selection for jerk, warning against push press, favoring push jerk.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "11274": {
+    "rationale": "Argues jerk development via leg explosive strength rather than pressing; principles only.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "11275": {
+    "rationale": "Same principle: develop leg reactive strength for jerk; no specifics.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "13835": {
+    "rationale": "General S&C weightlifting derivatives in strength-endurance phase, not jerk.",
+    "topic": 0,
+    "actionable": 1,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 0
+   },
+   "13838": {
+    "rationale": "General S&C phase guidance for derivatives, not jerk-specific.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 1
+   },
+   "7766": {
+    "rationale": "Grip strength for snatch; different subject.",
+    "topic": 0,
+    "actionable": 2,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 0
+   },
+   "14038": {
+    "rationale": "Beginner jerk learning progression and rack cues, not strength development.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "14212": {
+    "rationale": "Lists accessory exercises supporting the jerk (deltoid raises, triceps extensions) with rationale.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   }
+  },
+  "population:accumulation:d3:snatch:masters": {
+   "4672": {
+    "rationale": "Block snatch pull/high-pull purpose and use for reduced load; relevant pull options, useful for masters recovery, limited prescriptions.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4684": {
+    "rationale": "Muscle snatch, overhead squat, power snatch usage with reps as primer or accessory; concrete snatch support exercise selection.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4702": {
+    "rationale": "Snatch pull-down and riser snatch pull with 2-5 reps at 80-110%; concrete pull prescriptions.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "10901": {
+    "rationale": "Lists snatch accessory and pull variants (competition pull, paused pull, tempo RDL) with purposes; concrete exercise selection.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "11514": {
+    "rationale": "Pulling derivatives selection by phase, strength-endurance phase includes snatch pull; principles applicable to accumulation.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "12830": {
+    "rationale": "Soviet snatch planning, notes older athletes should do fewer 70%+ lifts, lift counts; relevant to masters context.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "12833": {
+    "rationale": "Sample snatch workouts with pulls before snatch and percentages; mostly heavy but concrete structure.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "12848": {
+    "rationale": "Snatch pull intensity distribution and reps in preparatory period, reduced heavy pulls for older athletes.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "13836": {
+    "rationale": "Pulling derivatives for strength-endurance phase, suggests removing first pull; general, partly sport-generic.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "14048": {
+    "rationale": "Lists categories of assistance exercises including snatch pulls and variants without prescriptions.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 0
+   }
+  },
+  "session:intensification:d4:clean": {
+   "4664": {
+    "rationale": "Weekly program with clean session (clean 8x1, clean pull 5x3, back squat) and jerk/front squat days; concrete exercise selection usable for a clean+jerk+squat session.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4712": {
+    "rationale": "Clean variation descriptions with programming (block power clean for lighter days, pulls 90-120%); concrete clean supporting exercise selection.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4738": {
+    "rationale": "Muscle clean, power clean, power clean into front squat with rep guidance; clean exercise selection options.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4744": {
+    "rationale": "Jerk exercises including front squat-jerk with ordering notes; jerk supporting exercises relevant to the session.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "4745": {
+    "rationale": "Front squat-push press purpose and placement in session relative to clean/jerk and squats; useful selection/ordering guidance.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4748": {
+    "rationale": "Jerk dip squat with 80-110% loading and clean+jerk complexes; concrete jerk support work.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4764": {
+    "rationale": "Front squat purpose for clean and jerk, loading options; clean-grip OHS reps; relevant squat support selection.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 0
+   },
+   "10859": {
+    "rationale": "Opinion on squat training for weightlifters favoring front squat and good positions; principles without prescriptions.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "13834": {
+    "rationale": "Clean pulls in strength-endurance phase for general S&C, conflicting phase and not weightlifting-specific.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 1
+   },
+   "13835": {
+    "rationale": "Strength-endurance phase derivative selection research for S&C; different phase context.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 1
+   }
+  },
+  "deload:accumulation:d2:clean": {
+   "4712": {
+    "rationale": "Clean pull variants with programming at 90-120%, too heavy for a deload at 65-75% but relevant pull support.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "4717": {
+    "rationale": "Clean high-pull programming at 70-85%, fits pull support at moderate intensity.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4718": {
+    "rationale": "Riser clean high-pull at 70-85% plus clean-jerk hybrid exercise; useful clean/jerk/pull selection.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4742": {
+    "rationale": "Clean variations (slow pull, split clean for jerk footwork, stage clean) as exercise selection options without loads.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "4764": {
+    "rationale": "Chin-ups and clean-grip overhead squat accessories; tangential to the clean session.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 0
+   },
+   "10538": {
+    "rationale": "Sample clean and jerk session at 70-80% with power clean and squat, a concrete moderate-intensity example.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "12841": {
+    "rationale": "Jerk exercise volume guidance per workout, with a headerless table fragment.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "12842": {
+    "rationale": "Clean and jerk lift counts and rep guidance per workout; relevant programming, partly about heavy loads.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "12845": {
+    "rationale": "Clean+front squat+jerk complex at 45-75% and clean pull volume guidance, matching the intensity range.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "13835": {
+    "rationale": "Pulling derivatives for strength-endurance phase with moderate loads; relevant background for accumulation pull support.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   }
+  },
+  "fault:soft_receiving_position": {
+   "3903": {
+    "rationale": "General mobility archetype discussion, no receiving-position correction specifics.",
+    "topic": 0,
+    "actionable": 0,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 0
+   },
+   "4453": {
+    "rationale": "Explains trunk collapse in receiving position with pressurization and rack cues; relevant principles with some cues.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "4509": {
+    "rationale": "About balance/bar path corrections in the pull, a different phase.",
+    "topic": 0,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 1
+   },
+   "4533": {
+    "rationale": "Lists exercises and corrections for receiving posture and rack position in the clean.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4536": {
+    "rationale": "Covers trunk collapse and receiving too low in the clean, with pointers but limited specifics.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "7346": {
+    "rationale": "Concrete advice for building a stable deep receiving position via squat strength and paused overhead squats.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "7425": {
+    "rationale": "Concrete drills (overhead squats, snatch balances, pauses in the bottom) for gaining confidence and solidity in the receiving position.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "10884": {
+    "rationale": "Jerk split receiving issue with drills; neighbouring application.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "13713": {
+    "rationale": "Pull balance and first-pull faults, a different phase.",
+    "topic": 0,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 1
+   },
+   "13737": {
+    "rationale": "Paused snatch receptions and overhead squat variations to stabilize the receiving position.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   }
+  },
+  "legacy:09": {
+   "4834": {
+    "rationale": "Discusses strategy balance, declaring openers slightly low, and attempt changes; moderately concrete on opener selection.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "7913": {
+    "rationale": "Introduces choosing openers via testing maxes before the meet, but excerpt cuts off before giving specific selection rules.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "7940": {
+    "rationale": "Explains competition process and declaring openers but focuses on warm-up timing rather than how to select attempts.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "13570": {
+    "rationale": "Gives second attempt 90-95% likely and coach selects first two attempts; concrete guidance.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "13571": {
+    "rationale": "Gives attempt success probabilities, coach selecting first two, 4 of 6 target; actionable attempt strategy.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "14259": {
+    "rationale": "Factors for attempt selection including lowering first attempt for psychology and beginners choosing safe attempts.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "14260": {
+    "rationale": "Directly covers first and second attempt selection: conservative opener, repeat after miss, second \u226580% success.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "14261": {
+    "rationale": "Mostly third attempt increments and strategy table, with note to change only second/third attempts; partially relevant.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "14262": {
+    "rationale": "Flexibility in changing second/third attempts and max 5kg jumps; some concrete guidance.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   }
+  },
+  "level:accumulation:d4:clean:advanced": {
+   "4712": {
+    "rationale": "Clean variations (block power clean, bench pull) with programming; clean pulls at 90-120% relevant supporting work for clean session.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "4742": {
+    "rationale": "Slow pull clean at 70-80% and split clean for jerk footwork, clean variation selection guidance.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "4745": {
+    "rationale": "Front squat-jerk and front squat-push press hybrids with placement guidance, linking squat and jerk support.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4752": {
+    "rationale": "Pause jerk and power jerk with sets/reps at 70%-max and ordering, jerk supporting work.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "4764": {
+    "rationale": "Front squat purpose for clean and jerk with moderate loading in preparation mesocycles; clean-grip OHS.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 0
+   },
+   "12837": {
+    "rationale": "Volume distribution of clean and jerk exercises in preparatory period by qualification; background percentages, limited session specifics.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "12844": {
+    "rationale": "Concrete clean+front squat+jerk complex at 45-75% and session ordering advice.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "12845": {
+    "rationale": "Complex and push press prescriptions at 50-75%, plus clean pull volume for MS in preparatory period.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "12859": {
+    "rationale": "Back accessory exercise loads relative to C&J; peripheral to clean/jerk/squat selection.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "12889": {
+    "rationale": "Diagnosing C&J limiters to adjust jerk, squat, and pull exercise proportions; useful for selection.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   }
+  },
+  "limiter:positional_strength": {
+   "4770": {
+    "rationale": "Split squat as positional strength for the split jerk receiving position, with loading percentage; concrete positional strength exercise.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "5867": {
+    "rationale": "Rep schemes for technique practice, not positional strength development.",
+    "topic": 1,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "5891": {
+    "rationale": "Beginner strength and flexibility background, no positional strength prescriptions.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "6145": {
+    "rationale": "Converting strength athletes to weightlifting, modifying squats; tangential.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "10897": {
+    "rationale": "Overhead strengthening exercises (Sotts press, snatch grip push press) for overhead positional stability.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "10912": {
+    "rationale": "Progression of technique and strength with positional part-whole approach, mostly general.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "13836": {
+    "rationale": "Pulling derivatives loads for positional strength, but framed for sports performance athletes.",
+    "topic": 1,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "13838": {
+    "rationale": "Strength phase load principles for sports athletes, not positional strength.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "13841": {
+    "rationale": "Lift phase definitions and complexity progression; background only.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "14210": {
+    "rationale": "Principles for addressing weak areas and proportional assistance development; no specifics.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   }
+  },
+  "population:accumulation:d1:snatch:youth": {
+   "4674": {
+    "rationale": "Dip snatch and drop snatch descriptions with sets 1-5 at 70-100%, usable snatch exercise selection.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4684": {
+    "rationale": "Muscle snatch, overhead squat (1-3 reps, placement before squats) and power snatch selection guidance for snatch sessions.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "4700": {
+    "rationale": "Snatch press and snatch pull programming and placement before squats; concrete snatch supporting work.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 1
+   },
+   "7790": {
+    "rationale": "Sample program with snatch, pulls, and squats sets/reps, applicable to snatch-with-squat sessions though not phase-specific.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "10861": {
+    "rationale": "Squat-only specialization cycle, Smolov-like, not snatch session selection and heavy for youth accumulation.",
+    "topic": 1,
+    "actionable": 2,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 2
+   },
+   "12401": {
+    "rationale": "Research on back squat correlation with snatch; background supporting squat inclusion, no prescriptions.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 1,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "12824": {
+    "rationale": "Snatch exercise proportions in preparatory period by qualification; somewhat actionable on selection.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 0
+   },
+   "12829": {
+    "rationale": "Snatch intensity distribution at 70-80%, notes younger athletes cope with higher intensity; background.",
+    "topic": 2,
+    "actionable": 1,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 1,
+    "golden_v1": 1
+   },
+   "12831": {
+    "rationale": "Concrete snatch and power snatch loading at 70-80% with overhead squats added, for beginners/low-class athletes.",
+    "topic": 2,
+    "actionable": 2,
+    "context_fit": 2,
+    "standalone": 1,
+    "grade": 2,
+    "golden_v1": 2
+   },
+   "13835": {
+    "rationale": "Sports S&C strength-endurance phase use of pulling derivatives, not weightlifter snatch sessions.",
+    "topic": 1,
+    "actionable": 1,
+    "context_fit": 0,
+    "standalone": 1,
+    "grade": 0,
+    "golden_v1": 1
+   }
+  }
+ }
+}

@@ -29,6 +29,198 @@ grades over dense ∪ hybrid candidate pools) and `baseline.json` were built on 
 copy on 2026-09-16 after the full re-ingest — see the section below. Grades are tied to
 chunk ids, so rebuild both after any corpus change.
 
+## 2026-12-10: population retrieval and the population-source penalty (RAGX-7 / RAGX-8; current `baseline.json`)
+
+On the v2 labels, the corpus batch of 2026-12-09 cost the session family about
+0.04 and the population family about 0.08. The clearest cause was Foreman's
+*Olympic Weightlifting for Masters* (868): it held 18 top-5 slots, 15 of them
+graded 1, because it gives general advice rather than session prescriptions.
+Two separate problems, two changes:
+
+- **RAGX-8: the population qualifier was hurting.** The session query of a
+  female / youth / masters athlete ended in `, masters athlete` (AUD-5). Scored
+  on the population queries' own grades, the plain session query did better:
+  0.785 nDCG@5 against 0.730, with 0 ungraded slots. Masters d2 alone went
+  from 0.522 to 0.850. The qualifier pulled general population advice over
+  session prescriptions. Now the session query is the same for every athlete,
+  and population knowledge has its own query
+  (`build_population_query`: "how weightlifting training should be adapted for
+  masters athletes"; chosen over two other phrasings by the sources it reached)
+  and its own context slot (`MAX_POPULATION_CHUNKS_IN_CONTEXT` = 1, after the
+  fault chunks).
+- **RAGX-7: population sources filled other athletes' sessions.** The Masters
+  book took 4 session, 4 level and 1 deload top-5 slots for an intermediate
+  athlete with no population. `sources.population` (migration 0025) marks
+  the 17 sources written for one population: 9 masters, 6 female and 2 youth.
+  They are tagged from their titles, and championship reports and male / female
+  comparisons are left untagged. The session search subtracts
+  `POPULATION_SOURCE_MISMATCH_PENALTY` (0.05, the size of the chunk-type boost)
+  from a chunk whose source is written for a population the athlete is not in.
+  An offline simulation over the top 40 candidates gave the same result at any
+  value from 0.03 to 0.05, matching a hard drop of the Masters book from
+  non-masters queries. The soft penalty was kept.
+
+**Eval changes.**
+- The `population` family is now the 3 population queries, scored raw like
+  fault and limiter. The 12 qualified session queries no longer exist in
+  production, so they were dropped.
+- Session-shaped queries carry `athlete_populations` (the eval athlete's: none),
+  and `run_eval` and `--composed` search under the penalty, as production does.
+- `build_golden` adds the penalised ranking to the pool.
+- `build_golden --extend` (judge v2) graded 79 new pairs for $0.002: 62 for the
+  3 population queries, 17 surfaced by the penalty.
+- golden.json now has 72 queries and 1,473 pairs.
+
+Same labels, penalty off vs on (raw nDCG@5):
+
+| Family | Off | **On** |
+|---|---|---|
+| session (16) | 0.756 | **0.773** |
+| level (8) | 0.794 | **0.808** |
+| deload (4) | 0.818 | 0.818 |
+| fault / limiter / legacy | 0.804 / 0.688 / 0.737 | unchanged |
+| population (3, new queries) | 0.824 | 0.824 (no penalty on these) |
+| **all (72)** | 0.7635 | **0.7688** (nrecall@5 0.5519 → 0.5603) |
+
+Composed context (`--composed`, nDCG@4; population programs are no longer
+replayed, so 76 sessions instead of 112):
+
+| Family | Off | **On** |
+|---|---|---|
+| session (48) | 0.750 | **0.770** |
+| level (24) | 0.796 | **0.819** |
+| deload (4) | 0.826 | 0.802 |
+| **all (76)** | 0.769 | **0.787** |
+
+The deload drop is 4 sessions of one program. Its raw ranking is unchanged;
+the program's rotation simply picked different chunks.
+
+Population queries (nDCG@5): female 0.684, youth 0.830, masters 0.956.
+Masters puts both of its grade-2 chunks in the top 5: Everett's *Masters*
+section and a Masters-book chunk. The rest of the book grades 1, because it
+describes how masters athletes train in general; that is what the slot is for.
+Female is weakest: two of Zatsiorsky's women's-training pages (graded 1 and
+0) hold top-5 slots above three more grade-2 chunks from *Chinese
+Weightlifting*'s chapter on women. The corpus
+still has no female-specific programming source.
+
+**Gate.** `run_eval` passed against the EVAL-6 baseline (0.7688 / 0.5603 vs
+0.7563 / 0.5323), whose `population` entry described the old qualified
+queries. **`baseline.json` was re-frozen on this golden set the same day:
+nDCG@5 0.7689, nrecall@5 0.5603, all 7 families gated** (72 queries). Logs:
+`oly-ingestion/logs/run_eval_freeze_ragx78_20261210.log`, `oly-ingestion/logs/run_eval_ragx78_20261210.log`,
+`run_eval_composed_ragx78_20261210.log`, `golden_ragx_extend_20261210.log`.
+
+**What is left of the batch's session cost.** With every 864–869 source
+filtered out, the session family scores 0.797 against 0.773 now. The rest is
+mostly the NSCA position statement (867, 4 session slots at grade 1), which is
+written for athletes of other sports, and two non-batch sources (730, 794) at
+grade 1. The same penalty could take an "audience" tag (written for other
+sports). It isn't done: 867 gains limiter +0.06, so it needs its own
+measurement.
+
+## 2026-12-09 (night): judges grade the prompt's excerpt; judge v2 adopted on a fresh hold-out; golden set re-graded and baseline re-frozen (EVAL-6)
+
+**Why.** The EVAL-3 misses showed two problems with the old setup.
+- Both judges graded each chunk's first 1,200 characters. Since AUD-2 the session prompt shows `focused_excerpt(text, query, 1500)` instead. 1,093 of the 1,139 judged chunks were longer than 1,200 characters. For 607 of them, under 60 % of the shown excerpt's words were in the head cut.
+- The September truth set could not choose between the judges. On its 420 unanimous pairs v1 is right by construction, and v2's rubric had been tuned on its misses.
+- The same miss analysis found 216 upside-down pages in Vorobyev's scan (OCR-FLIP, TODO.md), re-OCR'd and re-ingested before the re-grade.
+
+**Excerpt.** `build_golden.passage_excerpt` = `focused_excerpt(raw_content, query, SNIPPET_MAX_CHARS)`, used by both judges. A golden set records `meta.excerpt` ("focused"), and `--extend` refuses a set graded on the head cut.
+
+**Hold-out (`eval/judge_holdout.py`, `eval/judge_holdout.json`).**
+- 196 pairs over 20 queries, round-robin across all 7 families, spread over the stored grades. None are from the September truth set.
+- Opus 5.5 graded them once under the v2 rubric on the focused excerpt. The rubric is the spec, and the adjudicator applies it.
+- Round 3 of the rubric, written before the hold-out was drawn: a neighbouring fault in the same phase of the lift is topic 1; another phase or another lift is 0. Nothing was tuned on these pairs.
+- Cost $0.85.
+
+| grader (GLM-5.3 Flash) | exact | κ | binary | over | under |
+|---|---|---|---|---|---|
+| stored golden (v1, head excerpt) | 0.622 | 0.438 | 0.837 | 41 | 33 |
+| v1, focused excerpt | 0.663 | 0.466 | 0.888 | 45 | 21 |
+| **v2 model grade, focused excerpt** | **0.770** | **0.673** | **0.903** | 23 | 22 |
+| v2 derived grade | 0.755 | 0.642 | 0.842 | 12 | 36 |
+
+- v2 is ahead in 6 of 7 families, including fault (0.889 vs 0.407) and session (0.850 vs 0.600). It trails on limiter (0.767 vs 0.867).
+- A cluster bootstrap over the 20 queries gives v2 − v1 = +0.107 exact, 95 % CI [−0.010, +0.226]. The excerpt alone gives v1 +0.041 [−0.071, +0.151].
+- Most of v2's lead comes from the fault queries; without them it is 0.751 vs 0.704.
+- **Decision:** v2 (model grade) becomes the golden-set judge. Its κ lead is +0.21, and its errors are balanced: 23 over / 22 under, against v1's 45 / 21.
+- **Caveat:** the truth is Opus under the v2 rubric, so v1 is judged against v2's definitions. That choice is deliberate: the rubric is what "useful" means here.
+
+**Golden set re-graded.** `build_golden --judge v2` (now the default), fresh, not extended: 81 queries, 1,632 pairs, 0 left ungraded, $0.04. It is smaller than the v1 set's 2,381 pairs because v1 had accumulated candidates over several `--extend` rounds.
+- Grade distribution: 210 / 741 / 681 (0 / 1 / 2).
+- Agreement with the old grades on the 1,597 shared pairs: 0.622.
+- The old files are kept as `eval/golden_v1_head_20261209.json` and `eval/baseline_v1_head_20261209.json` (see EVAL-5).
+
+**Baseline re-frozen** on the v2 set: nDCG@5 **0.7563**, nrecall@5 **0.5323**, and every family is now gated.
+
+| family | n | nDCG@5 | nrecall@5 |
+|---|---|---|---|
+| deload | 4 | 0.818 | 0.700 |
+| fault | 13 | 0.804 | 0.639 |
+| level | 8 | 0.794 | 0.625 |
+| session | 16 | 0.756 | 0.525 |
+| legacy | 22 | 0.737 | 0.478 |
+| population | 12 | 0.730 | 0.483 |
+| limiter | 6 | 0.688 | 0.375 |
+
+The v1-era numbers (0.8008 / 0.6456) are not comparable: they used a different judge, excerpt and pool.
+
+**RAGX-7 / RAGX-8 under the new labels.** With sources 864–869 filtered out of the ranking, nDCG@5 is 0.770 (session 0.797, population 0.810, limiter 0.632) against 0.754 with them.
+- Under v1 labels the batch had looked blameless for the session drop. Under v2 it costs session −0.04 and population −0.08, and the NSCA position statement gains limiter +0.06.
+- Foreman's *Masters* (868) takes 18 top-5 slots across the 81 queries, and 15 of them grade only 1: general advice displacing session prescriptions.
+- NSCA (867) takes 22 slots, 8 of them grade 2. *Chinese Weightlifting* (869) takes 1.
+
+**Composed context (`--composed`) on the v2 labels:**
+
+| kind | sessions | raw nDCG@4 | composed nDCG@4 | raw source share | composed source share |
+|---|---|---|---|---|---|
+| all | 112 | 0.766 | 0.753 | 0.522 | 0.417 |
+| session | 48 | 0.752 | 0.750 | 0.531 | 0.432 |
+| population | 36 | 0.752 | 0.720 | 0.542 | 0.431 |
+
+`eval/judge_v2_check.py` stays as the record of the September truth set. It now grades the focused excerpt against truth graded on the head cut, so don't use it to choose a judge; use `judge_holdout`.
+
+## 2026-12-09 (late): composed-context scoring, 24 new queries, judge v2 measured and set aside (EVAL-1 / 2 / 3)
+
+**Composed context (`run_eval --composed`).** Every program's sessions are replayed in order: week 1 for 3 weeks, then the deload week. Each session's 4 prompt chunks are composed from the production candidate list (`retrieve.search_session_candidates`) with one diversity state per program, then scored at k = 4 next to the raw top 4. Report only, no gate.
+
+| kind | sessions | raw nDCG@4 | composed nDCG@4 | raw max source share | composed |
+|---|---|---|---|---|---|
+| session | 48 | 0.824 | 0.815 | 0.500 | 0.396 |
+| population | 36 | 0.705 | 0.708 | 0.542 | 0.431 |
+| level | 24 | 0.621 | 0.640 | 0.469 | 0.365 |
+| deload | 4 | 0.747 | 0.747 | 0.375 | 0.312 |
+| all | 112 | 0.739 | 0.741 | 0.502 | 0.397 |
+
+The source cap cuts the largest source's share by a fifth at almost no relevance cost.
+
+**New query families (`eval.queries.variant_queries`).** 24 accumulation-phase queries built by `build_session_query`, each family its own `kind`: female / youth / masters (`population`), the deload week (`deload`), beginner / advanced (`level`). They were graded with the v1 judge (`--extend`, $0.006). The gate now compares only the kinds the baseline was frozen on (`gated_summary`), and its numbers are unchanged (0.7875 / 0.6234). Raw nDCG@5: population 0.722, deload 0.731, level 0.646, session 0.827. Roman holds 41 of the 96 top-5 slots across the new queries. The new masters book grades 1 or 0 for session queries, and the youth paper never surfaces (TODO RAGX-8).
+
+**Judge v2 (pydantic, rubric) did not pass.** `eval/judge_v2.py` returns a rationale, then topic / actionable / context_fit / standalone, then a grade, through a pydantic-generated schema (`shared.llm.schema_from_model`). `eval.judge_v2_check` scores it against the Opus 5 adjudication: the 595 disputed pairs, plus the unanimous pairs, where 124 that v2 disputed were re-adjudicated by Opus (`judge_adjudication_extra.json`, $0.45).
+
+| judge (GLM-5.3 Flash) | disputed exact | re-checked unanimous | all 1,139: exact / κ / binary |
+|---|---|---|---|
+| v1 (current) | 0.640 | 0.694 | **0.779 / 0.701 / 0.900** |
+| v2 round 1 | 0.682 | 0.290 | 0.757 / 0.647 / 0.882 |
+| v2 round 2 | 0.610 | 0.613 | 0.714 / 0.619 / 0.868 |
+
+Round 1 won the hard pairs but over-graded the easy ones: it counted a different lift or fault as "related", because one of its own anchors said so. Round 2 fixed that and under-graded instead. Further rule changes would be fitted to this truth set, so v1 stays the judge. Next options are in TODO EVAL-3.
+
+## 2026-12-09: golden set extended over the corpus-gap batch; the gate fails and the baseline is not re-frozen
+
+Six sources were ingested (864–869; docs/CORPUS.md #31–#36). That morning the RAGX-2 / BUG-16 backfill re-embedded ~2,000 book and paper chunks with new context prefixes and `section` lines. `build_golden --extend` (GLM judge, $0.025) graded 216 new candidates over 53 queries: 68 rated 2, 117 rated 1, 31 rated 0. Existing grades are unchanged, and every top-5 slot is now graded.
+
+| family | nDCG@5 at the 2026-11-06 freeze | nDCG@5 now | without sources 864–869 |
+|---|---|---|---|
+| fault (13) | 0.767 | 0.772 | 0.772 |
+| legacy (22) | 0.743 | 0.772 | 0.756 |
+| limiter (6) | 0.773 | 0.773 | 0.710 |
+| session (16) | 0.919 | **0.827** | 0.848 |
+| **all (57)** | 0.801 | **0.788** | 0.781 |
+
+nrecall@5 is 0.623 against 0.646, outside the 0.02 tolerance, so `run_eval` exits 1. The last column filters the new sources out of each result list and re-scores (one ablation run, about ±0.005 from the main run). The batch is a net gain: +0.06 on limiter and +0.02 on legacy, against −0.02 on session (NSCA and Masters chunks graded 1 in 6 of the 80 session slots). Most of the session loss is older than the batch. The likeliest cause is the backfill's re-embedding, and Catalyst top-ups are the other change. Roman now holds 34 of the 80 session top-5 slots and Everett 19. `baseline.json` stays at 0.801 / 0.646 until that is understood (TODO RAGX-7).
+
 ## 2026-11-06: golden set extended over the 2026-10-19 ingest, baseline re-frozen (current `baseline.json`)
 
 `run_eval` had drifted to nDCG@5 0.780 / nrecall@5 0.625, against the 2026-09-22 gate of 0.795 / 0.640 (tolerance 0.02). Chunks ingested on 2026-10-19 — the *Snatch Error Correction Manual* (13710–13737) and *Better Snatch Overhead Stability* (13738–13739) — now fill fault queries' top 5, but `golden.json` was last extended on 2026-10-12. Ungraded chunks score 0, so fault nDCG@5 fell to 0.693 (TODO DOG-2s).

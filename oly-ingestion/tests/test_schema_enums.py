@@ -40,6 +40,15 @@ def test_enum_tuples_mirror_the_migrations():
         assert set(values) == _sql_enum(source, sql_name), (attr, set(values) ^ _sql_enum(source, sql_name))
 
 
+def test_source_populations_mirror_the_migration_check_and_the_agent_constants():
+    from shared.constants import AGE_BAND_POPULATIONS, SEX_POPULATIONS
+
+    migration = REPO / "oly-agent" / "migrations" / "versions" / "0025_source_population.py"
+    block = re.search(r"CHECK \(population IN \((.*?)\)\)", migration.read_text(encoding="utf-8"), re.S).group(1)
+    assert set(schema_enums.SOURCE_POPULATIONS) == set(re.findall(r"'([a-z_]+)'", block))
+    assert set(AGE_BAND_POPULATIONS.values()) | set(SEX_POPULATIONS.values()) == set(schema_enums.SOURCE_POPULATIONS)
+
+
 # ── Structured-output schema rules ────────────────────────────────────────────
 # From the structured-outputs reference: every object must set
 # additionalProperties: false; numeric / string-length / pattern constraints and

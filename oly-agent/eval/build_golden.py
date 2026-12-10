@@ -12,6 +12,7 @@ golden.json; run_eval.py then scores any retriever change against them.
     PYTHONUTF8=1 uv run python -m eval.build_golden --limit 5        # smoke test
     PYTHONUTF8=1 uv run python -m eval.build_golden [--model z-ai/glm-5.3-flash]   # default: settings.judge_model
     PYTHONUTF8=1 uv run python -m eval.build_golden --extend eval/golden.json --out eval/golden_union.json   # grade only new candidates
+    PYTHONUTF8=1 uv run python -m eval.build_golden --judge v2 --out eval/golden_v2.json   # EVAL-3 rubric judge (eval/judge_v2.py)
 
 Cost: ~70 queries × ~30 candidates × ~400 tokens ≈ 1M input tokens — about a
 dollar on a Haiku-class model. Skim the output (grades are stored next to a
@@ -34,7 +35,8 @@ for p in (str(_REPO), str(_AGENT), str(_REPO / "oly-ingestion")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from shared.constants import GOLDEN_GRADER_MAX_TOKENS, VECTOR_SEARCH_MIN_SIMILARITY
+from shared.constants import GOLDEN_GRADER_MAX_TOKENS, SNIPPET_MAX_CHARS, VECTOR_SEARCH_MIN_SIMILARITY
+from shared.excerpt import focused_excerpt
 from shared.llm import (
     create_llm_client,
     create_message_with_retries,
@@ -48,7 +50,17 @@ from shared.llm import (
 logger = logging.getLogger(__name__)
 
 CANDIDATES_PER_RETRIEVER = 15
-SNIPPET_CHARS = 1200
+# EVAL-6: the judges see what the session prompt shows — the query-focused
+# excerpt (AUD-2), at SNIPPET_MAX_CHARS — not the chunk's first 1,200 chars.
+# Recorded as meta.excerpt; a set without it was graded on the head cut.
+EXCERPT = "focused"
+LEGACY_EXCERPT = "head1200"
+
+
+def passage_excerpt(text: str | None, query: str) -> str:
+    """The passage text both judges grade: the excerpt `session_prompt`
+    would show the generator for this chunk retrieved by this query."""
+    return focused_excerpt(str(text or ""), query, SNIPPET_MAX_CHARS)
 GRADE_BATCH = 10
 
 GRADING_PROMPT = """\
@@ -96,20 +108,25 @@ def candidate_pool(loader, query: dict, n: int = CANDIDATES_PER_RETRIEVER) -> li
 
     The hybrid pool uses equal-weight RRF (lexical_weight=1.0), not the
     down-weighted production constant, so lexical-only candidates keep getting
-    graded (AUD-3)."""
+    graded (AUD-3). A query with `athlete_populations` (session-shaped, RAGX-7)
+    adds the dense top-n under the population-source penalty production
+    applies, so the chunks that move up when population sources move down are
+    graded too."""
     pool: dict[int, dict] = {}
-    for hybrid in (False, True):
+    legs: list[dict] = [{"hybrid": False}, {"hybrid": True, "lexical_weight": 1.0}]
+    if query.get("athlete_populations") is not None:
+        legs.append({"hybrid": False, "athlete_populations": query["athlete_populations"]})
+    for leg in legs:
         for r in loader.similarity_search(
             query=query["query"], top_k=n, min_similarity=VECTOR_SEARCH_MIN_SIMILARITY,
-            preferred_chunk_types=query.get("preferred_chunk_types") or None, hybrid=hybrid,
-            **({"lexical_weight": 1.0} if hybrid else {}),
+            preferred_chunk_types=query.get("preferred_chunk_types") or None, **leg,
         ):
             pool.setdefault(r["id"], r)
     return list(pool.values())
 
 
 def build_grading_prompt(query: str, candidates: list[dict]) -> str:
-    passages = "\n\n".join(f"[id {c['id']}] {str(c.get('raw_content', ''))[:SNIPPET_CHARS]}" for c in candidates)
+    passages = "\n\n".join(f"[id {c['id']}] {passage_excerpt(c.get('raw_content'), query)}" for c in candidates)
     return GRADING_PROMPT.format(query=query, passages=passages)
 
 
@@ -179,6 +196,10 @@ def main(argv=None) -> int:
     parser.add_argument("--model", default=None, help="grading model (default: settings.judge_model — JUDGE_MODEL in .env)")
     parser.add_argument("--resume", action="store_true",
                         help="continue an aborted build: queries in <out>.partial.jsonl are not regraded")
+    parser.add_argument("--judge", choices=("v1", "v2"), default="v2",
+                        help="v2 (default since EVAL-6, 2026-12-09): the rubric judge, which also stores each "
+                             "passage's rationale and criterion scores under `judgments`; v1: one 0/1/2 per "
+                             "passage (GRADING_PROMPT)")
     parser.add_argument("--extend", type=Path, default=None,
                         help="keep this golden set's grades and grade only the candidates it lacks — the union "
                              "pool for comparing two retrievers (e.g. embedding models) on the same labels")
@@ -201,13 +222,29 @@ def main(argv=None) -> int:
 
     base = {}
     if args.extend:
-        base = {q["id"]: q for q in json.loads(args.extend.read_text(encoding="utf-8"))["queries"]}
+        prior_set = json.loads(args.extend.read_text(encoding="utf-8"))
+        prior_judge = (prior_set.get("meta") or {}).get("judge", "v1")
+        if prior_judge != args.judge:
+            print(f"{args.extend} was graded by judge {prior_judge}; extending it with {args.judge} would mix "
+                  "two grading scales. Build a fresh set instead.")
+            return 2
+        prior_excerpt = (prior_set.get("meta") or {}).get("excerpt", LEGACY_EXCERPT)
+        if prior_excerpt != EXCERPT:
+            print(f"{args.extend} was graded on the {prior_excerpt} excerpt; this build grades the {EXCERPT} "
+                  "excerpt (EVAL-6). Build a fresh set instead.")
+            return 2
+        base = {q["id"]: q for q in prior_set["queries"]}
+    cost = None
+    if args.judge == "v2":
+        from eval.judge_v2 import JUDGE_V2_GRADE_SOURCE, JudgeCost, chosen_grade, grade_candidates_v2, judgment_record
+        cost = JudgeCost()
 
     checkpoint = None
     if not args.dry_run:
         from shared.checkpoint import Checkpoint
         checkpoint = Checkpoint(args.out, resume=args.resume, signature={
-            "model": model, "extend": str(args.extend or ""), "embedding_model": settings.embedding_model})
+            "model": model, "extend": str(args.extend or ""), "embedding_model": settings.embedding_model,
+            **({"judge": args.judge} if args.judge != "v1" else {})})
     graded = []
     try:
         for q in queries:
@@ -221,17 +258,25 @@ def main(argv=None) -> int:
                 print(f"{q['id']:44s} pool={len(pool):3d} ungraded={len(new):3d}  {q['query'][:60]}")
                 continue
             assert checkpoint is not None   # set whenever not a dry run
-            grades = {**prior.get("grades", {}),
-                      **{str(cid): g for cid, g in grade_candidates(client, model, q["query"], new).items()}}
-            graded.append({
-                **{k: q[k] for k in ("id", "kind", "query", "preferred_chunk_types")},
-                "grades": grades,
-                "snippets": {**prior.get("snippets", {}),
-                             **{str(c["id"]): str(c.get("raw_content", ""))[:160] for c in pool}},
-            })
+            row: dict[str, Any] = {k: q[k] for k in ("id", "kind", "query", "preferred_chunk_types")}
+            if q.get("athlete_populations") is not None:     # RAGX-7: run_eval applies the same penalty
+                row["athlete_populations"] = q["athlete_populations"]
+            if args.judge == "v2":
+                judged = grade_candidates_v2(client, model, q["query"], new, cost=cost)
+                new_grades = {cid: chosen_grade(j) for cid, j in judged.items()}
+                row["judgments"] = {**prior.get("judgments", {}),
+                                    **{str(cid): judgment_record(j) for cid, j in judged.items()}}
+            else:
+                new_grades = grade_candidates(client, model, q["query"], new)
+            grades = {**prior.get("grades", {}), **{str(cid): g for cid, g in new_grades.items()}}
+            row["grades"] = grades
+            row["snippets"] = {**prior.get("snippets", {}),
+                               **{str(c["id"]): str(c.get("raw_content", ""))[:160] for c in pool}}
+            graded.append(row)
             checkpoint.put(q["id"], graded[-1])
             n2 = sum(1 for g in grades.values() if g == 2)
-            print(f"{q['id']:44s} pool={len(pool):3d} graded={len(grades):3d} grade2={n2:2d}")
+            print(f"{q['id']:44s} pool={len(pool):3d} graded={len(grades):3d} grade2={n2:2d}"
+                  + (f"  ${cost.usd:.3f}" if cost is not None else ""))
     finally:
         loader.close()
 
@@ -240,6 +285,9 @@ def main(argv=None) -> int:
         return 0
     out = {
         "meta": {"built_at": datetime.now(UTC).isoformat(timespec="seconds"), "model": model,
+                 "judge": args.judge, "excerpt": EXCERPT,
+                 **({"grade_source": JUDGE_V2_GRADE_SOURCE, "cost_usd": round(cost.usd, 4)}
+                    if cost is not None else {}),
                  "candidates_per_retriever": CANDIDATES_PER_RETRIEVER, "n_queries": len(graded),
                  **({"extends": str(args.extend), "embedding_model": settings.embedding_model} if args.extend else {})},
         "queries": graded,
