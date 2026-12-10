@@ -1,0 +1,381 @@
+{
+  "meta": {
+    "athlete_id": 2,
+    "sessions": 8,
+    "cost_limit": 0.4,
+    "run_at": "2026-12-10T06:10:15+00:00",
+    "configs": [
+      "openai/gpt-6.1-sol:adaptive:medium",
+      "openai/gpt-6.1-terra:adaptive:medium"
+    ],
+    "deleted": false
+  },
+  "rows": [
+    {
+      "config": "openai/gpt-6.1-sol:adaptive:medium",
+      "program_id": 65,
+      "error": null,
+      "sessions": 8,
+      "attempts": 9,
+      "first_try_ok": 7,
+      "parse_errors": 0,
+      "validation_errors": 0,
+      "failed": 1,
+      "input_tokens": 27,
+      "output_tokens": 11359,
+      "cache_read_tokens": 49406,
+      "cost_usd": 0.0644,
+      "wall_s": 1132.7,
+      "mean_call_s": 89.53,
+      "cost_per_session": 0.008
+    },
+    {
+      "config": "openai/gpt-6.1-terra:adaptive:medium",
+      "program_id": 66,
+      "error": null,
+      "sessions": 8,
+      "attempts": 8,
+      "first_try_ok": 8,
+      "parse_errors": 0,
+      "validation_errors": 0,
+      "failed": 0,
+      "input_tokens": 27,
+      "output_tokens": 10605,
+      "cache_read_tokens": 29936,
+      "cost_usd": 0.042,
+      "wall_s": 106.7,
+      "mean_call_s": 10.81,
+      "cost_per_session": 0.0053
+    }
+  ],
+  "results": [
+    {
+      "config": "openai/gpt-6.1-sol:adaptive:medium",
+      "model": "openai/gpt-6.1-sol",
+      "thinking": "adaptive",
+      "effort": "medium",
+      "program_id": 65,
+      "wall_s": 1132.7,
+      "calls": {
+        "calls": 10,
+        "errors": 1,
+        "input_tokens": 27,
+        "output_tokens": 11359,
+        "cache_read_tokens": 49406,
+        "cache_creation_tokens": 4049,
+        "cost_usd": 0.0644,
+        "mean_call_s": 89.53,
+        "stop_reasons": {
+          "end_turn": 9
+        },
+        "by_role": {
+          "generate": {
+            "calls": 8,
+            "mean_s": 98.36,
+            "max_s": 254.77,
+            "cost_usd": 0.0597
+          },
+          "explain": {
+            "calls": 1,
+            "mean_s": 18.85,
+            "max_s": 18.85,
+            "cost_usd": 0.0047
+          }
+        }
+      },
+      "call_records": [
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-sol",
+          "elapsed_s": 91.5617585,
+          "input_tokens": 3,
+          "output_tokens": 1351,
+          "cache_read_tokens": 6195,
+          "cache_creation_tokens": 0,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.00706775,
+          "error": null
+        },
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-sol",
+          "elapsed_s": 64.51939739999943,
+          "input_tokens": 3,
+          "output_tokens": 1508,
+          "cache_read_tokens": 6310,
+          "cache_creation_tokens": 0,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.0078585,
+          "error": null
+        },
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-sol",
+          "elapsed_s": 28.0579652999877,
+          "input_tokens": 3,
+          "output_tokens": 1409,
+          "cache_read_tokens": 3742,
+          "cache_creation_tokens": 2871,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.01082385,
+          "error": null
+        },
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-sol",
+          "elapsed_s": 46.99581789999502,
+          "input_tokens": 3,
+          "output_tokens": 1445,
+          "cache_read_tokens": 6688,
+          "cache_creation_tokens": 0,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.0075624,
+          "error": null
+        },
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-sol",
+          "elapsed_s": 254.76996269999654,
+          "input_tokens": 3,
+          "output_tokens": 1024,
+          "cache_read_tokens": 6390,
+          "cache_creation_tokens": 0,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.0054425,
+          "error": null
+        },
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-sol",
+          "elapsed_s": 59.68131580000045,
+          "input_tokens": 3,
+          "output_tokens": 1434,
+          "cache_read_tokens": 6484,
+          "cache_creation_tokens": 0,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.0074972,
+          "error": null
+        },
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-sol",
+          "elapsed_s": 314.0765323000087,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cache_read_tokens": 0,
+          "cache_creation_tokens": 0,
+          "stop_reason": null,
+          "cost_usd": 0.0,
+          "error": "RateLimitError: Error code: 429 - {'type': 'error', 'error': {'type': 'rate_limit_error', 'message': 'openai/gpt-6.1-sol is temporarily rate-limited upstream. Please retry shortly, or add your own provider key to use your own limits: https://openrouter.ai/workspaces/default/byok', 'error_type': 'rate_limit_exceeded'}, 'request_id': 'gen-1796882641-zRyM1wmFmR4Hto39GbCf', 'metadata': {'provider_name': 'OpenAI'}}"
+        },
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-sol",
+          "elapsed_s": 94.74734050000552,
+          "input_tokens": 3,
+          "output_tokens": 1352,
+          "cache_read_tokens": 6700,
+          "cache_creation_tokens": 0,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.007098,
+          "error": null
+        },
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-sol",
+          "elapsed_s": 146.56055110000307,
+          "input_tokens": 3,
+          "output_tokens": 1197,
+          "cache_read_tokens": 6897,
+          "cache_creation_tokens": 0,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.00633285,
+          "error": null
+        },
+        {
+          "role": "explain",
+          "model": "openai/gpt-6.1-sol",
+          "elapsed_s": 18.852338199998485,
+          "input_tokens": 3,
+          "output_tokens": 639,
+          "cache_read_tokens": 0,
+          "cache_creation_tokens": 1178,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.0046705,
+          "error": null
+        }
+      ],
+      "log": {
+        "sessions": 8,
+        "sessions_ok": 8,
+        "first_try_ok": 7,
+        "attempts": 9,
+        "attempts_per_session": 1.12,
+        "parse_errors": 0,
+        "validation_errors": 0,
+        "validation_error_items": 0,
+        "failed": 1,
+        "log_input_tokens": 24,
+        "log_output_tokens": 10720
+      }
+    },
+    {
+      "config": "openai/gpt-6.1-terra:adaptive:medium",
+      "model": "openai/gpt-6.1-terra",
+      "thinking": "adaptive",
+      "effort": "medium",
+      "program_id": 66,
+      "wall_s": 106.7,
+      "calls": {
+        "calls": 9,
+        "errors": 0,
+        "input_tokens": 27,
+        "output_tokens": 10605,
+        "cache_read_tokens": 29936,
+        "cache_creation_tokens": 23515,
+        "cost_usd": 0.042,
+        "mean_call_s": 10.81,
+        "stop_reasons": {
+          "end_turn": 9
+        },
+        "by_role": {
+          "generate": {
+            "calls": 8,
+            "mean_s": 11.18,
+            "max_s": 16.17,
+            "cost_usd": 0.0394
+          },
+          "explain": {
+            "calls": 1,
+            "mean_s": 7.84,
+            "max_s": 7.84,
+            "cost_usd": 0.0025
+          }
+        }
+      },
+      "call_records": [
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-terra",
+          "elapsed_s": 10.257128199998988,
+          "input_tokens": 3,
+          "output_tokens": 1228,
+          "cache_read_tokens": 3742,
+          "cache_creation_tokens": 2453,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.004698175,
+          "error": null
+        },
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-terra",
+          "elapsed_s": 16.17109160000109,
+          "input_tokens": 3,
+          "output_tokens": 1597,
+          "cache_read_tokens": 3742,
+          "cache_creation_tokens": 2585,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.005703175,
+          "error": null
+        },
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-terra",
+          "elapsed_s": 13.782680400006939,
+          "input_tokens": 3,
+          "output_tokens": 1324,
+          "cache_read_tokens": 3742,
+          "cache_creation_tokens": 2877,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.005203175,
+          "error": null
+        },
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-terra",
+          "elapsed_s": 10.069889199978206,
+          "input_tokens": 3,
+          "output_tokens": 1081,
+          "cache_read_tokens": 3742,
+          "cache_creation_tokens": 2927,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.004626925,
+          "error": null
+        },
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-terra",
+          "elapsed_s": 10.099691499985056,
+          "input_tokens": 3,
+          "output_tokens": 1019,
+          "cache_read_tokens": 3742,
+          "cache_creation_tokens": 2653,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.004300675,
+          "error": null
+        },
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-terra",
+          "elapsed_s": 12.368696499994257,
+          "input_tokens": 3,
+          "output_tokens": 1551,
+          "cache_read_tokens": 3742,
+          "cache_creation_tokens": 2761,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.005698175,
+          "error": null
+        },
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-terra",
+          "elapsed_s": 9.784597099991515,
+          "input_tokens": 3,
+          "output_tokens": 1077,
+          "cache_read_tokens": 3742,
+          "cache_creation_tokens": 2949,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.004630675,
+          "error": null
+        },
+        {
+          "role": "generate",
+          "model": "openai/gpt-6.1-terra",
+          "elapsed_s": 6.882232700008899,
+          "input_tokens": 3,
+          "output_tokens": 1006,
+          "cache_read_tokens": 3742,
+          "cache_creation_tokens": 3153,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.004580675,
+          "error": null
+        },
+        {
+          "role": "explain",
+          "model": "openai/gpt-6.1-terra",
+          "elapsed_s": 7.838533600006485,
+          "input_tokens": 3,
+          "output_tokens": 722,
+          "cache_read_tokens": 0,
+          "cache_creation_tokens": 1157,
+          "stop_reason": "end_turn",
+          "cost_usd": 0.002529625,
+          "error": null
+        }
+      ],
+      "log": {
+        "sessions": 8,
+        "sessions_ok": 8,
+        "first_try_ok": 8,
+        "attempts": 8,
+        "attempts_per_session": 1.0,
+        "parse_errors": 0,
+        "validation_errors": 0,
+        "validation_error_items": 0,
+        "failed": 0,
+        "log_input_tokens": 24,
+        "log_output_tokens": 9883
+      }
+    }
+  ]
+}

@@ -147,7 +147,18 @@ Nothing here was run; every swap goes through the existing harness and its gate.
     - **Terra** matches Sol on validity and dosing, at 42 % of the cost and 4× the speed. But it cites only 38 % of exercises against Sol's 100 %, which fails the citation gate.
     - **Haiku 5.5** costs a seventh of Sol, but cites only 45 % of exercises. Its raw volumes miss the session target, so dosing had to fix sets: 2/8 sessions were within tolerance before dosing, 6/8 after. It also puts the snatch-technique lifts (muscle snatch, snatch balance) in the accessory slots.
     - **Audit warnings** aren't comparable across arms: fewer citations means fewer warnings. Most warnings in every arm come from a masters chunk (4603, 7610, 14055 — the population slot) cited for an exercise it doesn't name. The audit's support check expects an exercise name, which population advice never has. Consider exempting population chunks from that check, or asking the prompt to cite them in the rationale only.
-    - **Next:** Terra is the candidate worth a second look. Try a citation instruction or a check-and-retry on missing citations, then re-run Terra against Sol. That also decides GEN-1 / SOTA-1: at Terra's price, best-of-2 on every session costs less than one Sol session.
+    - **Round 2 (same day; programs 65–66, report `model_baseline_20261210T061015Z.json`, log `oly-ingestion/logs/model5a_terra2_20261210.log`, ≈ $0.11).** The session prompt now says: cite by label the chunks that *support* each exercise; every exercise cites at least one; when no chunk supports it, write `[none]` (the parsers ignore it). Terra and Sol 6.1 were re-run on it.
+
+      | Arm | 1st-try OK | $/session | Exercises cited | `[none]` | Silent | Unsupported citations |
+      |---|---|---|---|---|---|---|
+      | Sol 6.1 | 7/8 (1 failed: upstream 429 on the flex endpoint) | 0.0080 | 46/56 (82 %) | 11 | 0 | 16 of 55 (29 %; round 1: 41 %) |
+      | Terra 6.1 | 8/8 | 0.0053 | 33/57 (58 %) | 24 | 0 | 14 of 34 (41 %; round 1: 23 %) |
+
+      - **Sol:** every `[none]` was an accessory (carries, presses, rows, core). The session query leaves accessories out on purpose (DOG-2m), so these are honest.
+      - **Terra:** it also wrote `[none]` on front squat, back squat, clean pull and power snatch, which the context does cover. Pushed to cite, its unsupported share rose to Sol's old level.
+      - **Verdict:** Terra is not adopted. It gives about half Sol's supported citations per exercise (20 of 57 against 39 of 56), even though it is valid and dosed as well and is cheaper. GEN-1 / SOTA-1 should be costed on Sol.
+      - **The instruction stays:** it cut Sol's unsupported citations from 41 % to 29 % and left no exercise silently uncited. The prompt goldens were regenerated.
+    - **(Round 1 note) Next:** Terra is the candidate worth a second look. Try a citation instruction or a check-and-retry on missing citations, then re-run Terra against Sol. That also decides GEN-1 / SOTA-1: at Terra's price, best-of-2 on every session costs less than one Sol session.
 - [ ] **MODEL-5b — principle extraction (`principle_model_compare`).** `moonshotai/kimi-k3.1-pro` ($0.25 / $8.10, output about half of K3's) and `anthropic/claude-haiku-5.5` against K3. Metric as before: share of numeric claims the window doesn't support, empty replies, cost.
 - [ ] **MODEL-5c — light and judge roles.** `deepseek/deepseek-v4.1-flash-1017` ($0.02 / $0.20) is the newer snapshot of the current light model at under half the price; `qwen/qwen4-35b-a3b` ($0.06 / $0.36) and Haiku 5.5 are the alternatives. A judge change re-freezes the baseline, so only swap it through `judge_agreement` / `judge_adjudicate`.
 - [ ] **MODEL-5d — OCR and templates (`ocr_model_compare`, `template_model_compare`).** `openai/gpt-6.2-sol` as the drop-in; `openai/gpt-6.1-terra` for templates. Low urgency: both run only on ingest.
