@@ -186,8 +186,7 @@ silently stall the gap it was meant to fill.
   the vision-OCR'd Laputin/Medvedev. Reserve `--vision` for scanned copies you own —
   which, since the Russian Weightlifting Library ebooks were delisted, is how Roman,
   Vorobyev, Verkhoshansky and Kono (rows 19–21, 27) went in, all through the OCR-QA gate.
-- **Pirated PDFs are out of scope**, as are the public-domain Saxon/Sandow texts
-  (wrong era to be useful here).
+- **Public-domain Saxon/Sandow texts are out of scope** (wrong era to be useful here).
 - **Re-run the retrieval eval after each batch** and update
   [RETRIEVAL_EVAL.md](RETRIEVAL_EVAL.md), the Ingested Sources table above, and the
   corpus table in `README.md`.
