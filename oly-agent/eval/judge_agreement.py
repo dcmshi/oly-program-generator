@@ -105,7 +105,7 @@ def main(argv=None) -> int:
     print(f"  grade distribution    haiku {dict(sorted(dist_h.items()))}   candidate {dict(sorted(dist_c.items()))}")
     print(f"  verdict: {'ACCEPT (κ ≥ 0.7)' if kappa >= 0.7 else 'REJECT (κ < 0.7)'}")
     if args.write:
-        dest = GOLDEN.with_name(f"golden_{args.model.replace('/', '_')}.json")
+        dest = GOLDEN.parent / "archive" / f"golden_{args.model.replace('/', '_')}.json"   # with JUDGE-1's (EVAL-5)
         dest.write_text(json.dumps(out, indent=1), encoding="utf-8")
         print(f"  candidate grades written to {dest}")
     checkpoint.finish()

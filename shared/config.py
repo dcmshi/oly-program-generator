@@ -82,7 +82,7 @@ DEFAULT_OPENROUTER_TEMPLATE_MODEL = "openai/gpt-6.1-sol"
 # section in full (scratchpad diag; template runs 2026-10-12 rep1/rep2 kimi).
 DEFAULT_OPENROUTER_PROVIDER_IGNORE = "inference-net"
 # Generation + explanation moved to GPT-6.1 Sol on 2026-10-11 (MODEL-3,
-# eval/model_baseline_20261011T215736Z.json): 8/8 first-try, $0.0110 / session
+# eval/archive/model_baseline_20261011T215736Z.json): 8/8 first-try, $0.0110 / session
 # billed vs Kimi K3's $0.0166, closer to the session rep targets, 93 % of
 # exercises citing a context chunk vs 62 %. Sol can't turn reasoning off; it
 # generates at effort medium (low was $0.0087 but further off the rep targets)

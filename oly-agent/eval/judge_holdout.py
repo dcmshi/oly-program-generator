@@ -47,6 +47,7 @@ from eval.judge_v2 import JUDGE_V2_PROMPT, JudgeCost, derived_grade, grade_candi
 from eval.judge_v2_check import (  # noqa: E402
     ADJUDICATION,
     ADJUDICATION_EXTRA,
+    ARCHIVE,
     CANDIDATE_JUDGES,
     GOLDEN,
     _grades,
@@ -122,7 +123,7 @@ def _excluded() -> dict[str, set[str]]:
     """Every pair of the September truth set (disputed, unanimous, re-checked)."""
     adjudication = json.loads(ADJUDICATION.read_text(encoding="utf-8"))
     extra = json.loads(ADJUDICATION_EXTRA.read_text(encoding="utf-8")) if ADJUDICATION_EXTRA.exists() else None
-    truth = truth_set(adjudication, [_grades(_HERE / name) for name in CANDIDATE_JUDGES], extra)
+    truth = truth_set(adjudication, [_grades(ARCHIVE / name) for name in CANDIDATE_JUDGES], extra)
     return {q: set(cs) for q, cs in truth.items()}
 
 

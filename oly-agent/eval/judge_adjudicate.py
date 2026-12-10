@@ -38,14 +38,16 @@ from shared.llm import create_llm_client, estimate_cost  # noqa: E402
 logger = logging.getLogger(__name__)
 HERE = Path(__file__).parent
 GOLDEN = HERE / "golden.json"
-OUT = HERE / "judge_adjudication.json"
+# The judge study (JUDGE-1) lives in eval/archive/ since EVAL-5 (2026-12-10).
+ARCHIVE = HERE / "archive"
+OUT = ARCHIVE / "judge_adjudication.json"
 
 
 def load_judges() -> dict[str, dict[str, dict[str, int]]]:
     """{judge: {query_id: {chunk_id: grade}}} — Haiku from golden.json, the rest from golden_*.json."""
     golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
     judges = {golden["meta"].get("model", "haiku"): {q["id"]: {str(k): int(v) for k, v in q["grades"].items()} for q in golden["queries"]}}
-    for f in sorted(HERE.glob("golden_*.json")):
+    for f in sorted(ARCHIVE.glob("golden_*-*.json")):
         data = json.loads(f.read_text(encoding="utf-8"))
         judges[data["model"]] = {q["id"]: {str(k): int(v) for k, v in q["grades"].items()} for q in data["queries"]}
     return judges

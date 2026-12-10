@@ -57,13 +57,17 @@ from eval.judge_v2 import (  # noqa: E402
 )
 
 logger = logging.getLogger(__name__)
-ADJUDICATION = _HERE / "judge_adjudication.json"
-ADJUDICATION_EXTRA = _HERE / "judge_adjudication_extra.json"
+# The September judge study lives in eval/archive/ since EVAL-5 (2026-12-10); this
+# harness is superseded by judge_holdout, which still reads the truth set to
+# exclude it from its sample.
+ARCHIVE = _HERE / "archive"
+ADJUDICATION = ARCHIVE / "judge_adjudication.json"
+ADJUDICATION_EXTRA = ARCHIVE / "judge_adjudication_extra.json"
 GOLDEN = _HERE / "golden.json"
 CANDIDATE_JUDGES = ("golden_deepseek_deepseek-v4.1-flash.json", "golden_moonshotai_kimi-k3.json",
                     "golden_z-ai_glm-5.3-flash.json")
 V1_JUDGE = "golden_z-ai_glm-5.3-flash.json"
-OUT = _HERE / "judge_v2_check.json"
+OUT = ARCHIVE / "judge_v2_check.json"
 
 
 def _grades(path: Path) -> dict[str, dict[str, int]]:
@@ -154,8 +158,8 @@ def main(argv=None) -> int:
     settings = Settings()
     model = args.model or settings.judge_model or light_model_for(settings, None)
     adjudication = json.loads(ADJUDICATION.read_text(encoding="utf-8"))
-    judges = [_grades(_HERE / name) for name in CANDIDATE_JUDGES]
-    v1 = _grades(_HERE / V1_JUDGE)
+    judges = [_grades(ARCHIVE / name) for name in CANDIDATE_JUDGES]
+    v1 = _grades(ARCHIVE / V1_JUDGE)
     extra = json.loads(ADJUDICATION_EXTRA.read_text(encoding="utf-8")) if ADJUDICATION_EXTRA.exists() else None
     truth = truth_set(adjudication, judges, extra)
     query_text = {q["id"]: q["query"] for q in json.loads(GOLDEN.read_text(encoding="utf-8"))["queries"]}

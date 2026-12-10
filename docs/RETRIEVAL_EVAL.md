@@ -2,6 +2,8 @@
 
 ## Golden-set harness (2026-09-15, RAG-M6) — the gate
 
+**Current files (2026-12-10):** `eval/golden.json` (judge v2, focused excerpt, 72 queries) and `eval/baseline.json` (frozen 2026-12-10, RAGX-7/8); the judge choice rests on `eval/judge_holdout.json` / `judge_holdout_check.json`. Every older artifact named below (the September per-judge `golden_<model>.json`, `judge_adjudication*.json`, `judge_v2_check.json`, the v1-era golden and baseline, and the September–October `model_baseline_*.json` runs) moved to `eval/archive/` in EVAL-5.
+
 `oly-agent/eval/` scores the live retriever under **production settings**
 (`HYBRID_SEARCH_ENABLED` (dense-only since AUD-3), chunk_type preference,
 `min_similarity`, `top_k`, `RERANK_ENABLED`) against a graded relevance set, and
@@ -150,7 +152,7 @@ measurement.
 **Golden set re-graded.** `build_golden --judge v2` (now the default), fresh, not extended: 81 queries, 1,632 pairs, 0 left ungraded, $0.04. It is smaller than the v1 set's 2,381 pairs because v1 had accumulated candidates over several `--extend` rounds.
 - Grade distribution: 210 / 741 / 681 (0 / 1 / 2).
 - Agreement with the old grades on the 1,597 shared pairs: 0.622.
-- The old files are kept as `eval/golden_v1_head_20261209.json` and `eval/baseline_v1_head_20261209.json` (see EVAL-5).
+- The old files are kept as `eval/archive/golden_v1_head_20261209.json` and `eval/archive/baseline_v1_head_20261209.json` (EVAL-5).
 
 **Baseline re-frozen** on the v2 set: nDCG@5 **0.7563**, nrecall@5 **0.5323**, and every family is now gated.
 

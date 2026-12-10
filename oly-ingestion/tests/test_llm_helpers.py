@@ -476,13 +476,15 @@ def test_current_claude_and_openrouter_ids_have_prices_and_family_rules():
         ("claude-opus-5-5", (4.0, 20.0)), ("anthropic/claude-opus-5.5", (4.0, 20.0)),
         ("claude-opus-5", (5.0, 25.0)),
         ("claude-fable-5-2", (8.0, 40.0)), ("claude-fable-5-1", (10.0, 50.0)),
-        ("openai/gpt-6.2-sol", (1.00, 5.00)), ("openai/gpt-6.1-terra", (1.00, 5.00)),
+        ("openai/gpt-6.2-sol", (2.00, 10.00)), ("openai/gpt-6.1-terra", (0.50, 2.50)),
         ("moonshotai/kimi-k3", (0.19, 15.90)), ("moonshotai/kimi-k3.1-pro", (0.25, 8.10)),
     ):
         assert pricing_for(model) == price, model
-    # Terra's entry is its standard rate: a standard-tier call is not doubled, Sol's is.
-    assert abs(estimate_cost(1_000_000, 0, "openai/gpt-6.1-terra", service_tier="standard") - 1.0) < 1e-9
+    # Sol 6.2's entry is its standard rate (no flex endpoint): a standard-tier call
+    # is not doubled; Terra's and Sol 6.1's flex entries are.
     assert abs(estimate_cost(1_000_000, 0, "openai/gpt-6.2-sol", service_tier="standard") - 2.0) < 1e-9
+    assert abs(estimate_cost(1_000_000, 0, "openai/gpt-6.1-terra", service_tier="standard") - 1.0) < 1e-9
+    assert abs(estimate_cost(1_000_000, 0, "openai/gpt-6.1-sol", service_tier="standard") - 2.0) < 1e-9
 
     for haiku in ("claude-haiku-5-5", "anthropic/claude-haiku-5.5"):
         assert sampling_kwargs(haiku, 0.2) == {}

@@ -14,7 +14,7 @@ supports structured outputs — `require_parameters` excludes the rest).
     PYTHONUTF8=1 uv run python -m eval.openrouter_prices --mix 4250,800,750 --json prices.json
 
 Public endpoint, no API key, no cost. The default mix is one session-generation
-call from `model_baseline_20260920T190526Z.json` (Kimi K3: 38,245 input + 7,409
+call from `archive/model_baseline_20260920T190526Z.json` (Kimi K3: 38,245 input + 7,409
 cache-read + 6,594 output tokens over 9 calls). List prices are not bills:
 `price` sorting weighs OpenRouter's own blend, and a provider's cache discount
 only applies when the request lands there again.

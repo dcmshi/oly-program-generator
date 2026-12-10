@@ -451,8 +451,8 @@ oly-program-generator/
     ├── eval/                        # Retrieval + model evaluation harness
     │   ├── build_golden.py · run_eval.py · metrics.py · queries.py
     │   │                            # Golden set → golden.json, gated run vs baseline.json
-    │   ├── judge_agreement.py · judge_adjudicate.py   # Judge selection (JUDGE-1) + per-judge golden_*.json
-    │   ├── model_baseline.py        # Generation-model baseline runs (model_baseline_*.json)
+    │   ├── judge_agreement.py · judge_adjudicate.py   # Judge selection (JUDGE-1); its files are in eval/archive/
+    │   ├── model_baseline.py        # Generation-model baseline runs (model_baseline_*.json; older runs in eval/archive/)
     │   ├── context_diversity.py     # Composed-context diversity metric (AUD-3)
     │   ├── context_simulate.py      # Replays a program's session queries through compose_session_context
     │   ├── openrouter_prices.py     # Every OpenRouter endpoint's price, quantization and schema support

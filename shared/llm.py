@@ -61,14 +61,17 @@ MODEL_PRICING_PER_MTOK: dict[str, tuple[float, float]] = {
     # OpenAI via OpenRouter, flex tier (MODEL-3, 2026-10-11; standard is 2 / 10 —
     # FLEX_STANDARD_MULTIPLIER, applied by estimate_cost(service_tier="standard"))
     "openai/gpt-6.1-sol": (1.00, 5.00),
-    "openai/gpt-6.2-sol": (1.00, 5.00),      # same price as 6.1 (BUG-5)
-    # GPT 6.1 Terra: $1 / $5 is its *standard* list price; whether flex halves it
-    # is unmeasured (MODEL-5a), so it sits in _STANDARD_RATE_PRICED and is never
-    # doubled — an estimate under flex can only overstate.
-    "openai/gpt-6.1-terra": (1.00, 5.00),
+    # GPT 6.2 Sol has no flex endpoint on OpenRouter (MODEL-5a, 2026-12-10: the
+    # cheapest is Azure at $2 / $10, and a flex request is served there at that
+    # price — billed 2.2× 6.1 per session), so its entry is the standard rate.
+    "openai/gpt-6.2-sol": (2.00, 10.00),
+    # GPT 6.1 Terra: flex is half its $1 / $5 standard (openai/flex $0.50 / $2.50,
+    # MODEL-5a, 2026-12-10).
+    "openai/gpt-6.1-terra": (0.50, 2.50),
 }
-# _FLEX_TIER_PREFIXES models whose table entry is the standard rate, not flex.
-_STANDARD_RATE_PRICED = ("openai/gpt-6.1-terra",)
+# _FLEX_TIER_PREFIXES models whose table entry is the standard rate, not flex
+# (no flex endpoint), so a standard-tier call is never doubled.
+_STANDARD_RATE_PRICED = ("openai/gpt-6.2-sol",)
 DEFAULT_PRICING_PER_MTOK = MODEL_PRICING_PER_MTOK["claude-sonnet-4-6"]
 # Prompt-cache multipliers on the input rate (5-minute ephemeral cache).
 CACHE_READ_MULTIPLIER = 0.1
