@@ -13,9 +13,23 @@ _arq_pool = None
 
 _DEFAULT_REDIS_URL = "redis://127.0.0.1:6379"
 
-# In-flight guard TTL — a bit above the worker's job_timeout so a crashed
-# worker can never wedge the guard for longer than a job could actually run.
-INFLIGHT_TTL_SECONDS = 660
+# In-flight guard TTLs (BUG-39). The guard is held for as long as the job is
+# queued or running: the worker re-stamps it when the job starts, refreshes it
+# while it runs and releases it when it ends (`web.worker._holding_guard`), so
+# a TTL is only the safety net for a process that died without releasing.
+#
+# Queued: the worker runs one job at a time for ALL athletes, so a job can wait
+# behind other people's 10-minute runs (or a stopped worker) far longer than
+# one job lasts — the old 660 s from enqueue expired under a job still waiting.
+# This matches arq's own queued-job lifetime (`expires_extra_ms`, one day):
+# past it arq has dropped the job, so the guard cannot outlive a queued job
+# nor a queued job its guard.
+INFLIGHT_TTL_SECONDS = 86_400
+# Running: a bit above the worker's job_timeout, refreshed every
+# INFLIGHT_REFRESH_SECONDS, so a crashed worker can never wedge the guard for
+# longer than a job could actually run.
+INFLIGHT_RUNNING_TTL_SECONDS = 660
+INFLIGHT_REFRESH_SECONDS = 60
 
 
 class GenerationInFlightError(RuntimeError):
@@ -24,6 +38,46 @@ class GenerationInFlightError(RuntimeError):
 
 def _inflight_key(athlete_id: int) -> str:
     return f"gen_inflight:{athlete_id}"
+
+
+def _decode(value) -> str | None:
+    return value.decode() if isinstance(value, bytes) else value
+
+
+async def _claim_guard(athlete_id: int) -> None:
+    """Take the athlete's in-flight guard or raise GenerationInFlightError.
+
+    SET NX + TTL: atomic. When the guard is already held it is checked against
+    the job it names (BUG-39): with a day-long queued TTL, a guard whose job
+    arq no longer knows as queued or running (a release that failed, a job
+    arq expired) must not lock the athlete out, so it is dropped and the NX
+    claim retried once — two racing submits still yield one winner. Anything
+    uncertain (an unstamped "1" = another submit mid-enqueue, a failed status
+    lookup) counts as in flight: a paid job is never doubled on a guess."""
+    assert _arq_pool is not None
+    key = _inflight_key(athlete_id)
+    if await _arq_pool.set(key, "1", nx=True, ex=INFLIGHT_TTL_SECONDS):
+        return
+    in_flight = GenerationInFlightError(f"Athlete {athlete_id} already has a generation in flight")
+    try:
+        held = _decode(await _arq_pool.get(key))
+        if not isinstance(held, str) or held == "1":
+            raise in_flight
+        from arq.jobs import Job, JobStatus
+        status = await Job(held, _arq_pool).status()
+    except GenerationInFlightError:
+        raise
+    except Exception as e:
+        logger.warning(f"In-flight guard check failed for athlete {athlete_id} (treated as in flight): {e}")
+        raise in_flight from e
+    if status in (JobStatus.queued, JobStatus.deferred, JobStatus.in_progress):
+        raise in_flight
+    logger.warning(f"Athlete {athlete_id}: in-flight guard names job {held}, which is {status} — releasing it")
+    # only drop the guard we judged stale; a racing submit may have re-claimed it
+    if _decode(await _arq_pool.get(key)) == held:
+        await _arq_pool.delete(key)
+    if not await _arq_pool.set(key, "1", nx=True, ex=INFLIGHT_TTL_SECONDS):
+        raise in_flight
 
 
 def resolve_redis_dsn(redis_url: str = "") -> str:
@@ -82,8 +136,7 @@ async def submit_generation(athlete_id: int, dry_run: bool = False, request_id: 
     # One in-flight generation per athlete — double-clicks otherwise queue N
     # serial paid jobs producing duplicate drafts while the UI polls only the
     # newest (WEB-L2). SET NX + TTL: atomic, and self-releasing if a worker dies.
-    if not await _arq_pool.set(_inflight_key(athlete_id), "1", nx=True, ex=INFLIGHT_TTL_SECONDS):
-        raise GenerationInFlightError(f"Athlete {athlete_id} already has a generation in flight")
+    await _claim_guard(athlete_id)
     # athlete_id is the job's first positional arg, so ownership travels with the
     # job payload itself — no separate owner key that could race the enqueue or
     # outlive/under-live the job (W-L4).
@@ -122,8 +175,7 @@ async def submit_session_regeneration(athlete_id: int, program_id: int, week: in
     athlete_id is again the first positional arg (ownership, W-L4)."""
     if _arq_pool is None:
         raise RuntimeError("ARQ pool not initialised — is Redis running?")
-    if not await _arq_pool.set(_inflight_key(athlete_id), "1", nx=True, ex=INFLIGHT_TTL_SECONDS):
-        raise GenerationInFlightError(f"Athlete {athlete_id} already has a generation in flight")
+    await _claim_guard(athlete_id)
     try:
         job = await _arq_pool.enqueue_job("run_session_regeneration", athlete_id, program_id, week, day,
                                           note=note, request_id=request_id)

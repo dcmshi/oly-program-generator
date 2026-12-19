@@ -367,3 +367,45 @@ def test_prose_is_not_mistaken_for_a_table():
     assert not chunker._is_table("One sentence.\nAnother line.\nA third line with | one pipe.")
     assert chunker._is_table("A | B | C\n1 | 2 | 3\n4 | 5 | 6")
 
+
+# ── BUG-58: the keep-together extension is bounded ────────────────────
+
+def test_keep_together_extension_is_bounded():
+    """Every boundary of a notation listing "splits a pattern" (the patterns' \\s*
+    spans the blank line), so the extension never stopped: 60 such paragraphs at
+    chunk_size=120 came out as one chunk of ~4,000 tokens."""
+    from processors.tokens import count_tokens
+
+    from shared.constants import KEEP_TOGETHER_MAX_EXTENSION
+    chunker = SemanticChunker(chunk_size_override=120, chunk_overlap_override=20)
+    paragraphs = ["70%/3x2 75%/3x2 80%/2x2 85%/2x2"] * 60
+    chunks = chunker._chunk_section("\n\n".join(paragraphs))
+    bound = KEEP_TOGETHER_MAX_EXTENSION * 120
+    assert len(chunks) > 5
+    assert max(count_tokens(c) for c in chunks) <= bound
+    # nothing lost: every paragraph is still there (the tail overlap may repeat some)
+    assert sum(c.count("70%/3x2") for c in chunks) >= 60
+
+
+def test_keep_together_still_extends_a_chunk_within_the_bound():
+    chunker = SemanticChunker(chunk_size_override=40, chunk_overlap_override=5)
+    first = "The snatch is trained four times a week in this phase of the block, usually for " * 2 + "5"
+    second = "x3 @ 72% and then the pulls follow."
+    third = "Nothing here needs to stay with the paragraph above. " * 6
+    chunks = chunker._chunk_section("\n\n".join([first, second, third]))
+    assert any(first in c and second in c for c in chunks)          # the scheme was not cut at "5 | x3 @ 72%"
+
+
+def test_a_table_with_a_caption_line_keeps_caption_and_column_header_in_every_piece():
+    """BUG-57: a JATS table arrives as one block whose first line is the caption."""
+    from processors.tokens import count_tokens
+    chunker = SemanticChunker()
+    caption, header = "Table 2 Weekly loading of the snatch.", "Week\tExercise\tSets\tReps\tIntensity"
+    rows = [f"{w}\tSnatch\t5\t2\t{70 + w}%" for w in range(1, 400)]
+    table = "\n".join([caption, header, *rows])
+    assert chunker._is_table(table)
+    pieces = chunker._split_long_paragraph(table)
+    assert len(pieces) > 1
+    assert all(p.splitlines()[:2] == [caption, header] for p in pieces)
+    assert all(count_tokens(p) <= chunker.chunk_size for p in pieces)
+    assert [r for p in pieces for r in p.splitlines()[2:]] == rows

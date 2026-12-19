@@ -361,3 +361,50 @@ def test_add_web_texts_caches_none_only_for_a_permanent_failure(tmp_path):
     with patch.object(pa, "fetch_web_article", return_value=("late text", True)) as f:
         assert pa.add_web_texts(cur, {}, {1, 2, 3, 4}, cache_path) == 3
     assert sorted(c.args[0] for c in f.call_args_list) == ["http://a/boom", "http://a/timeout"]
+
+
+# ── BUG-59: forms the audit did not recognise ─────────────────────────
+
+def test_volume_increase_is_supported_as_a_percentage_over_one():
+    """ "increase volume by 20%" → volume_modifier 1.2 was judged against
+    {1.2, 120, -20}, found unsupported and stripped at the end of every ingest."""
+    _, unsup = audit_principle({"volume_modifier": 1.2}, {}, text_numbers("Increase volume by 20% in week two."))
+    assert not unsup
+    _, unsup = audit_principle({"volume_modifier": 1.2}, {}, text_numbers("Volume rises to 120% of the base week."))
+    assert not unsup
+    _, unsup = audit_principle({"volume_modifier": 1.2}, {}, text_numbers("Increase volume by 30% in week two."))
+    assert [c.key for c in unsup] == ["volume_modifier"]             # still an invented number
+
+
+def test_fraction_words_support_a_modifier():
+    for text, value in [("Cut the volume by a quarter before the meet.", 0.75),
+                        ("Volume falls to three-quarters of the peak week.", 0.75),
+                        ("Reduce the number of lifts by one third.", 0.67),
+                        ("Do two-thirds of the usual volume.", 0.67),
+                        ("Do two thirds of the usual volume.", 0.66),
+                        ("Halve the volume: do half the lifts.", 0.5),
+                        ("Double the volume of pulls.", 2.0),
+                        ("Raise the volume by a quarter.", 1.25)]:
+        _, unsup = audit_principle({"volume_modifier": value}, {}, text_numbers(text))
+        assert not unsup, (text, value)
+    # an ordinal is not a fraction, and a fraction word does not support any number
+    assert 0.33 not in text_numbers("In the third week the load drops.")
+    _, unsup = audit_principle({"volume_modifier": 0.6}, {}, text_numbers("Cut the volume by a quarter."))
+    assert unsup
+
+
+def test_text_numbers_reads_a_leading_dot_decimal():
+    assert 0.5 in text_numbers("a make rate under .5 means the load is too high")
+    assert 0.75 in text_numbers("(.75 of the best result)")
+    nums = text_numbers("see section 1.2.5 and version v.5")
+    assert 0.5 not in nums                                          # not a decimal: part of a longer token
+
+
+def test_text_numbers_reads_a_decimal_comma_but_not_a_thousands_separator():
+    """The Russian translations print 0,7 and 2,5 kg."""
+    assert {0.7, 2.5, 92.5} <= text_numbers("an intensity coefficient of 0,7; add 2,5 kg; lifts at 92,5%")
+    _, unsup = audit_principle({}, {"recent_make_rate": {"lt": 0.7}}, text_numbers("a success rate of 0,7"))
+    assert not unsup
+    nums = text_numbers("1,000 lifts a month and 12,500 kg a week")
+    assert {1000, 12500} <= nums and 1.0 not in nums and 12.5 not in nums and 12.50 not in nums
+    assert not {1.2, 2.3} & text_numbers("weeks 1,2,3 are loading weeks")        # a list, not decimals

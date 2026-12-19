@@ -12,11 +12,14 @@ week, GPP shares filed as volume modifiers).
 A claim is *supported* when the value — or an equivalent form of it — occurs as
 a number in the source's text:
 
-  * volume_modifier v: v, v×100 ("60 %") or (1−v)×100 ("reduce by 40 %")
+  * volume_modifier v: v, v×100 ("60 %"), (1−v)×100 ("reduce by 40 %"), 1−v
+    ("cut by a quarter") and, above 1, (v−1)×100 ("increase by 20 %") and v−1
   * rest_between_sets_min s: s or s/60 (minutes)
   * fractional comparisons (recent_make_rate 0.7): v or v×100
   * a range "a–b" in the text also supports its midpoint
-  * number words (one … twenty, once, twice) count as numbers
+  * number words (one … twenty, once, twice, double) and fraction words
+    ("a quarter", "two-thirds") count as numbers; so do `.5` and a decimal
+    comma (`0,7` — never a thousands separator, `1,000`)
 
 Source text is every chunk the source contains (`chunk_sources`, quarantined
 rows included) plus, for books and papers, the full extracted file text from
@@ -73,9 +76,26 @@ _NUMBER_WORDS = {
     "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
     "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20, "thirty": 30,
     "forty": 40, "fifty": 50, "sixty": 60, "ninety": 90, "half": 0.5,
+    "double": 2, "doubled": 2, "doubles": 2, "doubling": 2,
 }
 _NUM = r"\d+(?:\.\d+)?"
-_NUMBER_RE = re.compile(r"(?<![\w.])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?![\d])")
+# `.5` counts (BUG-59) unless the dot belongs to a longer token ("1.2.5", "v.5").
+_NUMBER_RE = re.compile(r"(?<![\w.])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?|\.\d+)(?![\d])")
+# BUG-59: a decimal comma ("0,7", "2,5 kg" — the Russian translations). One or
+# two digits after the comma only: three are a thousands separator ("1,000"),
+# and a comma on either side makes it a list ("1,2,3"). The two integers are
+# still read as well, so this only ever adds a reading.
+_DECIMAL_COMMA_RE = re.compile(r"(?<![\w.,])(\d+),(\d{1,2})(?!\d|,\s?\d)")
+# BUG-59: "a quarter", "one third", "two-thirds", "three quarters". The numerator
+# is required, so an ordinal ("the third week") is not a fraction. Thirds are
+# given both ways a model rounds them (0.33 / 0.34, 0.66 / 0.67).
+_FRACTION_NUMERATORS = {"a": 1, "one": 1, "two": 2, "three": 3, "four": 4}
+_FRACTION_DENOMINATORS = {"third": 3, "quarter": 4, "fourth": 4, "fifth": 5}
+_FRACTION_RE = re.compile(
+    r"\b(" + "|".join(_FRACTION_NUMERATORS) + r")[- ](" + "|".join(_FRACTION_DENOMINATORS) + r")s?\b"
+    r"(?!\s+(?:week|day|month|year|session|set|rep|phase|block|cycle|attempt|time|place|pull|squat)s?\b)",
+    re.IGNORECASE,
+)
 # BUG-20: a sets × reps "x" is a word character, so the lookbehind above hid the
 # number after it ("5x3" read only 5, and a correct recommendation of 3 was
 # stripped). Before scanning, such an x (after a digit, a %, a closing bracket,
@@ -104,6 +124,14 @@ def text_numbers(text: str) -> set[float]:
     text = _TIMES_RE.sub(" ", text)
     for m in _NUMBER_RE.finditer(text):
         nums.add(_key(m.group(1).replace(",", "")))
+    for m in _DECIMAL_COMMA_RE.finditer(text):
+        nums.add(_key(f"{m.group(1)}.{m.group(2)}"))
+    for m in _FRACTION_RE.finditer(text):
+        num, den = _FRACTION_NUMERATORS[m.group(1).lower()], _FRACTION_DENOMINATORS[m.group(2).lower()]
+        if num < den:
+            nums.add(_key(num / den))
+            if den == 3:                 # 0.33 / 0.34 and 0.66 / 0.67: either rounding, of v or of 1 − v
+                nums |= {_key(int(num / den * 100) / 100), _key(int(num / den * 100) / 100 + 0.01)}
     for m in _RANGE_RE.finditer(text):
         a, b = float(m.group(1)), float(m.group(2))
         nums.add(_key((a + b) / 2))
@@ -136,7 +164,10 @@ def claim_forms(claim: Claim) -> set[float]:
     v = claim.value
     forms = {v}
     if claim.key == "volume_modifier":
-        forms |= {v * 100, (1 - v) * 100}
+        # "to 60 %", "reduce by 40 %", "cut by a quarter" (1 − v, as a fraction)
+        forms |= {v * 100, (1 - v) * 100, 1 - v}
+        if v > 1:                        # "increase by 20 %" / "by a quarter" (BUG-59)
+            forms |= {(v - 1) * 100, v - 1}
     elif claim.key == "rest_between_sets_min":
         forms.add(v / 60)
     elif 0 < v < 1:                      # recent_make_rate 0.7 ↔ "70 %"

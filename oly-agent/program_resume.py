@@ -15,6 +15,7 @@ from decimal import Decimal
 
 from max_test import MAX_TEST_LABEL
 from models import ProgramPlan, SessionTemplate, WeekTarget
+from program_audit import attach_complex_definitions
 
 from shared.db import execute, fetch_all
 
@@ -80,8 +81,10 @@ def load_resume(conn, program_id: int, athlete_id: int) -> dict:
 
 def load_saved_sessions(conn, program_id: int) -> tuple[dict, dict | None, list[int]]:
     """(saved sessions by (week, day), the max-test session or None, ids of the
-    sessions stored empty). Read-only; shared by the resume and FEAT-1's
-    single-session regenerate."""
+    sessions stored empty). Read-only; shared by the resume, FEAT-1's
+    single-session regenerate and the audit repair. A saved complex carries its
+    definition as `complex`, as a freshly generated one does, so the replay
+    counts its components (BUG-27)."""
     sessions = fetch_all(conn, "SELECT id, week_number, day_number, session_label, focus_area FROM program_sessions "
                                "WHERE program_id = %s ORDER BY week_number, day_number, id", (program_id,))
     exercises = fetch_all(conn, """
@@ -92,6 +95,7 @@ def load_saved_sessions(conn, program_id: int) -> tuple[dict, dict | None, list[
         by_session.setdefault(ex["session_id"], []).append(
             {k: (float(v) if isinstance(v, Decimal) else v)     # numeric columns arrive as Decimal
              for k, v in ex.items() if k not in ("id", "session_id", "created_at")})
+    attach_complex_definitions(conn, [ex for exs in by_session.values() for ex in exs], fetch=fetch_all)
     saved: dict[tuple[int, int], dict] = {}
     max_test, empty = None, []
     for s in sessions:

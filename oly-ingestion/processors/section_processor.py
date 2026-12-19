@@ -283,6 +283,21 @@ def rollback_loaders(*loaders) -> None:
             logger.warning(f"Rollback of {type(loader).__name__} connection failed (non-fatal): {rb_err}")
 
 
+def mark_run_failed(structured_loader, run_id: int, error: BaseException, error_details: dict) -> None:
+    """Mark an `ingestion_runs` row failed after `error`, for both entry points'
+    run-level handlers (REFAC-7). The caller rolls the loaders back first —
+    after a SQL error `fail_run` raises on the aborted transaction. A `fail_run` that fails
+    anyway (the connection is gone) is logged, never raised: the caller is
+    about to re-raise or report `error`, and a run stop (`LLMRunStop`, Ctrl-C)
+    replaced by a plain Exception here would be swallowed by a per-article
+    `except Exception` and the loop would carry on."""
+    try:
+        structured_loader.fail_run(run_id, error_message=str(error) or type(error).__name__,
+                                   error_details=error_details)
+    except Exception as e:                       # noqa: BLE001 — the original error matters more
+        logger.error(f"Could not mark ingestion run #{run_id} failed: {e}")
+
+
 def run_quarantine_pass(source_id: int, settings) -> int | None:
     """Run quarantine_chunks.py over one source (JEV-1a) at the end of an ingest
     so indexes / TOCs / reference lists never wait for a manual pass. Needs

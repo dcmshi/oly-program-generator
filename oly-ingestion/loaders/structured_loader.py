@@ -510,11 +510,18 @@ class StructuredLoader:
         cursor.close()
 
     def update_run_progress(
-        self, run_id: int, pages_processed: int, last_processed_page: int
+        self, run_id: int, pages_processed: int, last_processed_page: int,
+        counters: dict | None = None,
     ) -> None:
         """Checkpoint progress so a failed run can be resumed, with a heartbeat
         (`checkpoint_data.heartbeat_at`): it is how a later run tells a crashed
-        `processing` run from a live one (BUG-4, `latest_unfinished_run`)."""
+        `processing` run from a live one (BUG-4, `latest_unfinished_run`).
+
+        `counters`, when given, is what the sections before `last_processed_page`
+        produced (chunks, principles, …). It is kept as `checkpoint_data.counters`
+        so a resumed run starts its stats there and the completed run's totals
+        cover the whole file (BUG-53, `run_counters`)."""
+        extra = {} if counters is None else {"counters": _json_safe(counters)}
         cursor = self.conn.cursor()
         cursor.execute(
             """
@@ -524,12 +531,35 @@ class StructuredLoader:
                    status = 'processing',
                    checkpoint_data = COALESCE(checkpoint_data, '{}'::jsonb)
                                      || jsonb_build_object('heartbeat_at', LOCALTIMESTAMP)
+                                     || %s::jsonb
              WHERE id = %s
             """,
-            (pages_processed, last_processed_page, run_id),
+            (pages_processed, last_processed_page, Json(extra), run_id),
         )
         self.conn.commit()
         cursor.close()
+
+    def run_counters(self, run_id: int) -> dict:
+        """The counters a run's last checkpoint recorded (`update_run_progress`),
+        for a resume to start from (BUG-53). A run checkpointed before counters
+        were kept falls back to the stats its `fail_run` stored
+        (`error_details.result`) — those include sections past the checkpoint,
+        which the resume repeats, so they can run slightly high. `{}` when the
+        run recorded neither."""
+        cursor = self.conn.cursor()
+        try:
+            cursor.execute(
+                """
+                SELECT COALESCE(checkpoint_data->'counters', error_details->'result')
+                  FROM ingestion_runs
+                 WHERE id = %s
+                """,
+                (run_id,),
+            )
+            row = cursor.fetchone()
+        finally:
+            cursor.close()
+        return row[0] if row and isinstance(row[0], dict) else {}
 
     def complete_run(self, run_id: int, stats: dict) -> None:
         """Mark a run as completed and record final stats + duration."""
@@ -585,29 +615,45 @@ class StructuredLoader:
         cursor.close()
         logger.error(f"  Ingestion run #{run_id} marked failed: {error_message}")
 
-    def latest_unfinished_run(self, file_hash: str | None, stale_minutes: int) -> dict | None:
+    def latest_unfinished_run(self, file_hash: str | None, stale_minutes: int,
+                              source_id: int | None = None) -> dict | None:
         """The newest `failed`, `started` or `processing` run of this file, as
         `{id, status, last_processed_page, config_snapshot, stale}`, else None.
         `stale` is True when nothing — neither the start nor a checkpoint's
         heartbeat — happened in the last `stale_minutes`: a crash or kill that
         never reached `fail_run` (BUG-4). Whether to resume it is the caller's
-        call (`pipeline.resume_decision`)."""
+        call (`pipeline.resume_decision`).
+
+        BUG-55: with `source_id`, only that source's runs count — the same file
+        ingested under another title is another source, and its checkpoint says
+        nothing about this one. And an unfinished run made before a completed
+        run of the same file and source is never returned: the file has been
+        ingested whole since, so that checkpoint is history, not a place to
+        resume (a run abandoned for its settings used to come back when the
+        settings did)."""
         if not file_hash:
             return None
+        source_filter = "AND r.source_id = %s" if source_id is not None else ""
+        params = (stale_minutes, file_hash) + ((source_id,) if source_id is not None else ())
         cursor = self.conn.cursor()
         try:
             cursor.execute(
-                """
-                SELECT id, status::text, last_processed_page, config_snapshot,
-                       LOCALTIMESTAMP - GREATEST(started_at, COALESCE(
-                           (checkpoint_data->>'heartbeat_at')::timestamp, started_at))
+                f"""
+                SELECT r.id, r.status::text, r.last_processed_page, r.config_snapshot,
+                       LOCALTIMESTAMP - GREATEST(r.started_at, COALESCE(
+                           (r.checkpoint_data->>'heartbeat_at')::timestamp, r.started_at))
                            > make_interval(mins => %s) AS stale
-                  FROM ingestion_runs
-                 WHERE file_hash = %s AND status IN ('failed', 'started', 'processing')
-                 ORDER BY started_at DESC, id DESC
+                  FROM ingestion_runs r
+                 WHERE r.file_hash = %s AND r.status IN ('failed', 'started', 'processing')
+                   {source_filter}
+                   AND NOT EXISTS (
+                       SELECT 1 FROM ingestion_runs done
+                        WHERE done.file_hash = r.file_hash AND done.source_id = r.source_id
+                          AND done.status = 'completed' AND done.id > r.id)
+                 ORDER BY r.started_at DESC, r.id DESC
                  LIMIT 1
                 """,
-                (stale_minutes, file_hash),
+                params,
             )
             row = cursor.fetchone()
         finally:

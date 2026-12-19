@@ -106,3 +106,71 @@ def test_upload_preview_then_confirm_redirects_to_the_program():
 def test_upload_rejects_other_files():
     r = _client().post("/import/preview", files={"file": ("plan.xlsx", b"PK", "application/octet-stream")})
     assert r.status_code == 200 and ".csv sheet" in r.text
+
+
+# ── BUG-40: the import routes get a body cap sized for the advertised limit ──
+
+_PREVIEW = {"kind": "csv", "weeks": 1, "sessions": 1, "sessions_per_week": 1, "rows": 2,
+            "unmapped": [], "previous": [], "default_name": "block (imported)"}
+
+
+def _csv_of(size: int) -> str:
+    """A CSV of about `size` bytes: the sample sheet, padded with exercise rows."""
+    row = "Back Squat,75,4x5,,,,,\n"
+    return CSV + row * ((size - len(CSV)) // len(row))
+
+
+def _patched_conn():
+    return patch("web.routers.import_program._with_conn",
+                 side_effect=lambda fn, *a, **k: _PREVIEW if fn is pi.preview else 77)
+
+
+def test_a_105_kb_csv_previews():
+    """It used to get a bare `413 Request body too large (max 64 KB)`."""
+    body = _csv_of(105 * 1024).encode()
+    assert len(body) > 100 * 1024
+    with _patched_conn():
+        r = _client().post("/import/preview", files={"file": ("block.csv", body, "text/csv")})
+    assert r.status_code == 200 and "block (imported)" in r.text and 'name="text"' in r.text
+    assert 'action="/import" enctype="multipart/form-data"' in r.text     # confirm is no longer urlencoded
+
+
+def test_a_file_over_the_limit_gets_the_import_page_error():
+    limit_kb = pi.IMPORT_MAX_BYTES // 1024
+    for size in (pi.IMPORT_MAX_BYTES + 2048,          # reaches the router's own check
+                 3 * pi.IMPORT_MAX_BYTES):            # past the middleware cap: sent back to the page
+        with _patched_conn() as wc:
+            r = _client().post("/import/preview", files={"file": ("block.csv", _csv_of(size).encode(), "text/csv")})
+        assert r.status_code == 200 and f"The file is over {limit_kb} KB." in r.text, size
+        assert "Import a program" in r.text and not wc.called, size
+
+
+def test_confirm_takes_a_file_near_the_limit_as_the_browser_posts_it():
+    """The confirm form is multipart and a browser sends the hidden field with
+    CRLF line ends — bigger than the file, and still accepted."""
+    text = _csv_of(pi.IMPORT_MAX_BYTES - 1024)
+    posted = text.replace("\n", "\r\n")
+    assert len(text.encode()) <= pi.IMPORT_MAX_BYTES < len(posted.encode())
+    fields = {"text": (None, posted), "filename": (None, "block.csv"), "name": (None, "Block"),
+              "phase": (None, "general_prep"), "mode": (None, "train")}
+    with _patched_conn() as wc:
+        r = _client().post("/import", files=fields, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/program/77"
+    assert wc.call_args.args[3] == posted and wc.call_args.kwargs["name"] == "Block"
+
+
+def test_confirm_refuses_text_over_the_limit():
+    fields = {"text": (None, _csv_of(pi.IMPORT_MAX_BYTES + 2048)), "filename": (None, "block.csv"),
+              "name": (None, "Block"), "phase": (None, "general_prep")}
+    with _patched_conn() as wc:
+        r = _client().post("/import", files=fields, follow_redirects=False)
+    assert r.status_code == 200 and f"The file is over {pi.IMPORT_MAX_BYTES // 1024} KB." in r.text
+    assert not wc.called
+
+
+def test_other_posts_keep_the_64_kb_cap():
+    with patch("web.queries.profile.update_profile", return_value=None) as update:
+        r = _client().post("/profile/update", data={"name": "x" * (65 * 1024), "level": "intermediate"})
+    assert r.status_code == 413 and "max 64 KB" in r.text and not update.called
+    # and a GET /import with no flag shows no error
+    assert "The file is over" not in _client().get("/import").text

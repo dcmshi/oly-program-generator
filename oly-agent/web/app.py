@@ -16,6 +16,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from program_import import IMPORT_MAX_BYTES
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
@@ -71,9 +72,10 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # ty
 app.add_middleware(SlowAPIMiddleware)
 
 
-# ── Request body size cap (64 KB) ─────────────────────────────
+# ── Request body size cap (64 KB; the import routes get their own) ──
 class ContentSizeLimitMiddleware:
-    """64 KB request-body cap (pure ASGI).
+    """64 KB request-body cap (pure ASGI); the two import POSTs get
+    `_IMPORT_MAX_BODY` (BUG-40).
 
     Checks Content-Length up front AND pre-reads streamed chunks up to the cap
     — a chunked request carries no Content-Length, and the old header-only
@@ -81,9 +83,20 @@ class ContentSizeLimitMiddleware:
     buffered here (bounded by the cap) and replayed to the app, so downstream
     parsing is untouched; oversized requests are answered 413 before the app
     ever sees them.
+
+    BUG-40: `/import` advertises `IMPORT_MAX_BYTES` (512 KB) but sat under the
+    64 KB cap, so a 105 KB sheet got a bare 413. The import POSTs are capped at
+    2 × the file limit + 64 KB instead: the confirm step posts the previewed
+    text back as a multipart field, where a browser rewrites every LF as CRLF
+    (at worst doubling it), plus the framing and the other fields. That also
+    leaves room for a file somewhat over the limit to reach the router, whose
+    own size check answers with the styled import page; past the cap the
+    request is redirected to that page with the same message.
     """
 
     _MAX_BODY = 64 * 1024  # enough for any session log form
+    _IMPORT_MAX_BODY = 2 * IMPORT_MAX_BYTES + 64 * 1024
+    _IMPORT_PATHS = frozenset({"/import", "/import/preview"})
 
     def __init__(self, app):
         self.app = app
@@ -92,13 +105,17 @@ class ContentSizeLimitMiddleware:
         if scope["type"] != "http" or scope.get("method") not in ("POST", "PUT", "PATCH"):
             return await self.app(scope, receive, send)
 
+        is_import = scope.get("method") == "POST" and scope.get("path", "").rstrip("/") in self._IMPORT_PATHS
+        max_body = self._IMPORT_MAX_BODY if is_import else self._MAX_BODY
+        reject = self._reject_import if is_import else self._reject
+
         content_length = next(
             (v for k, v in scope.get("headers", []) if k == b"content-length"), None
         )
         if content_length is not None:
             try:
-                if int(content_length) > self._MAX_BODY:
-                    return await self._reject(send)
+                if int(content_length) > max_body:
+                    return await reject(send)
             except ValueError:
                 pass
 
@@ -110,8 +127,8 @@ class ContentSizeLimitMiddleware:
             if message["type"] != "http.request":
                 break
             received += len(message.get("body", b""))
-            if received > self._MAX_BODY:
-                return await self._reject(send)
+            if received > max_body:
+                return await reject(send)
             if not message.get("more_body"):
                 break
 
@@ -132,6 +149,17 @@ class ContentSizeLimitMiddleware:
                         (b"content-length", str(len(body)).encode())],
         })
         await send({"type": "http.response.body", "body": body})
+
+    @staticmethod
+    async def _reject_import(send):
+        """An over-cap import goes back to the import page, which shows the
+        importer's own "file is over N KB" error instead of a bare 413."""
+        await send({
+            "type": "http.response.start",
+            "status": 303,
+            "headers": [(b"location", b"/import?too_large=1"), (b"content-length", b"0")],
+        })
+        await send({"type": "http.response.body", "body": b""})
 
 
 app.add_middleware(ContentSizeLimitMiddleware)

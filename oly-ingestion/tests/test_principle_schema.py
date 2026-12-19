@@ -144,3 +144,22 @@ def test_windows_never_emit_a_tail_the_previous_window_contains():
         if len(windows) > 1:                                          # the last one isn't inside the one before
             assert (len(windows) - 2) * step + _PRINCIPLE_WINDOW < n
     assert [len(w) for w in PrincipleExtractor._windows("a" * 15_001)] == [8_000, 7_501]
+
+
+def test_a_failed_window_raises_instead_of_reading_as_no_principles():
+    """BUG-54: `_extract_window` caught every Exception — retries exhausted, a
+    timeout, unparseable JSON — and returned [], so the section counted as done
+    and the checkpoint moved past it. It raises; `extract` lets it through."""
+    import pytest
+    extractor = PrincipleExtractor(MagicMock(llm_model="moonshotai/kimi-k3", llm_max_tokens=100))
+    extractor._client = MagicMock()
+    with patch("processors.principle_extractor.create_message_growing", side_effect=TimeoutError("read timed out")):
+        with pytest.raises(TimeoutError):
+            extractor._extract_window("text", "Book")
+        with pytest.raises(TimeoutError):
+            extractor.extract("text", "Book", 1)
+    bad = MagicMock()
+    bad.content = [MagicMock(text="not json at all")]
+    with patch("processors.principle_extractor.create_message_growing", return_value=bad), \
+            pytest.raises(ValueError):
+        extractor._extract_window("text", "Book")

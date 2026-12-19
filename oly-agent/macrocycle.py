@@ -11,7 +11,10 @@ neighbour (up to the level's maximum), otherwise that block is shortened.
 
 When a block completes, `reflow` re-fits what remains:
   * competition date → the tail is re-planned from the weeks actually left, so
-    a late or early finish never pushes the peak off the meet;
+    a late or early finish never pushes the peak off the meet. The tail never
+    goes back to a phase before the one just completed (no second general-prep
+    opener, BUG-25), and always ends in exactly one realization block: after
+    intensification it is the realization block alone (BUG-26);
   * a held phase (the outcome verdict repeats it) becomes the next block —
     without a meet it is inserted and the plan grows; with a meet it replaces
     the next preparatory block, and is skipped when only intensification /
@@ -100,6 +103,27 @@ def plan_blocks(level: str, total_weeks: int, *, competition: bool) -> list[dict
     return prep + [inten, real]
 
 
+def _meet_tail(level: str, completed_phase: str, weeks_left: int) -> list[dict]:
+    """The blocks from now to the meet after a `completed_phase` block (never
+    realization). Always ends in the one realization block, and never holds a
+    phase earlier than the one just completed:
+
+      * after intensification only the peak is left — realization alone,
+        max(1, min(weeks_left, the level's block maximum)) weeks. Re-planning
+        gave a second intensification with 5 weeks left, and no block at all
+        (so no peak) with 8-13 days left (BUG-26);
+      * otherwise the weeks left are laid out afresh; a meet under
+        BLOCK_WEEKS_MIN weeks away (or already past) still gets a realization
+        block of at least one week, and the layout's general-prep opener
+        becomes accumulation — the macrocycle already has its opener (BUG-25).
+        A *held* general prep is put back by `reflow`."""
+    if completed_phase == "intensification":
+        top = BLOCK_WEEKS_MAX_BY_LEVEL[_level(level)]
+        return [{"phase": "realization", "weeks": max(1, min(weeks_left, top)), "note": "peak for the meet"}]
+    tail = plan_blocks(level, max(1, weeks_left), competition=True)
+    return [{**b, "phase": "accumulation"} if b["phase"] == "general_prep" else b for b in tail]
+
+
 def reflow(blocks: list[dict], completed_index: int, verdict: dict | None, level: str,
            weeks_to_competition: int | None) -> tuple[list[dict], str]:
     """The block list after block `completed_index` finished, plus a one-line
@@ -115,8 +139,7 @@ def reflow(blocks: list[dict], completed_index: int, verdict: dict | None, level
     if weeks_to_competition is not None:
         if held_phase == "realization":
             return done, ""                  # the peak is done — never plan a second one
-        tail = (plan_blocks(level, weeks_to_competition, competition=True)
-                if weeks_to_competition >= BLOCK_WEEKS_MIN else [])
+        tail = _meet_tail(level, held_phase, weeks_to_competition)
         if not hold:
             return done + tail, ""
         if tail and tail[0]["phase"] not in _PROTECTED_PHASES:

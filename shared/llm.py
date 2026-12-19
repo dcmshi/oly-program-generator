@@ -261,6 +261,14 @@ class LLMAccountError(LLMRunStop):
     "parse failure" (2026-12-09: the OpenRouter key expired mid-session)."""
 
 
+class LLMDeadlineExceeded(TimeoutError):
+    """The caller's `deadline` (create_message_with_retries) passed, or the next
+    wait would outlast it, before a reply arrived (BUG-29). An ordinary
+    Exception — one call ran out of time, the run itself is not stopped — so
+    generate's attempt loop logs it and then ends the session at its own
+    deadline check. `__cause__` is the last transient error, when there was one."""
+
+
 # Account-level refusals: no retry, stop the run (403 is not here — OpenRouter
 # uses it for a moderation flag on one request)
 ACCOUNT_ERROR_STATUS_CODES = frozenset({401, 402})
@@ -658,7 +666,8 @@ def record_spend(role: str | None, model: str | None, response, *, batch: bool =
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 529})
 
 
-def create_message_with_retries(client, *, max_attempts: int = 3, base_delay: float = 2.0, **kwargs):
+def create_message_with_retries(client, *, max_attempts: int = 3, base_delay: float = 2.0,
+                                deadline: float | None = None, **kwargs):
     """client.messages.create with exponential backoff on transient errors.
 
     Retries connection errors, timeouts, rate limits, 5xx/overloaded
@@ -674,12 +683,20 @@ def create_message_with_retries(client, *, max_attempts: int = 3, base_delay: fl
 
     `spend_role` (ocr / contextualize / principles / …) files the call in the
     open spend ledgers (COST-2); it is not sent.
+
+    `deadline` (a time.monotonic() timestamp, the job deadline; BUG-29) bounds
+    the whole call, waits that don't spend an attempt included: every send
+    gets the time left as its timeout when that is shorter than the request
+    timeout, and LLMDeadlineExceeded is raised instead of a send once it has
+    passed, or instead of a wait (429, flex retry, backoff) that would reach
+    it. Without one nothing changes.
     """
     from anthropic import APIConnectionError, APIStatusError
 
     from shared.constants import (
         FLEX_UNAVAILABLE_RETRIES,
         FLEX_UNAVAILABLE_RETRY_S,
+        LLM_REQUEST_TIMEOUT_S,
         RATE_LIMIT_MAX_WAITS,
         RATE_LIMIT_RETRY_S,
     )
@@ -691,10 +708,34 @@ def create_message_with_retries(client, *, max_attempts: int = 3, base_delay: fl
     flex = True
     flex_retries = 0
     seen_wait = float(_flex_decision["waited_at"])
+
+    def _wait(delay: float) -> None:
+        """Sleep before a re-send — or, when the wait would reach the deadline
+        (no re-send could follow it), stop now."""
+        if deadline is not None and time.monotonic() + delay >= deadline:
+            raise LLMDeadlineExceeded(
+                f"job deadline reached while waiting to retry the LLM call (last error: {last_exc})"
+            ) from last_exc
+        time.sleep(delay)
+
     while True:
         attempt += 1
         try:
             request = {**request_extras(client, kwargs.get("model"), flex=flex), **kwargs}
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LLMDeadlineExceeded(
+                        "job deadline reached before the LLM call could be sent"
+                        + (f" (last error: {last_exc})" if last_exc else "")
+                    ) from last_exc
+                # the time left, when shorter than this request's own timeout
+                # (the caller's, else the client's LLM_REQUEST_TIMEOUT_S)
+                own = request.get("timeout")
+                limit = float(own) if isinstance(own, (int, float)) and not isinstance(own, bool) else (
+                    LLM_REQUEST_TIMEOUT_S if own is None else None)
+                if limit is not None and remaining < limit:
+                    request["timeout"] = remaining
             original_schema = _adapt_schema_request(request)
             response = client.messages.create(**request)
             error = _error_body(response)
@@ -712,7 +753,7 @@ def create_message_with_retries(client, *, max_attempts: int = 3, base_delay: fl
                     flex_retries += 1
                     logger.warning(f"Flex tier unavailable ({e}); retrying flex in {FLEX_UNAVAILABLE_RETRY_S:.0f}s "
                                    f"({flex_retries}/{FLEX_UNAVAILABLE_RETRIES})")
-                    time.sleep(FLEX_UNAVAILABLE_RETRY_S)
+                    _wait(FLEX_UNAVAILABLE_RETRY_S)
                     continue
                 choice = _flex_fallback_choice(getattr(client, "flex_fallback", "ask") or "ask",
                                                kwargs.get("model", "?"), e, seen_wait)
@@ -744,7 +785,7 @@ def create_message_with_retries(client, *, max_attempts: int = 3, base_delay: fl
                     pass
                 delay = max(RATE_LIMIT_RETRY_S, retry_after or 0.0)
                 logger.warning(f"Rate limited (429); waiting {delay:.0f}s ({rate_limit_waits}/{RATE_LIMIT_MAX_WAITS})")
-                time.sleep(delay)
+                _wait(delay)
                 continue
         if attempt < max_attempts:
             delay = base_delay * (2 ** (attempt - 1))
@@ -752,7 +793,7 @@ def create_message_with_retries(client, *, max_attempts: int = 3, base_delay: fl
                 f"Anthropic call failed ({type(last_exc).__name__}: {last_exc}); "
                 f"retrying in {delay:.0f}s (attempt {attempt}/{max_attempts})"
             )
-            time.sleep(delay)
+            _wait(delay)
             continue
         raise last_exc
 

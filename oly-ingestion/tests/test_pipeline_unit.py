@@ -325,19 +325,51 @@ def test_sessions_per_week_inferred_from_first_week():
     )
 
 
-def test_llm_failure_returns_empty_structure():
-    """If the LLM call raises, _parse_program_template returns a safe empty dict."""
+def test_llm_failure_raises_so_the_section_is_retried():
+    """BUG-54: a failed template call used to return {} — load_program skipped
+    it, the section counted as done and the template was lost for good. The
+    ingest path raises, so _route_sections records the section as failed."""
+    import pytest
+    from pipeline import TemplateParseError
     mock_client = MagicMock()
     mock_client.messages.create.side_effect = RuntimeError("API timeout")
 
     section = _make_section("content", metadata={"program_name": "My Program"})
     pipeline = _make_pipeline(mock_client)
-    result = _call(pipeline, section, source_id=1)
+    with pytest.raises(TemplateParseError, match="API timeout"):
+        _call(pipeline, section, source_id=1)
 
-    # Should not raise — returns a dict with safe defaults
-    assert isinstance(result, dict)
-    assert result["name"] == "My Program"
-    assert result["duration_weeks"] == 0  # default when no weeks parsed
+
+def test_failed_continuation_raises_instead_of_storing_a_truncated_template():
+    """BUG-54: a continuation window that failed used to end the scan and store
+    the weeks parsed so far as the whole program."""
+    import pytest
+    from pipeline import TemplateParseError
+    first = {"duration_weeks": 8, "sessions_per_week": 3,
+             "weeks": [{"week_number": 1, "sessions": [{"day": "Day 1", "exercises": []}]}]}
+    mock_client = MagicMock()
+    mock_client.messages.create.side_effect = [_make_llm_response(first), RuntimeError("503")]
+    pipeline = _make_pipeline(mock_client)
+    with pytest.raises(TemplateParseError, match="continuation"):
+        _call(pipeline, _make_section("x" * 9000))
+
+
+def test_template_errors_list_keeps_the_tolerant_parse_for_the_model_comparison():
+    """template_model_compare passes `errors=`: failures are collected and the
+    partial parse comes back, so the comparison can score it. An explicit {}
+    ("not a parseable program") is a result either way."""
+    from pipeline import parse_program_template_text
+    first = {"duration_weeks": 8, "weeks": [{"week_number": 1, "sessions": []}]}
+    client = MagicMock()
+    client.messages.create.side_effect = [_make_llm_response(first), RuntimeError("503")]
+    errors: list[str] = []
+    parsed = parse_program_template_text(client, "claude-sonnet-4-6", 4096, "x" * 9000, "label", errors=errors)
+    assert [w["week_number"] for w in parsed["weeks"]] == [1]
+    assert len(errors) == 1 and errors[0].startswith("continuation: ")
+
+    client = MagicMock()
+    client.messages.create.return_value = _make_llm_response({})
+    assert parse_program_template_text(client, "claude-sonnet-4-6", 4096, "prose", "label") == {}
 
 
 # ── Runner ────────────────────────────────────────────────────────────────────
@@ -383,6 +415,31 @@ def test_flush_principle_batch_loads_per_section_and_counts():
     assert total == 2                                   # section 7's load failed → not counted
     assert pipeline._rollback_connections.call_count == 1
     assert pipeline.structured_loader.update_run_progress.call_count == 0
+
+
+def test_flush_principle_batch_reports_failed_sections():
+    """BUG-54: a queued section whose load fails, or whose batch window failed,
+    is handed back in `failed` (the caller holds the checkpoint before it) and
+    left out of `loaded`; its principles are never loaded."""
+    pipeline = MagicMock()
+
+    def extract_batch(items, failures):
+        failures["9"] = "window 9-w0: errored"
+        return {"3": ["p1", "p2"], "7": ["p3"], "9": []}
+    pipeline.principle_extractor.extract_batch.side_effect = extract_batch
+    pipeline.structured_loader.load_principles.side_effect = [None, RuntimeError("bad row")]
+    failed: list[dict] = []
+    loaded: dict[int, int] = {}
+
+    total = IngestionPipeline._flush_principle_batch(
+        pipeline, [(3, "a"), (7, "b"), (9, "c")], _make_source("Book"), 42, run_id=5, resume_from=0,
+        failed=failed, loaded=loaded,
+    )
+
+    assert total == 2 and loaded == {3: 2}
+    assert [f["index"] for f in failed] == [7, 9]
+    assert failed[0]["error"] == "RuntimeError: bad row" and "9-w0" in failed[1]["error"]
+    assert pipeline.structured_loader.load_principles.call_count == 2      # section 9 never loaded
 
 
 def test_flush_principle_batch_failure_rewinds_checkpoint_and_raises():

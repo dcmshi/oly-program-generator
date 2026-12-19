@@ -268,7 +268,8 @@ def generate_session_with_retries(
     deadline: the job's time.monotonic() deadline (BUG-7). No attempt starts
     after it — the session ends with what it has (the best storable candidate,
     flagged, else failed) — and near it a call is sent once, timed out when the
-    time runs out (``deadline_call_kwargs``).
+    time runs out (``deadline_call_kwargs``). The call's own waits (429, flex
+    retries) and the pauses between attempts stop at it too (BUG-29).
 
     Retry flow:
     1. LLM call -> parse JSON -> validate names -> validate (Step 5)
@@ -375,7 +376,7 @@ def generate_session_with_retries(
         except Exception as e:
             logger.error(f"  LLM API error (attempt {attempt}): {e}")
             _attempt("failed", str(e), tokens=(input_tokens, output_tokens), error_message=str(e))
-            time.sleep(settings.retry_delay_seconds * attempt)
+            _sleep_before_retry(settings.retry_delay_seconds * attempt, deadline)
             continue
 
         # ── Truncation ───────────────────────────────────────
@@ -395,7 +396,7 @@ def generate_session_with_retries(
             logger.warning(f"  {error_message} (attempt {attempt})")
             _attempt("parse_error", last_raw, tokens=(input_tokens, output_tokens), error_message=error_message)
             max_tokens = grown
-            time.sleep(settings.retry_delay_seconds)
+            _sleep_before_retry(settings.retry_delay_seconds, deadline)
             continue
 
         # ── Parse ─────────────────────────────────────────────
@@ -408,7 +409,7 @@ def generate_session_with_retries(
                 "\n\nIMPORTANT: Your previous response was not valid JSON. "
                 "Respond with ONLY the JSON object. No markdown, no explanation."
             )
-            time.sleep(settings.retry_delay_seconds)
+            _sleep_before_retry(settings.retry_delay_seconds, deadline)
             continue
 
         # ── Validate exercise names ───────────────────────────
@@ -421,7 +422,7 @@ def generate_session_with_retries(
             current_prompt = prompt + _repair_suffix(
                 exercises, "contained invalid exercise names", name_errors,
                 "Replace only those exercises, with names from the Available Exercises list exactly as written.")
-            time.sleep(settings.retry_delay_seconds)
+            _sleep_before_retry(settings.retry_delay_seconds, deadline)
             continue
 
         # Complexes carry their definition from here on (PLAN-3a): reps = the
@@ -454,7 +455,7 @@ def generate_session_with_retries(
             current_prompt = prompt + _repair_suffix(
                 exercises, "failed validation", last_validation.errors,
                 "Keep every exercise that is not named in an error; change only what the errors require.")
-            time.sleep(settings.retry_delay_seconds)
+            _sleep_before_retry(settings.retry_delay_seconds, deadline)
             continue
 
         # ── Success ───────────────────────────────────────────
@@ -521,15 +522,32 @@ def deadline_call_kwargs(deadline: float | None) -> dict | None:
     None: the deadline has passed, so don't send. Closer to it than one request
     timeout (LLM_REQUEST_TIMEOUT_S): a single attempt that times out when the
     time runs out, so a slow reply or a retry can't carry the thread past the
-    job timeout. Otherwise (or without a deadline) nothing changes: {}."""
+    job timeout. Without a deadline nothing changes: {}.
+
+    Under a deadline the call always carries it (BUG-29): the 429 and
+    flex-unavailable waits inside `create_message_with_retries` spend no
+    attempt, so `max_attempts=1` never bounded them, and each re-send reused
+    the first timeout. With `deadline` the call re-times every send and raises
+    `LLMDeadlineExceeded` rather than wait or send past it."""
     if deadline is None:
         return {}
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return None
     if remaining < LLM_REQUEST_TIMEOUT_S:
-        return {"max_attempts": 1, "timeout": remaining}
-    return {}
+        return {"max_attempts": 1, "timeout": remaining, "deadline": deadline}
+    return {"deadline": deadline}
+
+
+def _sleep_before_retry(seconds: float, deadline: float | None) -> None:
+    """The pause between two attempts, never past the job deadline (BUG-29):
+    under a deadline it is cut to the time left, and skipped once that is gone
+    — the loop's next deadline check then ends the session."""
+    if deadline is not None:
+        seconds = min(seconds, deadline - time.monotonic())
+        if seconds <= 0:
+            return
+    time.sleep(seconds)
 
 
 def _mark_kept_attempt(conn, program_id, week_number, day_number, attempt) -> None:

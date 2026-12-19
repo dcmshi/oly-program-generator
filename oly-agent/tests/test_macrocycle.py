@@ -133,6 +133,126 @@ def test_reflow_with_meet_ends_after_the_peak_even_if_early():
     assert blocks == _BLOCKS and msg == ""
 
 
+def _shape(blocks):
+    return [(b["phase"], b["weeks"]) for b in blocks]
+
+
+def test_reflow_with_meet_never_replans_a_general_prep_opener():
+    """BUG-25: 30 weeks to a meet is [GP4, Acc4 x4, Acc3, Int4, Real3]; the tail
+    re-planned from 26 weeks opened with a second general prep, and after an
+    accumulation block the phase went back to general prep."""
+    plan = plan_blocks("intermediate", 30, competition=True)
+    assert plan[0]["phase"] == "general_prep"
+    blocks, msg = reflow(plan, 0, _ADVANCED, "intermediate", 26)
+    assert [b["phase"] for b in blocks].count("general_prep") == 1 and blocks[1]["phase"] == "accumulation"
+    assert sum(b["weeks"] for b in blocks[1:]) == 26 and msg == ""
+    blocks, _ = reflow(plan, 2, _ADVANCED, "intermediate", 18)
+    assert "general_prep" not in [b["phase"] for b in blocks[3:]], _shape(blocks)
+    # a held accumulation doesn't bring it back either
+    blocks, msg = reflow(plan, 2, _HELD, "intermediate", 18)
+    assert blocks[3]["phase"] == "accumulation" and blocks[3]["note"].startswith("repeat")
+    assert "general_prep" not in [b["phase"] for b in blocks[3:]] and "repeated" in msg
+
+
+@pytest.mark.parametrize("weeks_left, realization_weeks", [
+    (-1, 1), (0, 1), (1, 1),      # 8-13 days out is 1 whole week: the tail was empty, so no peak
+    (2, 2), (3, 3),
+    (5, 5),                       # was [intensification 2, realization 3]
+    (9, 6),                       # capped at the level's block maximum
+])
+def test_reflow_with_meet_after_intensification_is_the_peak_alone(weeks_left, realization_weeks):
+    """BUG-26."""
+    blocks, msg = reflow(_BLOCKS, 1, _ADVANCED, "intermediate", weeks_left)
+    assert blocks[:2] == _BLOCKS[:2] and msg == ""
+    assert _shape(blocks[2:]) == [("realization", realization_weeks)]
+    assert blocks[-1]["note"] == "peak for the meet"
+
+
+def test_reflow_with_meet_held_intensification_keeps_the_peak():
+    held = {"prev_phase": "intensification", "next_phase": "intensification", "advanced": False, "reason": "r"}
+    blocks, msg = reflow(_BLOCKS, 1, held, "intermediate", 5)
+    assert _shape(blocks[2:]) == [("realization", 5)] and "keeps its peak" in msg
+
+
+def test_reflow_with_meet_too_close_for_a_block_still_peaks():
+    """The BUG-26 (a) path one block earlier: accumulation done a week before the meet."""
+    blocks, _ = reflow(_BLOCKS, 0, _ADVANCED, "intermediate", 1)
+    assert _shape(blocks[1:]) == [("realization", 1)]
+
+
+_LEVELS = ["beginner", "intermediate", "advanced", "elite"]
+
+
+def _check_meet_reflow(blocks, i, verdict, level, weeks_left):
+    """Reflow block `i` against a meet `weeks_left` away and assert the tail's invariants."""
+    phase = blocks[i]["phase"]
+    hold = verdict["next_phase"] == phase and not verdict["advanced"]
+    out, msg = reflow(blocks, i, verdict, level, weeks_left)
+    ctx = f"{level} i={i} left={weeks_left} hold={hold}: {_shape(blocks)} -> {_shape(out)}"
+    top = BLOCK_WEEKS_MAX_BY_LEVEL[level]
+    tail = out[i + 1:]
+
+    assert out[:i + 1] == blocks[:i + 1], ctx                       # what is done is never rewritten
+    # exactly one peak, and it is last
+    assert [b["phase"] for b in out].count("realization") == 1 and out[-1]["phase"] == "realization", ctx
+    # phases never go back: not within the tail, not behind the block just completed
+    order = [_ORDER.index(b["phase"]) for b in tail]
+    assert order == sorted(order) and order[0] >= _ORDER.index(phase), ctx
+    # general prep comes back only as the repeat of a held general prep
+    gp = [k for k, b in enumerate(tail) if b["phase"] == "general_prep"]
+    assert gp == ([0] if hold and phase == "general_prep" and tail[0]["note"].startswith("repeat") else []), ctx
+    # the weeks add up to the date (after intensification: one block, so ≤ the level maximum)
+    expected = max(1, min(weeks_left, top)) if phase == "intensification" else max(1, weeks_left)
+    assert sum(b["weeks"] for b in tail) == expected, ctx
+    assert all(b["weeks"] <= top for b in tail), ctx
+    assert len(tail) == 1 or all(b["weeks"] >= BLOCK_WEEKS_MIN for b in tail), ctx
+    if phase == "intensification":
+        assert len(tail) == 1, ctx
+    assert bool(msg) == hold, ctx
+    # the same completion re-flowed again changes nothing
+    assert reflow(out, i, verdict, level, weeks_left) == (out, msg), ctx
+    return out
+
+
+@pytest.mark.parametrize("level", _LEVELS)
+def test_meet_reflow_properties_at_every_completion_point(level):
+    """TEST-8 slice (BUG-25 / BUG-26): every block of every plan of 6-52 weeks,
+    completed on time, early and late, advanced and held."""
+    for total in range(MACROCYCLE_WEEKS_MIN, MACROCYCLE_WEEKS_MAX + 1):
+        plan = plan_blocks(level, total, competition=True)
+        assert sum(b["weeks"] for b in plan) == total
+        left = total
+        for i, block in enumerate(plan[:-1]):
+            left -= block["weeks"]
+            for drift in (-3, -1, 0, 1, 3):
+                for advanced in (True, False):
+                    verdict = {"next_phase": block["phase"] if not advanced else "x", "advanced": advanced,
+                               "reason": "r"}
+                    _check_meet_reflow(plan, i, verdict, level, left + drift)
+        # the peak itself: nothing follows, whatever the date says
+        assert reflow(plan, len(plan) - 1, {"next_phase": "accumulation", "advanced": True}, level, 4) == (plan, "")
+
+
+@pytest.mark.parametrize("level", _LEVELS)
+def test_meet_reflow_properties_through_a_whole_macrocycle(level):
+    """The same invariants with each reflow feeding the next: blocks finish up
+    to two weeks early or late and are sometimes held (seeded)."""
+    import random
+    rng = random.Random(26)
+    for total in range(MACROCYCLE_WEEKS_MIN, MACROCYCLE_WEEKS_MAX + 1):
+        for _ in range(4):
+            blocks, left, i = plan_blocks(level, total, competition=True), total, 0
+            while blocks[i]["phase"] != "realization":
+                assert i < 4 * MACROCYCLE_WEEKS_MAX, _shape(blocks)
+                left -= blocks[i]["weeks"] + rng.randint(-2, 2)
+                advanced = rng.random() >= 0.3
+                verdict = {"next_phase": "x" if advanced else blocks[i]["phase"], "advanced": advanced, "reason": "r"}
+                blocks = _check_meet_reflow(blocks, i, verdict, level, left)
+                i += 1
+            assert i == len(blocks) - 1
+            assert reflow(blocks, i, {"next_phase": "realization", "advanced": False}, level, left) == (blocks, "")
+
+
 def test_block_rows_derive_status_from_programs():
     rows = block_rows(_BLOCKS, [{"id": 11, "status": "completed", "macrocycle_block_index": 0},
                                 {"id": 12, "status": "draft", "macrocycle_block_index": 1}])
@@ -196,6 +316,26 @@ def test_reflow_after_completion_runs_once_per_block():
     with patch("macrocycle.fetch_one", side_effect=[prog, again]), patch("macrocycle.execute") as ex:
         assert reflow_after_completion(MagicMock(), 99, _outcome(_HELD)) is None
     ex.assert_not_called()
+
+
+def test_reflow_after_completion_keeps_the_peak_days_before_the_meet():
+    """BUG-26 (a): 8-13 days to the meet is one whole week — under BLOCK_WEEKS_MIN,
+    so the tail was empty and the macrocycle was marked completed with no
+    realization block. And the second call for the same block is still a no-op."""
+    import json as _json
+    prog = {"athlete_id": 1, "macrocycle_id": 5, "macrocycle_block_index": 1, "level": "intermediate",
+            "status": "completed"}
+    for days in (8, 13):
+        mc = {"id": 5, "status": "active", "competition_date": date(2026, 9, 1 + days), "blocks": _BLOCKS}
+        with patch("macrocycle.fetch_one", side_effect=[prog, mc]), patch("macrocycle.execute") as ex:
+            info = reflow_after_completion(MagicMock(), 99, _outcome(_ADVANCED), today=date(2026, 9, 1))
+        stored = _json.loads(ex.call_args[0][2][0])
+        assert [(b["phase"], b["weeks"]) for b in stored[2:]] == [("realization", 1)]
+        assert info["finished"] is False and info["next_index"] == 2 and ex.call_args[0][2][1] == "active"
+        with patch("macrocycle.fetch_one", side_effect=[prog, {**mc, "blocks": stored}]), \
+                patch("macrocycle.execute") as ex:
+            assert reflow_after_completion(MagicMock(), 99, _outcome(_ADVANCED), today=date(2026, 9, 1)) is None
+        ex.assert_not_called()
 
 
 def test_reflow_after_completion_needs_a_completed_program():

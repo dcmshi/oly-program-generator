@@ -171,9 +171,10 @@ DOSING_RPE_PER_PCT: float = 0.1           # RPE moves 0.1 per % of load the dosi
 # ── Coach constraints (oly-agent/coach.py, web/coach_form.py) ──
 COACH_NOTE_MAX_CHARS: int = 1500
 COACH_SESSIONS_PER_WEEK_RANGE: tuple[int, int] = (1, 7)
-# Highest % of max a coach may cap the competition lifts at. Below 60 the
-# whole block would sit in the deload zone (Prilepin starts at 55).
-INTENSITY_CAP_RANGE: tuple[int, int] = (60, 100)
+# Highest % of max a coach may cap the competition lifts at. The minimum must
+# stay above WARMUP_VOLUME_EXCLUSION_PCT: a set counts toward volume only above
+# it, so a cap of 60 made every set a warm-up and every week a volume error (BUG-28).
+INTENSITY_CAP_RANGE: tuple[int, int] = (65, 100)
 # eval/build_golden.py: one grading reply (a JSON list of {id, grade} for a batch)
 GOLDEN_GRADER_MAX_TOKENS: int = 512
 # EVAL-3 judge v2: a rationale + five scores per passage, GOLDEN_GRADE_BATCH_V2 passages a call.
@@ -411,6 +412,8 @@ WEEK_BOUNDARY_FLUSH_FRACTION: float = 0.7
 # tab- or pipe-delimited rows; an oversized table is split by rows with its
 # header repeated in each piece (chunker._split_table, RAGX-4).
 TABLE_MIN_ROW_SHARE: float = 0.6
+KEEP_TOGETHER_MAX_EXTENSION: float = 1.5   # a keep-together extension may grow a chunk to this × chunk_size, no further (BUG-58)
+WEB_HOST_DOWN_AFTER_URLS: int = 3   # web_fetch: a host is left for the run after this many different URLs in a row fail with 403 / 5xx (BUG-56)
 
 # ── Chunk quarantine (JEV-1a) ──────────────────────────────────────
 # quarantine_chunks.py marks a chunk non-content when Jev's calibrated

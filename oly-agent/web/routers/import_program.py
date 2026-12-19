@@ -43,9 +43,15 @@ def _page(request: Request, **ctx):
         "request": request, "phases": PHASES, "max_kb": pi.IMPORT_MAX_BYTES // 1024, **ctx})
 
 
+def _too_large() -> str:
+    return f"The file is over {pi.IMPORT_MAX_BYTES // 1024} KB."
+
+
 @router.get("", response_class=HTMLResponse)
-async def import_page(request: Request, athlete_id: int = Depends(get_current_athlete_id)):
-    return _page(request)
+async def import_page(request: Request, too_large: bool = False,
+                      athlete_id: int = Depends(get_current_athlete_id)):
+    # too_large: ContentSizeLimitMiddleware sends an over-cap upload back here (BUG-40)
+    return _page(request, error=_too_large() if too_large else None)
 
 
 @router.post("/preview", response_class=HTMLResponse)
@@ -61,7 +67,7 @@ async def import_preview(
         return _page(request, error="Upload a .csv sheet or a .md / .txt document.")
     raw = await file.read(pi.IMPORT_MAX_BYTES + 1)
     if len(raw) > pi.IMPORT_MAX_BYTES:
-        return _page(request, error=f"The file is over {pi.IMPORT_MAX_BYTES // 1024} KB.")
+        return _page(request, error=_too_large())
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -78,7 +84,10 @@ async def import_preview(
 @limiter.limit("10/minute")
 async def import_confirm(
     request: Request,
-    text: Annotated[str, Form(max_length=pi.IMPORT_MAX_BYTES)],
+    # No max_length here: a browser posts the hidden field with CRLF line ends,
+    # so a file that passed preview could fail it with a bare 422 (BUG-40). The
+    # body is bounded by ContentSizeLimitMiddleware; the file limit is checked below.
+    text: Annotated[str, Form()],
     filename: Annotated[str, Form(min_length=1, max_length=255)],
     name: Annotated[str, Form(min_length=1, max_length=200)],
     phase: Annotated[str, Form()],
@@ -89,6 +98,8 @@ async def import_confirm(
     kind = pi.detect_kind(filename)
     if kind is None or phase not in PHASES:
         return _page(request, error="Upload the file again.")
+    if len(text.replace("\r\n", "\n").encode()) > pi.IMPORT_MAX_BYTES:
+        return _page(request, error=_too_large())
     try:
         program_id = await asyncio.to_thread(
             _with_conn, _import, athlete_id, kind, text, filename,

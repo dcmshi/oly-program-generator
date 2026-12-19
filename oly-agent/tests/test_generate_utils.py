@@ -1955,9 +1955,12 @@ def test_a_call_near_the_deadline_is_sent_once_with_the_time_left_as_its_timeout
 
     assert deadline_call_kwargs(None) == {}
     assert deadline_call_kwargs(_time.monotonic() - 1) is None
-    assert deadline_call_kwargs(_time.monotonic() + LLM_REQUEST_TIMEOUT_S + 60) == {}
-    near = deadline_call_kwargs(_time.monotonic() + 30)
+    far = _time.monotonic() + LLM_REQUEST_TIMEOUT_S + 60
+    assert deadline_call_kwargs(far) == {"deadline": far}             # BUG-29: the call's own waits stop at it
+    near_deadline = _time.monotonic() + 30
+    near = deadline_call_kwargs(near_deadline)
     assert near is not None and near["max_attempts"] == 1 and 0 < near["timeout"] <= 30
+    assert near["deadline"] == near_deadline
 
     client = _client_with(1)
     settings = MagicMock(max_generation_retries=1, max_parse_retries=0, retry_delay_seconds=0,
@@ -1967,7 +1970,71 @@ def test_a_call_near_the_deadline_is_sent_once_with_the_time_left_as_its_timeout
         generate_session_with_retries("p", client, settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1, MagicMock(),
                                       deadline=_time.monotonic() + 30)
     sent = client.messages.create.call_args.kwargs
-    assert 0 < sent["timeout"] <= 30 and "max_attempts" not in sent
+    assert 0 < sent["timeout"] <= 30 and "max_attempts" not in sent and "deadline" not in sent
+
+
+def test_a_rate_limit_storm_near_the_deadline_ends_the_session_inside_it():
+    """BUG-29: near the deadline a call went out with max_attempts=1, but the
+    429 waits spend no attempt (20 x 15 s) and the pauses between attempts
+    ignored the deadline. On a fake clock the whole session — waits, re-sends,
+    pauses — stays inside the deadline and ends as a deadline stop."""
+    from unittest.mock import patch
+
+    import anthropic
+    import httpx
+
+    def rate_limited(**_):
+        response = httpx.Response(429, request=httpx.Request("POST", "https://openrouter.ai/api/v1/messages"))
+        raise anthropic.RateLimitError("rate limited", response=response, body=None)
+
+    now = [1000.0]
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    deadline = now[0] + 40
+    client = MagicMock()
+    client.messages.create.side_effect = rate_limited
+    settings = MagicMock(max_generation_retries=6, max_parse_retries=0, retry_delay_seconds=2,
+                         generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
+    with patch("generate._log_generation"), patch("time.sleep", sleep), \
+         patch("time.monotonic", lambda: now[0]):
+        result = generate_session_with_retries("p", client, settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1,
+                                               MagicMock(), deadline=deadline)
+    assert result.status == "failed" and "deadline" in result.error_message
+    assert now[0] <= deadline and sleeps and all(s > 0 for s in sleeps)
+    timeouts = [c.kwargs["timeout"] for c in client.messages.create.call_args_list]
+    assert timeouts == sorted(timeouts, reverse=True) and timeouts[0] == 40 and 0 < timeouts[-1] < 15
+    assert client.messages.create.call_count < 10                # not 20 rate-limit waits per attempt
+
+
+def test_the_pause_between_attempts_never_passes_the_deadline():
+    import time as _time
+    from unittest.mock import patch
+
+    from generate import _sleep_before_retry
+
+    with patch("time.sleep") as slept:
+        _sleep_before_retry(60, None)                             # no deadline: as before
+        _sleep_before_retry(60, _time.monotonic() + 5)
+        _sleep_before_retry(60, _time.monotonic() - 1)            # nothing left: no sleep
+        _sleep_before_retry(1, _time.monotonic() + 500)
+    waits = [c.args[0] for c in slept.call_args_list]
+    assert waits[0] == 60 and 0 < waits[1] <= 5 and waits[2] == 1 and len(waits) == 3
+
+    # every pause of a failing session, and every call, sees the deadline
+    client = MagicMock()
+    settings = MagicMock(max_generation_retries=3, max_parse_retries=0, retry_delay_seconds=1000,
+                         generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
+    deadline = _time.monotonic() + 5
+    with patch("generate._log_generation"), patch("time.sleep") as slept, \
+         patch("generate.create_message_with_retries", side_effect=RuntimeError("down")) as create:
+        generate_session_with_retries("p", client, settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1, MagicMock(),
+                                      deadline=deadline)
+    assert slept.call_count == 3 and all(0 < c.args[0] <= 5 for c in slept.call_args_list)
+    assert all(c.kwargs["deadline"] == deadline for c in create.call_args_list)
 
 
 def test_an_unstorable_candidate_is_never_saved():

@@ -322,7 +322,7 @@ def test_progress_flush_counts_successes():
     import inspect
 
     import ingest_web
-    src = inspect.getsource(ingest_web._ingest_pending)
+    src = inspect.getsource(ingest_web._ingest_loop)
     assert "successes % 10" in src, \
         "a crash must lose at most 9 SUCCESSFUL ingests, not 9 pending items (ING-L2)"
 
@@ -908,6 +908,90 @@ def test_robots_5xx_keeps_the_hosts_urls_pending_not_disallowed(tmp_path):
         web_fetch._policy = web_fetch._WebPolicy()
 
 
+# ── BUG-56: one failing URL is not a failing host ───────────────
+
+def _status_get(statuses):
+    """A SESSION.get fake: no robots.txt; each URL answers its status (200 → "ok")."""
+    def get(url, timeout=None, params=None):
+        if url.endswith("/robots.txt"):
+            return _mk_resp(status=404)
+        status = statuses[url]
+        return _mk_resp(text="ok") if status == 200 else _mk_resp(status=status, raise_http=True)
+    return get
+
+
+def test_one_persistently_failing_url_does_not_take_its_host_down(tmp_path):
+    """BUG-56: a members-only 403 (or an always-500 page) exhausted its retries,
+    put the host on the down list, and every later URL on the host was skipped —
+    again on every run, since the failing URL stays pending and is retried first."""
+    import ingest_web as w
+    w.configure_web_fetching(cache_dir=tmp_path, min_interval_s=0)
+    statuses = {"https://a.test/members": 403, "https://a.test/broken": 500, "https://a.test/2": 200}
+    try:
+        with patch.object(w.SESSION, "get", side_effect=_status_get(statuses)) as get, patch("time.sleep"):
+            for _ in range(4):                                   # the same URL, however often, is one URL
+                assert w._get_with_retry("https://a.test/members") == (None, False)
+            assert w._get_with_retry("https://a.test/broken") == (None, False)
+            resp, permanent = w._get_with_retry("https://a.test/2")
+        assert resp.text == "ok" and permanent is False
+        assert "a.test" not in web_fetch._policy.down_hosts
+        assert [c.args[0] for c in get.call_args_list].count("https://a.test/members") == 12
+    finally:
+        web_fetch._policy = web_fetch._WebPolicy()
+
+
+def test_host_goes_down_after_failures_on_consecutive_distinct_urls(tmp_path):
+    import ingest_web as w
+
+    from shared.constants import WEB_HOST_DOWN_AFTER_URLS as N
+    w.configure_web_fetching(cache_dir=tmp_path, min_interval_s=0)
+    statuses = {f"https://a.test/{i}": 503 for i in range(N)} | {"https://a.test/ok": 200, "https://b.test/ok": 200}
+    try:
+        with patch.object(w.SESSION, "get", side_effect=_status_get(statuses)) as get, patch("time.sleep"):
+            for i in range(N):
+                assert "a.test" not in web_fetch._policy.down_hosts
+                assert w._get_with_retry(f"https://a.test/{i}") == (None, False)
+            assert w._get_with_retry("https://a.test/ok") == (None, False)       # no request: the host is down
+            assert w._get_with_retry("https://b.test/ok")[0].text == "ok"        # another host is unaffected
+        assert "https://a.test/ok" not in [c.args[0] for c in get.call_args_list]
+    finally:
+        web_fetch._policy = web_fetch._WebPolicy()
+
+
+def test_a_success_resets_the_hosts_failure_count(tmp_path):
+    import ingest_web as w
+
+    from shared.constants import WEB_HOST_DOWN_AFTER_URLS as N
+    w.configure_web_fetching(cache_dir=tmp_path, min_interval_s=0)
+    statuses = {f"https://a.test/{i}": 500 for i in range(2 * (N - 1))} | {"https://a.test/ok": 200}
+    try:
+        with patch.object(w.SESSION, "get", side_effect=_status_get(statuses)), patch("time.sleep"):
+            for i in range(N - 1):
+                assert w._get_with_retry(f"https://a.test/{i}") == (None, False)
+            assert w._get_with_retry("https://a.test/ok")[0].text == "ok"
+            for i in range(N - 1, 2 * (N - 1)):
+                assert w._get_with_retry(f"https://a.test/{i}") == (None, False)
+            assert w._get_with_retry("https://a.test/ok")[0].text == "ok"
+        assert "a.test" not in web_fetch._policy.down_hosts
+    finally:
+        web_fetch._policy = web_fetch._WebPolicy()
+
+
+def test_a_persistent_429_still_takes_the_host_down_at_once(tmp_path):
+    """The rate-limit behaviour is unchanged by BUG-56: a host that keeps answering
+    429 through the retries is left alone for the rest of the run."""
+    import ingest_web as w
+    w.configure_web_fetching(cache_dir=tmp_path, min_interval_s=0)
+    statuses = {"https://a.test/1": 429, "https://a.test/2": 200}
+    try:
+        with patch.object(w.SESSION, "get", side_effect=_status_get(statuses)) as get, patch("time.sleep"):
+            assert w._get_with_retry("https://a.test/1") == (None, False)
+            assert w._get_with_retry("https://a.test/2") == (None, False)
+        assert "https://a.test/2" not in [c.args[0] for c in get.call_args_list]
+    finally:
+        web_fetch._policy = web_fetch._WebPolicy()
+
+
 def _catalyst_title(title, category):
     return f"<html><head><title>{title} by Greg Everett - {category} - Catalyst Athletics | Olympic Weightlifting</title></head></html>"
 
@@ -960,3 +1044,83 @@ def test_new_only_stops_when_the_index_ignores_pagination(tmp_path):
         assert sum("/articles/?start=" in c.args[0] for c in get.call_args_list) == 2
     finally:
         web_fetch._policy = web_fetch._WebPolicy()
+
+
+# ── REFAC-7: run stops mark the run failed and never lose the progress file ──
+
+def test_run_stop_in_an_article_marks_the_run_failed_and_reraises():
+    """LLMRunStop (402, expired key, declined flex) and Ctrl-C are BaseExceptions:
+    they passed `except Exception`, leaving the run `started`. The loaders are
+    rolled back before fail_run, and the stop is re-raised to end the run."""
+    import pytest
+
+    from shared.llm import FlexUnavailable
+
+    for stop in (FlexUnavailable("standard not approved"), KeyboardInterrupt()):
+        comps = _components()
+        comps["classifier"].classify_sections.side_effect = stop
+        order = MagicMock()
+        order.attach_mock(comps["structured_loader"].conn.rollback, "rollback")
+        order.attach_mock(comps["structured_loader"].fail_run, "fail_run")
+        with pytest.raises(type(stop)):
+            ingest_article(_ARTICLE, comps, _stats())
+        assert [c[0] for c in order.mock_calls] == ["rollback", "fail_run"]
+        comps["vector_loader"].conn.rollback.assert_called_once()
+        sl = comps["structured_loader"]
+        assert sl.fail_run.call_args.args[0] == 7
+        assert sl.fail_run.call_args.kwargs["error_message"] in ("standard not approved", "KeyboardInterrupt")
+        sl.complete_run.assert_not_called()
+
+
+def test_article_error_rolls_back_before_fail_run_and_survives_a_dead_connection():
+    comps = _components(classify_raises=True)
+    comps["structured_loader"].fail_run.side_effect = RuntimeError("connection already closed")
+    _, ok = ingest_article(_ARTICLE, comps, _stats())          # the fail_run error is logged, not raised
+    assert ok is False
+    comps["structured_loader"].conn.rollback.assert_called_once()
+
+    # a run stop is still the error that leaves, even when fail_run fails too
+    import pytest
+
+    from shared.llm import FlexUnavailable
+    comps = _components()
+    comps["classifier"].classify_sections.side_effect = FlexUnavailable("no")
+    comps["structured_loader"].fail_run.side_effect = RuntimeError("connection already closed")
+    with pytest.raises(FlexUnavailable):
+        ingest_article(_ARTICLE, comps, _stats())
+
+
+def test_run_stop_mid_loop_still_writes_the_progress_file(tmp_path, monkeypatch):
+    """The loop flushes every 10 successes; a run stop after 3 paid articles
+    used to skip the final save_progress and lose all three."""
+    from types import SimpleNamespace
+
+    import ingest_web
+    import pytest
+
+    from shared.llm import FlexUnavailable
+
+    outcomes = iter([True, True, True, FlexUnavailable("standard not approved")])
+
+    def fake_ingest(article, components, run_stats):
+        outcome = next(outcomes)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return run_stats, outcome
+    monkeypatch.setattr(ingest_web, "fetch_article", lambda url: ({**_ARTICLE, "url": url}, False))
+    monkeypatch.setattr(ingest_web, "ingest_article", fake_ingest)
+    progress_file = tmp_path / "progress.json"
+    ingested: set[str] = set()
+    pending = [(f"http://x/article/{n}/", "cat") for n in range(6)]
+    with pytest.raises(FlexUnavailable):
+        ingest_web._ingest_pending(SimpleNamespace(site="catalyst", delay=0), pending, _components(), _stats(),
+                                   ingested, progress_file)
+    assert ingest_web.load_progress(progress_file) == {f"http://x/article/{n}/" for n in range(3)}
+
+    # Ctrl-C between articles: same guarantee
+    outcomes = iter([True, KeyboardInterrupt()])
+    progress_file = tmp_path / "progress2.json"
+    with pytest.raises(KeyboardInterrupt):
+        ingest_web._ingest_pending(SimpleNamespace(site="catalyst", delay=0), pending, _components(), _stats(),
+                                   set(), progress_file)
+    assert ingest_web.load_progress(progress_file) == {"http://x/article/0/"}

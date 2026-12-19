@@ -231,7 +231,8 @@ def test_run_lifecycle_sql():
     assert complete[0] == 7 and complete[3] == 2 and complete[-1] == 50
     assert json.loads(json.dumps(complete[-2].adapted))["ocr_verdicts"] == {"3": "ok"}    # int keys → str
     assert cur.sql("SET status = 'failed'")[0][1][0] == "boom"
-    assert cur.sql("SET pages_processed")[0][1] == (11, 11, 50)
+    progress = cur.sql("SET pages_processed")[0][1]
+    assert (*progress[:2], progress[-1]) == (11, 11, 50) and progress[2].adapted == {}
     assert "heartbeat_at" in cur.sql("SET pages_processed")[0][0]                    # BUG-4
     assert cur.sql("INSERT INTO ingestion_chunk_log")[0][1] == (50, 9, 1, "Chapter 1", "prose")
     ld.conn.close.assert_called_once()
@@ -242,3 +243,36 @@ def test_complete_run_falls_back_to_valid_prose_count_and_json_safe():
     loader_with(cur).complete_run(1, {"prose_chunks_valid": 4})
     assert cur.sql("SET status = 'completed'")[0][1][0] == 4
     assert _json_safe({1: [(2, {3: "x"})]}) == {"1": [[2, {"3": "x"}]]}
+
+
+def test_latest_unfinished_run_is_scoped_to_the_source_and_newer_than_any_completed_run():
+    """BUG-55: the lookup was keyed on file_hash alone — a run of the same file
+    under another title (another source) was resumed, and a failed run older
+    than a completed run of the file came back when the settings did."""
+    cur = Cursor(fetches=[(60, "failed", 12, {"m": 1}, True), None])
+    ld = loader_with(cur)
+    assert ld.latest_unfinished_run("abc", 30, source_id=810)["id"] == 60
+    sql, params = cur.calls[-1]
+    assert "AND r.source_id = %s" in sql and params == (30, "abc", 810)
+    assert "NOT EXISTS" in sql and "done.status = 'completed' AND done.id > r.id" in sql
+    assert "done.source_id = r.source_id" in sql
+    # without a source the old file-wide lookup stays (and still skips superseded runs)
+    assert ld.latest_unfinished_run("abc", 30) is None
+    sql, params = cur.calls[-1]
+    assert "AND r.source_id = %s" not in sql and params == (30, "abc") and "NOT EXISTS" in sql
+
+
+def test_checkpoint_counters_are_stored_and_read_back():
+    """BUG-53: a checkpoint carries the counters of the sections before it, and
+    a resume reads them (falling back to the failed run's stored stats)."""
+    cur = Cursor(fetches=[({"chunks_loaded": 40, "principles": 7},), (None,), None])
+    ld = loader_with(cur)
+    ld.update_run_progress(50, pages_processed=11, last_processed_page=11, counters={"chunks_loaded": 40})
+    sql, params = cur.calls[-1]
+    assert "|| %s::jsonb" in sql and params[:2] == (11, 11) and params[-1] == 50
+    assert params[2].adapted == {"counters": {"chunks_loaded": 40}}
+    ld.update_run_progress(50, pages_processed=0, last_processed_page=11)      # a heartbeat keeps the stored ones
+    assert cur.calls[-1][1][2].adapted == {}
+    assert ld.run_counters(50) == {"chunks_loaded": 40, "principles": 7}
+    assert "COALESCE(checkpoint_data->'counters', error_details->'result')" in cur.calls[-1][0]
+    assert ld.run_counters(50) == {} and ld.run_counters(50) == {}             # NULL, and no such run

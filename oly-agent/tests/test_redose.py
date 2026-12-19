@@ -72,3 +72,18 @@ def test_summary_lines_one_per_exercise():
     rows = [_row(i, "Snatch", "snatch", 80, 80.0, week=w) for i, w in ((1, 2), (2, 3))]
     lines = summarize(redose_for_maxes(rows, {"snatch": 105.0}))
     assert lines == ["Snatch: 80 → 84 kg (+1 more)"]
+
+
+def test_adaptation_judges_a_complex_by_its_components():
+    # BUG-27: "Snatch + Overhead Squat" contains "squat"; with its definition
+    # attached it is a competition lift and is cut, a pull + squat complex isn't.
+    snatch_ohs = {**_row(1, "Snatch + Overhead Squat", "snatch", 80, 80.0, sets=5), "complex_id": 7,
+                  "complex": {"intensity_reference": "snatch", "exercises_ordered": [
+                      {"exercise_name": "Snatch", "reps": 1}, {"exercise_name": "Overhead Squat", "reps": 2}]}}
+    pull_squat = {**_row(2, "Clean Pull + Front Squat", "clean", 80, 100.0, sets=5), "complex_id": 8,
+                  "complex": {"intensity_reference": "clean", "exercises_ordered": [
+                      {"exercise_name": "Clean Pull", "reps": 1}, {"exercise_name": "Front Squat", "reps": 1}]}}
+    a = Adaptation(intensity_delta=-3.0, volume_delta=-0.2)
+    changes = apply_adaptation([snatch_ohs, pull_squat], {"snatch": 100.0, "clean": 125.0}, a)
+    assert [c.id for c in changes] == [1]
+    assert (changes[0].new_pct, changes[0].new_sets) == (77.0, 4)

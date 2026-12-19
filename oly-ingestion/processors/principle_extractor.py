@@ -231,6 +231,11 @@ def sanitize_condition(condition) -> dict:
     return normalize_comparisons({k: v for k, v in condition.items() if k in CONDITION_KEYS})
 
 
+class PrincipleExtractionError(RuntimeError):
+    """A principle window's batch request failed or its reply did not parse,
+    and the caller gave `extract_batch` nowhere to report it (BUG-54)."""
+
+
 class PrincipleExtractor:
     def __init__(self, settings):
         self.settings = settings
@@ -264,6 +269,11 @@ class PrincipleExtractor:
         Large sections are scanned window-by-window and de-duplicated by
         principle_name, rather than truncating to the first 8k chars. The LLM
         client is initialized lazily — no API key required until called.
+
+        A window whose call or parse fails raises (BUG-54): the caller records
+        the section as failed and a resume extracts it again. Returning what
+        the other windows gave let the checkpoint move past the section and
+        its rules were lost for good.
         """
         windows = self._windows(text)
         if len(windows) > 1:
@@ -281,13 +291,19 @@ class PrincipleExtractor:
                     principles.append(p)
         return principles
 
-    def extract_batch(self, items: list[tuple[str, str, str]]) -> dict[str, list[ExtractedPrinciple]]:
+    def extract_batch(self, items: list[tuple[str, str, str]],
+                      failures: dict[str, str] | None = None) -> dict[str, list[ExtractedPrinciple]]:
         """`extract()` for many texts through the Message Batches API (COST-1).
 
         `items` is `[(key, text, source_title), …]`; returns `{key: principles}`
-        with the same windowing and per-text de-duplication as `extract()`. A
-        window whose request failed is logged and contributes nothing, exactly
-        as a failed synchronous call would.
+        with the same windowing and per-text de-duplication as `extract()`.
+
+        A text with a window whose request failed, never came back or did not
+        parse is a failed text (BUG-54): it gets `[]` and its error goes into
+        `failures[key]`, so the caller can keep the other texts' (paid) results
+        and retry only this one. Without a `failures` dict the first such text
+        raises `PrincipleExtractionError` — a caller that doesn't look at the
+        failures must not take `[]` for "no rules in this text".
         """
         requests: dict[str, dict] = {}
         windows_by_key: dict[str, list[str]] = {}
@@ -311,21 +327,27 @@ class PrincipleExtractor:
         for key, _text, source_title in items:
             principles: list[ExtractedPrinciple] = []
             seen: set[str] = set()
+            error = ""
             for custom_id in windows_by_key[key]:
                 message = responses.get(custom_id)
-                if not isinstance(message, BatchRequestFailed) and message is not None:
-                    try:
-                        parsed = self._parse_response(message, source_title)
-                    except Exception as e:
-                        logger.warning(f"Principle extraction failed for '{source_title}': {e}")
-                        parsed = []
-                else:
-                    logger.warning(f"Principle extraction failed for '{source_title}': {message}")
-                    parsed = []
+                if isinstance(message, BatchRequestFailed) or message is None:
+                    error = f"window {custom_id}: {message if message is not None else 'no result in the batch'}"
+                    break
+                try:
+                    parsed = self._parse_response(message, source_title)
+                except Exception as e:
+                    error = f"window {custom_id}: {type(e).__name__}: {e}"
+                    break
                 for p in parsed:
                     if p.principle_name not in seen:
                         seen.add(p.principle_name)
                         principles.append(p)
+            if error:
+                logger.warning(f"Principle extraction failed for '{source_title}' ({error})")
+                if failures is None:
+                    raise PrincipleExtractionError(f"Principle extraction failed for '{source_title}' ({error})")
+                failures[key] = error
+                principles = []
             out[key] = principles
         return out
 
@@ -343,12 +365,14 @@ class PrincipleExtractor:
 
         An empty list for a window of real size is re-asked up to
         PRINCIPLE_EMPTY_RETRIES times: some models return `{"principles": []}`
-        at random for text that yields rules on the next call.
+        at random for text that yields rules on the next call. A reply that is
+        still empty is a result ("no rules here"); a call or parse that fails
+        — retries exhausted, timeout, refusal, bad JSON — raises (BUG-54).
         """
-        try:
-            client = self._get_client()
-            retries = PRINCIPLE_EMPTY_RETRIES if len(text) >= PRINCIPLE_EMPTY_RETRY_MIN_CHARS else 0
-            for attempt in range(retries + 1):
+        client = self._get_client()
+        retries = PRINCIPLE_EMPTY_RETRIES if len(text) >= PRINCIPLE_EMPTY_RETRY_MIN_CHARS else 0
+        for attempt in range(retries + 1):
+            try:
                 message = create_message_growing(
                     client,
                     spend_role="principles",
@@ -356,15 +380,15 @@ class PrincipleExtractor:
                     **self._request_params(text, source_title),
                 )
                 principles = self._parse_response(message, source_title)
-                if principles:
-                    return principles
-                if attempt < retries:
-                    logger.info(f"Principle extraction: empty reply for a {len(text):,}-char window of "
-                                f"'{source_title}' — re-asking ({attempt + 1}/{retries})")
-            return []
-        except Exception as e:
-            logger.warning(f"Principle extraction failed for '{source_title}': {e}")
-            return []
+            except Exception as e:
+                logger.warning(f"Principle extraction failed for '{source_title}': {e}")
+                raise
+            if principles:
+                return principles
+            if attempt < retries:
+                logger.info(f"Principle extraction: empty reply for a {len(text):,}-char window of "
+                            f"'{source_title}' — re-asking ({attempt + 1}/{retries})")
+        return []
 
     @staticmethod
     def _parse_response(message, source_title: str) -> list[ExtractedPrinciple]:

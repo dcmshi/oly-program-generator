@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from complexes import counts_as_competition_lift
 from phase_progression import compute_load_deltas
 
 from shared.constants import (
@@ -32,7 +33,7 @@ from shared.constants import (
     MIDBLOCK_ADAPT_MIN_INTENSITY_PCT,
     MIDBLOCK_ADAPT_MIN_LOGGED_SESSIONS,
 )
-from shared.exercise_mapping import is_competition_lift, is_warmup_set
+from shared.exercise_mapping import is_warmup_set
 from shared.formulas import round_kg
 
 
@@ -138,7 +139,9 @@ def apply_adaptation(rows: list[dict], maxes: dict[str, float],
     for r in rows:
         ref = r.get("intensity_reference")
         pct = _f(r.get("intensity_pct"))
-        if not is_competition_lift(r.get("exercise_name"), ref) or pct is None:
+        # A complex is judged by its components (`complex` attached by the
+        # caller), never by its name — "Snatch + Overhead Squat" (BUG-27).
+        if not counts_as_competition_lift(r) or pct is None:
             continue
         if is_warmup_set(ref, pct):
             continue

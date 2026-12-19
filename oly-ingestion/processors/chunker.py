@@ -21,7 +21,7 @@ from processors.topic_tags import (  # noqa: F401 — re-exported: chunker was t
     KEYWORD_TO_TOPIC,
     keyword_tag,
 )
-from shared.constants import TABLE_MIN_ROW_SHARE, WEEK_BOUNDARY_FLUSH_FRACTION
+from shared.constants import KEEP_TOGETHER_MAX_EXTENSION, TABLE_MIN_ROW_SHARE, WEEK_BOUNDARY_FLUSH_FRACTION
 
 # ──────────────────────────────────────────────────────────────
 # Data classes
@@ -393,7 +393,11 @@ class SemanticChunker:
         """Chunk within a section using paragraph-aware sliding window.
 
         Respects keep-together patterns: if a chunk boundary would split
-        a matched pattern, the chunk is extended to include the full match.
+        a matched pattern, the chunk is extended to include the full match —
+        up to KEEP_TOGETHER_MAX_EXTENSION × chunk_size. The patterns' whitespace
+        runs span the blank line between paragraphs, so in a notation listing
+        every boundary "splits a pattern" and the extension never ended
+        (BUG-58: one chunk of 4× the profile).
         """
         # A week label glued to the previous session's totals ("F. L. = 67\n
         # Totals for week 8 …\nWeek # 9\n# 3 - February") gets its own
@@ -409,6 +413,7 @@ class SemanticChunker:
         current_chunk = ""
         current_tokens = 0
         week_flush_at = self.chunk_size * WEEK_BOUNDARY_FLUSH_FRACTION
+        extension_limit = self.chunk_size * KEEP_TOGETHER_MAX_EXTENSION
 
         for para in paragraphs:
             para_tokens = self._estimate_tokens(para)
@@ -425,10 +430,13 @@ class SemanticChunker:
             if current_tokens + para_tokens > self.chunk_size and current_chunk:
                 # Check if splitting here would break a keep-together pattern
                 if self._would_split_pattern(current_chunk, para):
-                    # Extend the chunk to include this paragraph
-                    current_chunk += "\n\n" + para
-                    current_tokens = self._estimate_tokens(current_chunk)
-                    continue
+                    # Extend the chunk to include this paragraph, while the
+                    # result stays under the extension limit
+                    extended = current_chunk + "\n\n" + para
+                    extended_tokens = self._estimate_tokens(extended)
+                    if extended_tokens <= extension_limit:
+                        current_chunk, current_tokens = extended, extended_tokens
+                        continue
 
                 chunks.append(current_chunk)
                 # Tail overlap: keep last N tokens of previous chunk
@@ -568,9 +576,18 @@ class SemanticChunker:
         """A table over chunk_size split by rows, the header row repeated in every
         piece so each one still says what its columns are. The sentence split
         joined a table's pieces with spaces, flattening every row into one line.
-        A single row over the budget is cut on whitespace."""
+        A single row over the budget is cut on whitespace. A caption line above
+        the column header (the JATS extractor's "Table 1 …" line, BUG-57) is
+        repeated with it."""
         lines = [ln for ln in para.splitlines() if ln.strip()]
-        header, rows = lines[0], lines[1:]
+
+        def _is_row(ln: str) -> bool:
+            return "\t" in ln or ln.count("|") >= 2
+
+        n_head = 2 if len(lines) > 2 and not _is_row(lines[0]) and _is_row(lines[1]) else 1
+        if self._estimate_tokens("\n".join(lines[:n_head])) >= self.chunk_size / 2:
+            n_head = 1                                   # a long caption would leave no room for rows
+        header, rows = "\n".join(lines[:n_head]), lines[n_head:]
         budget = self.chunk_size - self._estimate_tokens(header)
         pieces: list[str] = []
         buf: list[str] = []

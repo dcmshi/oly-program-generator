@@ -30,7 +30,8 @@
     </button>
   </form>
   {% else %}
-  <form method="post" action="/import" class="bg-paper rounded-xl border border-line shadow-sm p-6 space-y-4">
+  {# multipart, not urlencoded: the file's text rides back in the hidden field, and urlencoding can triple it (BUG-40) #}
+  <form method="post" action="/import" enctype="multipart/form-data" class="bg-paper rounded-xl border border-line shadow-sm p-6 space-y-4">
     <div>
       <h2 class="font-semibold text-ink">{{ filename }}</h2>
       <p class="text-sm text-ink-sec mt-1">{{ preview.weeks }} week{{ 's' if preview.weeks != 1 }},

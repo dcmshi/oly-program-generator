@@ -21,7 +21,7 @@ from shared.exercise_mapping import COMP_LIFT_REFS
 
 _REMAINING_ROWS = """
     SELECT se.id, se.exercise_name, se.sets, se.reps, se.intensity_pct,
-           se.intensity_reference, se.absolute_weight_kg,
+           se.intensity_reference, se.absolute_weight_kg, se.complex_id,
            ps.week_number, ps.day_number
     FROM session_exercises se
     JOIN program_sessions ps ON ps.id = se.session_id
@@ -32,7 +32,21 @@ _REMAINING_ROWS = """
 
 
 async def remaining_rows(conn, program_id: int) -> list[dict]:
-    return await async_fetch_all(conn, _REMAINING_ROWS, program_id)
+    """The unlogged sessions' exercises, each complex with its definition as
+    `complex` so `redose.apply_adaptation` judges it by its components (BUG-27)."""
+    rows = [dict(r) for r in await async_fetch_all(conn, _REMAINING_ROWS, program_id)]
+    complex_ids = sorted({r["complex_id"] for r in rows if r.get("complex_id")})
+    if complex_ids:
+        defs = {c["id"]: dict(c) for c in await async_fetch_all(
+            conn,
+            "SELECT id, name, intensity_reference, exercises_ordered"
+            " FROM exercise_complexes WHERE id = ANY($1::int[])",
+            complex_ids,
+        )}
+        for r in rows:
+            if r.get("complex_id") in defs:
+                r["complex"] = defs[r["complex_id"]]
+    return rows
 
 
 async def effective_maxes(conn, athlete_id: int, phase: str | None) -> dict[str, float]:

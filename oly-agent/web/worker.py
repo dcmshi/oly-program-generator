@@ -7,6 +7,7 @@ Run with:
 """
 
 import asyncio
+import contextlib
 import logging
 import sys
 import time
@@ -39,6 +40,55 @@ async def _on_startup(ctx) -> None:
     s = Settings()
     configure_logging(s.log_format, s.log_level)
     logger.info("ARQ worker started")
+
+
+async def _refresh_guard(redis, key: str, job_id: str) -> None:
+    """Keep the running job's guard alive: re-stamp it every
+    INFLIGHT_REFRESH_SECONDS until cancelled (BUG-39)."""
+    from web import jobs
+    while True:
+        await asyncio.sleep(jobs.INFLIGHT_REFRESH_SECONDS)
+        try:
+            await redis.set(key, job_id, ex=jobs.INFLIGHT_RUNNING_TTL_SECONDS)
+        except Exception as e:   # the TTL still has ~10 refreshes of slack
+            logger.warning(f"Could not refresh the in-flight guard for job {job_id}: {e}")
+
+
+@contextlib.asynccontextmanager
+async def _holding_guard(ctx, athlete_id: int):
+    """Hold the athlete's in-flight guard for exactly as long as the job runs
+    (BUG-39). The guard used to live on a TTL counted from enqueue, so a job
+    that waited behind other athletes' runs outlived it: a second paid job was
+    accepted, `generation_running` went False (the BUG-10 delete guard opened)
+    and the status page stopped polling.
+
+    On entry the guard is stamped with this job's id on the short running TTL
+    and a task refreshes it; on exit — success, failure, timeout / cancel —
+    it is released, but only while it still names this job: GEN-4 hands it to
+    the continuation job, which must keep it. A ctx without `redis` / `job_id`
+    (unit tests calling the job function directly) holds nothing. Redis errors
+    are logged, never raised: the guard must not fail a paid generation."""
+    from web import jobs
+    redis, job_id = ctx.get("redis"), ctx.get("job_id")
+    if redis is None or not job_id:
+        yield
+        return
+    key = jobs._inflight_key(athlete_id)
+    try:
+        await redis.set(key, job_id, ex=jobs.INFLIGHT_RUNNING_TTL_SECONDS)
+    except Exception as e:
+        logger.warning(f"Could not stamp the in-flight guard for job {job_id}: {e}")
+    refresher = asyncio.create_task(_refresh_guard(redis, key, job_id))
+    try:
+        yield
+    finally:
+        refresher.cancel()
+        try:
+            held = await redis.get(key)
+            if (held.decode() if isinstance(held, bytes) else held) == job_id:
+                await redis.delete(key)
+        except Exception as e:   # the running TTL expires it
+            logger.warning(f"Could not release the in-flight guard for job {job_id}: {e}")
 
 
 # Rationales that mean "stopped by the job's time limit" — the cases GEN-4
@@ -92,6 +142,7 @@ async def _continue_if_time_limited(ctx, athlete_id: int, program_id: int, reque
     if job is None:
         return None
     try:
+        # the queued TTL: the continuation waits its turn like any other job (BUG-39)
         await redis.set(jobs._inflight_key(athlete_id), job.job_id, ex=jobs.INFLIGHT_TTL_SECONDS)
     except Exception as e:   # the TTL still bounds the guard
         logger.warning(f"Could not hand the in-flight guard to job {job.job_id}: {e}")
@@ -132,24 +183,25 @@ async def run_generation(ctx, athlete_id: int, dry_run: bool = False, request_id
                                 resume_program_id=resume_program_id)
 
     try:
-        loop = asyncio.get_running_loop()
-        program_id = await loop.run_in_executor(_executor, _sync)
-        duration = round((datetime.now(UTC) - start).total_seconds(), 1)
-        logger.info(
-            f"Worker: completed in {duration}s — program_id={program_id}",
-            extra={"athlete_id": athlete_id, "program_id": program_id, "duration_seconds": duration},
-        )
-        result = {"program_id": program_id, "duration_seconds": duration, "athlete_id": athlete_id}
-        if program_id is not None and not dry_run:
-            try:
-                continued = await _continue_if_time_limited(ctx, athlete_id, program_id, request_id,
-                                                            chain, progress)
-            except Exception as e:   # never fail a finished job over its continuation
-                logger.error(f"Worker: could not continue program {program_id}: {e}")
-                continued = None
-            if continued:
-                result["continued_job_id"] = continued
-        return result
+        async with _holding_guard(ctx, athlete_id):
+            loop = asyncio.get_running_loop()
+            program_id = await loop.run_in_executor(_executor, _sync)
+            duration = round((datetime.now(UTC) - start).total_seconds(), 1)
+            logger.info(
+                f"Worker: completed in {duration}s — program_id={program_id}",
+                extra={"athlete_id": athlete_id, "program_id": program_id, "duration_seconds": duration},
+            )
+            result = {"program_id": program_id, "duration_seconds": duration, "athlete_id": athlete_id}
+            if program_id is not None and not dry_run:
+                try:
+                    continued = await _continue_if_time_limited(ctx, athlete_id, program_id, request_id,
+                                                                chain, progress)
+                except Exception as e:   # never fail a finished job over its continuation
+                    logger.error(f"Worker: could not continue program {program_id}: {e}")
+                    continued = None
+                if continued:
+                    result["continued_job_id"] = continued
+            return result
     finally:
         request_id_var.reset(token)
 
@@ -170,13 +222,14 @@ async def run_session_regeneration(ctx, athlete_id: int, program_id: int, week: 
                                                 note=note, deadline=deadline)
 
     try:
-        loop = asyncio.get_running_loop()
-        regen = await loop.run_in_executor(_executor, _sync)
-        duration = round((datetime.now(UTC) - start).total_seconds(), 1)
-        logger.info(f"Worker: regenerate W{week}D{day} of program {program_id}: {regen.get('status')} "
-                    f"in {duration}s", extra={"athlete_id": athlete_id, "program_id": program_id})
-        return {"program_id": program_id, "athlete_id": athlete_id, "duration_seconds": duration,
-                "regen": regen}
+        async with _holding_guard(ctx, athlete_id):
+            loop = asyncio.get_running_loop()
+            regen = await loop.run_in_executor(_executor, _sync)
+            duration = round((datetime.now(UTC) - start).total_seconds(), 1)
+            logger.info(f"Worker: regenerate W{week}D{day} of program {program_id}: {regen.get('status')} "
+                        f"in {duration}s", extra={"athlete_id": athlete_id, "program_id": program_id})
+            return {"program_id": program_id, "athlete_id": athlete_id, "duration_seconds": duration,
+                    "regen": regen}
     finally:
         request_id_var.reset(token)
 

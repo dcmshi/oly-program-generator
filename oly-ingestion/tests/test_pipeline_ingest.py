@@ -27,7 +27,10 @@ def _pipeline(sections, *, resumable=None, principle_audit=True, quarantine=True
     p.max_pages, p.batch, p.classifier_name, p.contextualize = 0, False, "heuristic", False
     p.principle_audit, p.quarantine = principle_audit, quarantine
     p.flip_pages = frozenset()
+    p.use_vision, p.force_vision, p.split_spreads, p.ocr_postcorrect = False, False, True, False
+    p.blank_pages = frozenset()
     p.structured_loader = MagicMock()
+    p.structured_loader.run_counters.return_value = {}
     p.structured_loader.upsert_source.return_value = 810
     p.structured_loader.create_run.return_value = 77
     p._find_resumable_run = MagicMock(return_value=resumable)
@@ -80,7 +83,10 @@ def test_ingest_routes_every_section_and_completes_the_run(tmp_path):
     target = p.sections.process.call_args.args[1]
     assert target.source_id == 810 and target.run_id == 77
     assert target.chunker.source_profile is SourceProfile.RESEARCH
-    p.structured_loader.update_run_progress.assert_any_call(77, pages_processed=1, last_processed_page=1)
+    first = next(c for c in p.structured_loader.update_run_progress.call_args_list
+                 if c.kwargs.get("last_processed_page") == 1)
+    assert first.args == (77,) and first.kwargs["pages_processed"] == 1
+    assert first.kwargs["counters"]["chunks_loaded"] == 1          # what section 0 produced (BUG-53)
     assert audit.call_args.args[0] == 810 and "Deloading practices" in audit.call_args.args[2]
     quarantine.assert_called_once_with(810)
     assert stats["principle_audit"] == {"claims": 2} and stats["chunks_quarantined_jev"] == 1
@@ -359,8 +365,9 @@ def test_find_resumable_run_takes_a_stale_processing_run(tmp_path):
     p = _pipeline([])
     del p._find_resumable_run                                  # the real method
     p.structured_loader.latest_unfinished_run.return_value = _run("processing", stale=True, done=4)
-    assert p._find_resumable_run("abc", {"embedding_model": "e", "max_pages": 0}) == (66, 4)
-    assert p.structured_loader.latest_unfinished_run.call_args.args == ("abc", pipeline_module.STALE_RUN_MINUTES)
+    assert p._find_resumable_run("abc", {"embedding_model": "e", "max_pages": 0}, source_id=810) == (66, 4)
+    call = p.structured_loader.latest_unfinished_run.call_args
+    assert call.args == ("abc", pipeline_module.STALE_RUN_MINUTES) and call.kwargs == {"source_id": 810}   # BUG-55
     p.structured_loader.fail_run.assert_not_called()
 
 
@@ -407,3 +414,149 @@ def test_flip_pages_join_the_config_snapshot_only_when_used(tmp_path):
     with patch.object(p, "_quarantine_source", return_value=0), patch("principle_audit.run_audit_pass", return_value={}):
         p.ingest(_doc(tmp_path))
     assert p.structured_loader.create_run.call_args.kwargs["config_snapshot"]["flip_pages"] == [3, 5]
+
+
+# ── BUG-53: a resumed run gets the post-passes and whole-file totals ──────────
+
+def test_a_resumed_run_runs_both_post_passes_even_when_its_tail_produces_nothing(tmp_path):
+    """The passes were gated on this run's counters, which start at 0 on a
+    resume: 200 principles before the failure, none after it → no audit, no
+    quarantine pass, run completed."""
+    p = _pipeline(_sections(5), resumable=(66, 3))
+    p.sections.process.side_effect = lambda section, target, stats, **_kw: stats      # the tail adds nothing
+    with patch("principle_audit.run_audit_pass", return_value={"claims": 9}) as audit, \
+         patch.object(p, "_quarantine_source", return_value=2) as quarantine:
+        stats = p.ingest(_doc(tmp_path))
+    audit.assert_called_once()
+    quarantine.assert_called_once_with(810)
+    assert stats["principle_audit"] == {"claims": 9} and stats["chunks_quarantined_jev"] == 2
+    # … and a resume whose run died in the post-passes (every section already done)
+    p = _pipeline(_sections(5), resumable=(66, 5))
+    with patch("principle_audit.run_audit_pass", return_value={}) as audit, \
+         patch.object(p, "_quarantine_source", return_value=0) as quarantine:
+        p.ingest(_doc(tmp_path))
+    p.sections.process.assert_not_called()
+    audit.assert_called_once()
+    quarantine.assert_called_once()
+    # the flags still switch them off
+    p = _pipeline(_sections(5), resumable=(66, 3), principle_audit=False, quarantine=False)
+    with patch("principle_audit.run_audit_pass") as audit, patch.object(p, "_quarantine_source") as quarantine:
+        p.ingest(_doc(tmp_path))
+    audit.assert_not_called()
+    quarantine.assert_not_called()
+
+
+def test_a_resumed_run_completes_with_whole_file_totals(tmp_path):
+    p = _pipeline(_sections(5), resumable=(66, 3))
+    p.structured_loader.run_counters.return_value = {"chunks_loaded": 40, "principles": 200, "programs": 1,
+                                                     "ocr_pages": 300, "principle_audit": {"claims": 1}}
+    with patch("principle_audit.run_audit_pass", return_value={}), patch.object(p, "_quarantine_source", return_value=0):
+        stats = p.ingest(_doc(tmp_path))
+    p.structured_loader.run_counters.assert_called_once_with(66)
+    assert stats["chunks_loaded"] == 42 and stats["principles"] == 200 and stats["programs"] == 1
+    assert stats["resumed_from_section"] == 3 and stats.get("ocr_pages") is None    # only the counters carry over
+    assert p.structured_loader.complete_run.call_args.args == (66, stats)
+    # each checkpoint carries the earlier counts plus the sections before it
+    carried = [c.kwargs["counters"]["chunks_loaded"]
+               for c in p.structured_loader.update_run_progress.call_args_list if "counters" in c.kwargs]
+    assert carried == [41, 42]
+
+
+def test_checkpoint_counters_stop_at_a_held_checkpoint(tmp_path):
+    """Sections past a failed one are repeated by the resume, so the counters
+    stored with the held checkpoint leave them out — or they would count twice."""
+    p = _pipeline(_sections(4))
+
+    def flaky(section, target, stats, **_kw):
+        if section.metadata["title"] == "S1":
+            raise RuntimeError("timeout")
+        stats["chunks_loaded"] += 1
+        stats["principles"] += 3
+        return stats
+    p.sections.process.side_effect = flaky
+    with patch.object(p, "_rollback_connections"), patch.object(p, "_quarantine_source", return_value=0), \
+         patch("principle_audit.run_audit_pass", return_value={}):
+        stats = p.ingest(_doc(tmp_path))
+    assert stats["chunks_loaded"] == 3
+    stored = [(c.kwargs["last_processed_page"], c.kwargs["counters"]["chunks_loaded"], c.kwargs["counters"]["principles"])
+              for c in p.structured_loader.update_run_progress.call_args_list if "counters" in c.kwargs]
+    assert stored == [(1, 1, 3), (1, 1, 3), (1, 1, 3)]
+
+
+# ── BUG-54: a failed batch section holds the checkpoint and fails the run ─────
+
+def test_batch_flush_failures_are_recorded_and_hold_the_checkpoint(tmp_path):
+    p = _pipeline(_sections(4))
+    p.batch = True
+
+    def process(section, target, stats, queue_principles=None, **_kw):
+        stats["chunks_loaded"] += 1
+        if section.metadata["title"] in ("S1", "S2"):
+            queue_principles(section.content)
+        return stats
+    p.sections.process.side_effect = process
+
+    def flush(pending, source, source_id, run_id, resume_from, failed=None, loaded=None):
+        assert [idx for idx, _ in pending] == [1, 2]
+        loaded[1] = 4
+        failed.append({"index": 2, "title": "", "error": "principle extraction failed (window 2-w0: errored)"})
+        return 4
+    p._flush_principle_batch = MagicMock(side_effect=flush)
+    with patch.object(p, "_quarantine_source", return_value=0), patch("principle_audit.run_audit_pass", return_value={}):
+        stats = p.ingest(_doc(tmp_path))
+    assert stats["sections_failed"] == [
+        {"index": 2, "title": "S2", "error": "principle extraction failed (window 2-w0: errored)"}]
+    last = p.structured_loader.update_run_progress.call_args_list[-1].kwargs
+    assert last["last_processed_page"] == 2                  # after the flush: held at S2, not 4
+    assert last["counters"]["chunks_loaded"] == 2 and last["counters"]["principles"] == 4    # S0 + S1 only
+    p.structured_loader.complete_run.assert_not_called()
+    assert "resume at section 2" in p.structured_loader.fail_run.call_args.kwargs["error_message"]
+
+
+def test_a_failed_template_or_principle_call_fails_its_section(tmp_path):
+    """The whole chain: SectionProcessor → structured handler / extractor raise →
+    the section lands in sections_failed and the checkpoint stops before it."""
+    from pipeline import TemplateParseError
+    from processors.section_processor import SectionProcessor
+
+    sections = [*_sections(1), *_sections(1, ContentType.PROGRAM_TEMPLATE), *_sections(1, ContentType.PRINCIPLE)]
+    p = _pipeline(sections, principle_audit=False, quarantine=False)
+    p.principle_extractor = MagicMock()
+    p.principle_extractor.extract.side_effect = TimeoutError("read timed out")
+    p.sections = SectionProcessor(p.settings, p.vector_loader, p.structured_loader, p.principle_extractor)
+    p.sections.process_prose = MagicMock()
+    with patch.object(p, "_parse_program_template", side_effect=TemplateParseError("parsing failed")), \
+         patch.object(p, "_rollback_connections"):
+        stats = p.ingest(_doc(tmp_path))
+    assert [(f["index"], f["error"].split(":")[0]) for f in stats["sections_failed"]] == [
+        (1, "TemplateParseError"), (2, "TimeoutError")]
+    p.structured_loader.load_program.assert_not_called()
+    p.structured_loader.load_principles.assert_not_called()
+    done = [c.kwargs["last_processed_page"] for c in p.structured_loader.update_run_progress.call_args_list]
+    assert done[-1] == 1
+    assert "resume at section 1" in p.structured_loader.fail_run.call_args.kwargs["error_message"]
+
+
+# ── BUG-55: the flags that change the page text are part of the snapshot ──────
+
+def test_ocr_flags_join_the_config_snapshot_and_missing_keys_mean_the_defaults(tmp_path):
+    from pipeline import resume_decision
+
+    p = _pipeline(_sections(1), principle_audit=False, quarantine=False)
+    p.use_vision, p.split_spreads, p.blank_pages = True, False, frozenset({33, 15})
+    p.ingest(_doc(tmp_path))
+    config = p.structured_loader.create_run.call_args.kwargs["config_snapshot"]
+    assert (config["use_vision"], config["force_vision"], config["split_spreads"], config["ocr_postcorrect"],
+            config["blank_pages"]) == (True, False, False, False, [15, 33])
+    assert p._find_resumable_run.call_args.kwargs == {"source_id": 810}
+
+    defaults = {"embedding_model": "e", "max_pages": 0, "use_vision": False, "force_vision": False,
+                "split_spreads": True, "ocr_postcorrect": False, "blank_pages": []}
+    old = _run(config={"embedding_model": "e"})                 # a failed run from before the flags were recorded
+    assert resume_decision(old, defaults)[0] == "resume"
+    for key, value in (("use_vision", True), ("force_vision", True), ("split_spreads", False),
+                       ("ocr_postcorrect", True), ("blank_pages", [15])):
+        action, reason = resume_decision(old, {**defaults, key: value})
+        assert action == "abandon" and key in reason, key
+        assert resume_decision(_run(config={**defaults, key: value}), {**defaults, key: value})[0] == "resume"
+        assert resume_decision(_run(config={**defaults, key: value}), defaults)[0] == "abandon"

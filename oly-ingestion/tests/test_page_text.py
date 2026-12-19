@@ -74,6 +74,40 @@ def test_strip_running_heads_ignores_long_recurring_lines():
     assert strip_running_heads(pages) == pages
 
 
+# ── BUG-60: a bare number at a page edge is not always a folio ─────────────────
+
+def test_strip_running_heads_keeps_table_cells_at_a_page_edge():
+    """PyMuPDF puts table cells on their own lines; the old rule removed up to two
+    bare-number lines from each edge of every page — reps and sets were lost."""
+    page = "Exercise\nBack squat\n100\n5\n3"
+    assert strip_running_heads([page]) == [page]
+    pages = ["Intro text.", page, "4\n6\nMore rows of the table\n80\n3\n2", "Closing text."]
+    assert strip_running_heads(pages) == pages
+
+
+def test_strip_running_heads_strips_one_folio_that_fits_the_page_sequence():
+    """A table crossing the page edge: the printed page number goes, the cell above it stays."""
+    pages = [f"Body {i}.\nBack squat\n100\n5\n{40 + i}" for i in range(4)]
+    assert strip_running_heads(pages) == [f"Body {i}.\nBack squat\n100\n5" for i in range(4)]
+    tops = [f"{40 + i}\n3\n5\nBody {i}." for i in range(4)]
+    assert strip_running_heads(tops) == [f"3\n5\nBody {i}." for i in range(4)]
+
+
+def test_strip_running_heads_folio_sequence_survives_unnumbered_pages_and_roman_front_matter():
+    pages = ["Preface text.\nvii", "More preface.\nviii", "CHAPTER ONE", "Body a.\n2", "A plate with no number", "Body b.\n4"]
+    assert strip_running_heads(pages) == ["Preface text.", "More preface.", "CHAPTER ONE", "Body a.", "A plate with no number", "Body b."]
+
+
+def test_strip_running_heads_keeps_roman_looking_words_and_out_of_sequence_numbers():
+    pages = ["Mix\nBody one.\n12", "Body two.\n250", "Body three.\nDim", "I\nBody four.\n7"]
+    assert strip_running_heads(pages) == pages
+
+
+def test_strip_running_heads_page_n_labels_follow_the_same_rule():
+    pages = [f"Body {i}.\nPage {i + 1}" for i in range(3)]
+    assert strip_running_heads(pages) == [f"Body {i}." for i in range(3)]
+
+
 # ── join_pages ────────────────────────────────────────────────────────────────
 
 def test_join_pages_rejoins_sentence_across_break():

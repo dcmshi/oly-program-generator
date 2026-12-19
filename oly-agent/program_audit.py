@@ -51,6 +51,8 @@ the plan snapshot (RESUME-1) can be audited too.
 import re
 from collections import defaultdict
 from dataclasses import asdict, dataclass
+from datetime import date
+from decimal import Decimal
 from typing import Any
 
 from complexes import comp_reps_per_set, counts_as_competition_lift
@@ -475,6 +477,30 @@ def _fetch(fetch):
     return fetch_all
 
 
+def attach_complex_definitions(conn, exercises: list[dict], fetch=None) -> list[dict]:
+    """Attach each stored complex's `exercise_complexes` row as `complex` (in
+    place) — what `annotate_complexes` does for a freshly generated one, so
+    `counts_as_competition_lift` / `reps_for_prilepin` / `comp_reps_per_set`
+    judge a stored complex by its components, not its name. The one loader for
+    the audit (`load_program_sessions`) and the replay of saved sessions
+    (`program_resume.load_saved_sessions`: resume, single-session regenerate,
+    audit repair — BUG-27). No query when no row has a `complex_id`.
+
+    The definition is kept JSON-safe (NUMERIC → float, timestamps dropped): a
+    replayed exercise can be serialised with json.dumps like a live one."""
+    complex_ids = sorted({ex["complex_id"] for ex in exercises if ex.get("complex_id")})
+    if not complex_ids:
+        return exercises
+    complexes = {
+        c["id"]: {k: (float(v) if isinstance(v, Decimal) else v) for k, v in c.items()
+                  if not isinstance(v, date)}                # datetime is a date subclass
+        for c in _fetch(fetch)(conn, "SELECT * FROM exercise_complexes WHERE id = ANY(%s)", (complex_ids,))}
+    for ex in exercises:
+        if ex.get("complex_id") in complexes:
+            ex["complex"] = complexes[ex["complex_id"]]
+    return exercises
+
+
 def load_program_sessions(conn, program_id: int, fetch=None) -> list[dict]:
     """Stored sessions as {week, day, label, exercises}, with each complex's
     definition attached as `complex` so its components are counted. `fetch`
@@ -484,22 +510,15 @@ def load_program_sessions(conn, program_id: int, fetch=None) -> list[dict]:
         SELECT ps.week_number, ps.day_number, ps.session_label, se.*
         FROM program_sessions ps LEFT JOIN session_exercises se ON se.session_id = ps.id
         WHERE ps.program_id = %s ORDER BY ps.week_number, ps.day_number, se.exercise_order""", (program_id,))
-    complex_ids = sorted({r["complex_id"] for r in rows if r.get("complex_id")})
-    complexes = {}
-    if complex_ids:
-        complexes = {c["id"]: c for c in fetch_all(
-            conn, "SELECT * FROM exercise_complexes WHERE id = ANY(%s)", (complex_ids,))}
     sessions: dict[tuple[int, int], dict] = {}
     for r in rows:
         key = (r["week_number"], r["day_number"])
         s = sessions.setdefault(key, {"week": key[0], "day": key[1], "label": r["session_label"], "exercises": []})
         if r.get("exercise_name") is None:
             continue
-        ex = {k: (float(v) if hasattr(v, "as_tuple") else v) for k, v in r.items()
-              if k not in ("week_number", "day_number", "session_label", "session_id", "created_at")}
-        if ex.get("complex_id") in complexes:
-            ex["complex"] = complexes[ex["complex_id"]]
-        s["exercises"].append(ex)
+        s["exercises"].append({k: (float(v) if hasattr(v, "as_tuple") else v) for k, v in r.items()
+                               if k not in ("week_number", "day_number", "session_label", "session_id", "created_at")})
+    attach_complex_definitions(conn, [ex for s in sessions.values() for ex in s["exercises"]], fetch=fetch_all)
     return list(sessions.values())
 
 

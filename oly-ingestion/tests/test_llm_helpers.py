@@ -373,6 +373,158 @@ def test_error_in_a_200_body_is_retried_and_flex_falls_back_to_standard():
             assert "upstream exploded" in str(e)
 
 
+class _FakeClock:
+    """time.monotonic / time.sleep for the deadline tests: a sleep moves the
+    clock and nothing waits."""
+
+    def __init__(self, start: float = 1000.0):
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def _rate_limited(retry_after: str | None = None):
+    import anthropic
+    import httpx
+    response = httpx.Response(429, headers={"retry-after": retry_after} if retry_after else None,
+                              request=httpx.Request("POST", "https://openrouter.ai/api/v1/messages"))
+    return anthropic.RateLimitError("rate limited", response=response, body=None)
+
+
+def test_a_429_storm_stops_at_the_deadline_and_each_resend_gets_the_time_left():
+    """BUG-29: the 429 path spends no attempt, so `max_attempts=1` did not bound
+    it (20 waits of >= 15 s), and every re-send reused the first timeout. Under
+    a deadline each send is timed to what is left and the wait that would reach
+    the deadline raises instead of sleeping."""
+    from unittest.mock import MagicMock, patch
+
+    from shared.constants import RATE_LIMIT_RETRY_S
+    from shared.llm import LLMDeadlineExceeded, LLMRunStop, create_message_with_retries
+
+    assert issubclass(LLMDeadlineExceeded, Exception) and not issubclass(LLMDeadlineExceeded, LLMRunStop)
+    clock = _FakeClock()
+    deadline = clock.now + 40
+    client = MagicMock()
+    client.messages.create.side_effect = lambda **_: (_ for _ in ()).throw(_rate_limited())
+    with patch("time.sleep", clock.sleep), patch("time.monotonic", clock.monotonic):
+        try:
+            create_message_with_retries(client, model="moonshotai/kimi-k3", max_tokens=10, messages=[],
+                                        max_attempts=1, timeout=40.0, deadline=deadline)
+            raise AssertionError("expected LLMDeadlineExceeded")
+        except LLMDeadlineExceeded as e:
+            assert isinstance(e.__cause__, type(_rate_limited()))
+    assert clock.now <= deadline and clock.sleeps == [RATE_LIMIT_RETRY_S] * 2
+    assert [c.kwargs["timeout"] for c in client.messages.create.call_args_list] == [40.0, 25.0, 10.0]
+    assert all("deadline" not in c.kwargs for c in client.messages.create.call_args_list)
+
+    # a Retry-After longer than the time left: no sleep at all, one request
+    clock = _FakeClock()
+    client = MagicMock()
+    client.messages.create.side_effect = lambda **_: (_ for _ in ()).throw(_rate_limited("120"))
+    with patch("time.sleep", clock.sleep), patch("time.monotonic", clock.monotonic):
+        try:
+            create_message_with_retries(client, model="moonshotai/kimi-k3", max_tokens=10, messages=[],
+                                        deadline=clock.now + 40)
+            raise AssertionError("expected LLMDeadlineExceeded")
+        except LLMDeadlineExceeded:
+            pass
+    assert clock.sleeps == [] and client.messages.create.call_count == 1
+    assert client.messages.create.call_args.kwargs["timeout"] == 40.0   # no timeout given: the client's 300 s, cut
+
+    # past the deadline nothing is sent
+    client = MagicMock()
+    with patch("time.sleep", clock.sleep), patch("time.monotonic", clock.monotonic):
+        try:
+            create_message_with_retries(client, model="moonshotai/kimi-k3", max_tokens=10, messages=[],
+                                        deadline=clock.now - 1)
+            raise AssertionError("expected LLMDeadlineExceeded")
+        except LLMDeadlineExceeded:
+            pass
+    client.messages.create.assert_not_called()
+
+
+def test_a_flex_outage_stops_at_the_deadline_without_deciding_the_fallback():
+    """BUG-29: the free flex retries (2 x 30 s) ignored the deadline. Near it
+    the call raises LLMDeadlineExceeded — not FlexUnavailable: the run's flex
+    decision is left alone and nothing goes out at standard processing."""
+    from unittest.mock import patch
+
+    import shared.llm as llm
+    from shared.constants import FLEX_UNAVAILABLE_RETRY_S
+    from shared.llm import LLMDeadlineExceeded, create_message_with_retries
+
+    _reset_flex_decision()
+    clock = _FakeClock()
+    deadline = clock.now + FLEX_UNAVAILABLE_RETRY_S + 15
+    client = _flex_client("fail")
+    client.messages.create.side_effect = [_FLEX_DOWN] * 10
+    with patch("time.sleep", clock.sleep), patch("time.monotonic", clock.monotonic), \
+         patch("shared.llm._stdin_is_interactive", return_value=False):
+        try:
+            create_message_with_retries(client, model="openai/gpt-6.1-sol", max_tokens=10, messages=[],
+                                        max_attempts=1, deadline=deadline)
+            raise AssertionError("expected LLMDeadlineExceeded")
+        except LLMDeadlineExceeded:
+            pass
+    assert clock.now <= deadline and clock.sleeps == [FLEX_UNAVAILABLE_RETRY_S]
+    calls = client.messages.create.call_args_list
+    assert [c.kwargs["extra_body"].get("service_tier") for c in calls] == ["flex", "flex"]
+    assert [c.kwargs["timeout"] for c in calls] == [FLEX_UNAVAILABLE_RETRY_S + 15, 15.0]
+    assert llm._flex_decision["choice"] is None
+    _reset_flex_decision()
+
+
+def test_a_far_deadline_leaves_the_request_alone_and_a_shorter_own_timeout_wins():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from shared.constants import LLM_REQUEST_TIMEOUT_S
+    from shared.llm import create_message_with_retries
+
+    ok = SimpleNamespace(type="message", content=[], stop_reason="end_turn")
+    clock = _FakeClock()
+    client = MagicMock()
+    client.messages.create.return_value = ok
+    with patch("time.sleep", clock.sleep), patch("time.monotonic", clock.monotonic):
+        far = clock.now + LLM_REQUEST_TIMEOUT_S + 60
+        assert create_message_with_retries(client, model="moonshotai/kimi-k3", max_tokens=10, messages=[],
+                                           deadline=far) is ok
+        assert "timeout" not in client.messages.create.call_args.kwargs
+        assert create_message_with_retries(client, model="moonshotai/kimi-k3", max_tokens=10, messages=[],
+                                           timeout=20.0, deadline=clock.now + 40) is ok
+        assert client.messages.create.call_args.kwargs["timeout"] == 20.0
+    assert clock.sleeps == []
+
+
+def test_without_a_deadline_the_retry_waits_are_what_they_were():
+    """No deadline (ingestion, evals): the full 429 budget and then the
+    attempt backoff, uncapped, no timeout added, the clock never read."""
+    from unittest.mock import MagicMock, patch
+
+    import anthropic
+
+    from shared.constants import RATE_LIMIT_MAX_WAITS, RATE_LIMIT_RETRY_S
+    from shared.llm import create_message_with_retries
+
+    client = MagicMock()
+    client.messages.create.side_effect = lambda **_: (_ for _ in ()).throw(_rate_limited())
+    with patch("time.sleep") as slept, patch("time.monotonic", side_effect=AssertionError("clock read")):
+        try:
+            create_message_with_retries(client, model="moonshotai/kimi-k3", max_tokens=10, messages=[])
+            raise AssertionError("expected RateLimitError")
+        except anthropic.RateLimitError:
+            pass
+    assert [c.args[0] for c in slept.call_args_list] == [RATE_LIMIT_RETRY_S] * RATE_LIMIT_MAX_WAITS + [2.0, 4.0]
+    assert client.messages.create.call_count == RATE_LIMIT_MAX_WAITS + 3
+    assert all("timeout" not in c.kwargs for c in client.messages.create.call_args_list)
+
+
 def test_openai_models_get_the_all_required_schema_dialect_and_nulls_stripped():
     """OpenAI's strict structured outputs 400 on an optional property; the retry
     wrapper sends every key required (optional ones nullable) and strips the
@@ -719,9 +871,10 @@ def test_extract_window_sends_the_schema_and_accepts_the_wrapper():
     assert len(PrincipleExtractor._parse_response(bare, "Book")) == 1
 
 
-def test_extract_batch_windows_per_key_and_tolerates_a_failed_window():
+def test_extract_batch_windows_per_key_and_reports_a_failed_window():
     """One request per window across all sections; results are grouped back by
-    key and de-duplicated by principle_name; a failed window contributes nothing."""
+    key and de-duplicated by principle_name. A failed window makes its text a
+    failure the caller can see (BUG-54) — it used to read as "no principles"."""
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -747,10 +900,28 @@ def test_extract_batch_windows_per_key_and_tolerates_a_failed_window():
             "s1-w0": _msg([principle]),
             "s1-w1": _msg([principle, {**principle, "principle_name": "Other"}]),
             "s2-w0": BatchRequestFailed("s2-w0", "errored"),
+            "s3-w0": _msg([principle]),
+            # s3-w1 never came back; s4's reply is not JSON
+            "s4-w0": SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(type="text", text="not json")]),
+            "s5-w0": _msg([]),
         }
 
+    items = [("s1", long_text, "Book"), ("s2", "short", "Book"), ("s3", long_text, "Book"),
+             ("s4", "short", "Book"), ("s5", "short", "Book")]
+    failures: dict[str, str] = {}
     with patch("processors.principle_extractor.run_message_batch", side_effect=fake_batch):
-        out = ex.extract_batch([("s1", long_text, "Book"), ("s2", "short", "Book")])
+        out = ex.extract_batch(items, failures)
+        # a caller that passes no failures dict must not read [] as "no rules"
+        import pytest
+        from processors.principle_extractor import PrincipleExtractionError
+        with pytest.raises(PrincipleExtractionError, match="s2-w0"):
+            ex.extract_batch(items)
+
+    assert set(failures) == {"s2", "s3", "s4"}
+    assert "s2-w0" in failures["s2"] and "no result" in failures["s3"]
+    assert out["s3"] == [] and out["s4"] == []
+    assert out["s5"] == [] and "s5" not in failures          # an empty reply is a result, not a failure
+    captured = {k: v for k, v in captured.items() if k.startswith(("s1", "s2"))}
 
     assert set(captured) == {"s1-w0", "s1-w1", "s2-w0"}
     assert captured["s1-w0"]["model"] == "claude-sonnet-5"

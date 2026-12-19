@@ -531,6 +531,210 @@ def test_job_status_terminal_clears_inflight():
     pool.delete.assert_awaited_with("gen_inflight:7")
 
 
+# ── BUG-39: the guard is held while the job is queued or running ─────────────
+
+class _FakeRedis:
+    """The few Redis commands the guard uses, with the TTL each key was set
+    with, plus arq's `enqueue_job`."""
+
+    def __init__(self, **keys):
+        self.store = dict(keys)
+        self.ttl: dict[str, int | None] = {}
+        self.sets: list[tuple] = []
+        self.enqueued: list[tuple] = []
+        self.next_job_id = "j2"
+
+    async def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.store:
+            return None
+        self.store[key], self.ttl[key] = value, ex
+        self.sets.append((key, value, ex))
+        return True
+
+    async def get(self, key):
+        value = self.store.get(key)
+        return value.encode() if isinstance(value, str) else value
+
+    async def delete(self, key):
+        return 1 if self.store.pop(key, None) is not None else 0
+
+    async def enqueue_job(self, *args, **kwargs):
+        self.enqueued.append((args, kwargs))
+        return MagicMock(job_id=self.next_job_id)
+
+
+_GUARD = "gen_inflight:1"
+
+
+def test_a_queued_job_cannot_outlive_its_guard():
+    """The TTL ran 660 s from enqueue while the single worker served every
+    athlete in turn: a job queued behind two 10-minute runs lost its guard."""
+    import web.worker as worker
+    from arq.constants import expires_extra_ms
+    redis = _FakeRedis()
+    redis.next_job_id = "j1"
+    with patch.object(jobs, "_arq_pool", redis):
+        assert asyncio.run(jobs.submit_generation(1)) == "j1"
+        redis.next_job_id = "j9"
+        assert asyncio.run(jobs.submit_session_regeneration(2, 5, 1, 1)) == "j9"
+    assert redis.store[_GUARD] == "j1" and redis.store["gen_inflight:2"] == "j9"
+    for key in (_GUARD, "gen_inflight:2"):
+        assert redis.ttl[key] == jobs.INFLIGHT_TTL_SECONDS
+    assert jobs.INFLIGHT_TTL_SECONDS * 1000 >= expires_extra_ms          # as long as arq keeps a queued job
+    assert jobs.INFLIGHT_TTL_SECONDS >= 20 * worker.JOB_TIMEOUT_SECONDS
+    # the running TTL outlasts a job and several missed refreshes
+    assert jobs.INFLIGHT_RUNNING_TTL_SECONDS > worker.JOB_TIMEOUT_SECONDS
+    assert jobs.INFLIGHT_RUNNING_TTL_SECONDS >= 3 * jobs.INFLIGHT_REFRESH_SECONDS
+
+
+def test_the_worker_holds_the_guard_while_the_job_runs_and_releases_it():
+    import web.worker as worker
+    for outcome in (42, None, RuntimeError("boom")):
+        # the queued guard expired (or was never stamped): the worker re-stamps it
+        redis = _FakeRedis()
+        seen = {}
+
+        def fake_run(*a, _redis=redis, _seen=seen, _outcome=outcome, **kw):
+            _seen["held"], _seen["ttl"] = _redis.store.get(_GUARD), _redis.ttl.get(_GUARD)
+            if isinstance(_outcome, Exception):
+                raise _outcome
+            return _outcome
+
+        with patch("orchestrator.run", side_effect=fake_run):
+            try:
+                asyncio.run(worker.run_generation({"redis": redis, "job_id": "j1"}, 1))
+            except RuntimeError:
+                assert isinstance(outcome, RuntimeError)
+        assert seen == {"held": "j1", "ttl": jobs.INFLIGHT_RUNNING_TTL_SECONDS}, outcome
+        assert _GUARD not in redis.store, f"guard must be released when the job ends ({outcome!r})"
+
+
+def test_the_guard_is_released_when_arq_cancels_the_job():
+    """job_timeout / a worker shutdown cancels the coroutine: still released."""
+    import web.worker as worker
+    redis = _FakeRedis()
+
+    async def scenario():
+        async def never(*a):
+            await asyncio.sleep(3600)
+
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "run_in_executor", side_effect=never):
+            task = asyncio.ensure_future(worker.run_generation({"redis": redis, "job_id": "j1"}, 1))
+            await asyncio.sleep(0.01)
+            assert redis.store[_GUARD] == "j1"
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+    assert _GUARD not in redis.store
+
+
+def test_the_running_guard_is_refreshed():
+    import time as _time
+
+    import web.worker as worker
+    redis = _FakeRedis()
+    with patch.object(jobs, "INFLIGHT_REFRESH_SECONDS", 0.01), \
+         patch("orchestrator.run", side_effect=lambda *a, **kw: _time.sleep(0.2) or 42):
+        asyncio.run(worker.run_generation({"redis": redis, "job_id": "j1"}, 1))
+    stamps = [s for s in redis.sets if s == (_GUARD, "j1", jobs.INFLIGHT_RUNNING_TTL_SECONDS)]
+    assert len(stamps) >= 3, f"start stamp + refreshes expected, got {len(stamps)}"
+    assert _GUARD not in redis.store
+
+
+def test_a_continued_run_hands_the_guard_to_the_next_job():
+    """GEN-4: the finishing job must not release the guard its continuation holds."""
+    import web.worker as worker
+    redis = _FakeRedis()
+    with patch("orchestrator.run", return_value=42), \
+         patch("web.worker._continuation_state", return_value=(True, 9)):
+        result = asyncio.run(worker.run_generation({"redis": redis, "job_id": "j1"}, 1))
+    assert result["continued_job_id"] == "j2"
+    assert redis.store[_GUARD] == "j2" and redis.ttl[_GUARD] == jobs.INFLIGHT_TTL_SECONDS   # queued again
+
+
+def test_a_finishing_job_leaves_another_jobs_guard_alone():
+    import web.worker as worker
+    redis = _FakeRedis()
+
+    def fake_run(*a, **kw):
+        redis.store[_GUARD] = "newer"      # e.g. the guard was taken over meanwhile
+        return 42
+
+    with patch("orchestrator.run", side_effect=fake_run):
+        asyncio.run(worker.run_generation({"redis": redis, "job_id": "j1"}, 1))
+    assert redis.store[_GUARD] == "newer"
+
+
+def test_a_regenerate_holds_and_releases_the_guard_too():
+    import web.worker as worker
+    redis = _FakeRedis()
+    seen = {}
+
+    def fake_regen(*a, **kw):
+        seen["held"] = redis.store.get(_GUARD)
+        return {"ok": True, "status": "ok"}
+
+    with patch("session_regen.regenerate_session", side_effect=fake_regen):
+        result = asyncio.run(worker.run_session_regeneration({"redis": redis, "job_id": "j5"}, 1, 9, 2, 3))
+    assert result["regen"]["ok"] and seen["held"] == "j5" and _GUARD not in redis.store
+
+
+def test_a_redis_outage_never_fails_the_job_over_its_guard():
+    import web.worker as worker
+    redis = MagicMock()
+    redis.set = AsyncMock(side_effect=ConnectionError("down"))
+    redis.get = AsyncMock(side_effect=ConnectionError("down"))
+    with patch("orchestrator.run", return_value=42):
+        result = asyncio.run(worker.run_generation({"redis": redis, "job_id": "j1"}, 1))
+    assert result["program_id"] == 42
+
+
+def test_submit_checks_a_held_guard_against_its_job():
+    """A guard whose job is still queued or running blocks; one whose job arq
+    no longer has in flight (a failed release, an expired job) is taken over."""
+    from arq.jobs import JobStatus
+    for status, blocked in ((JobStatus.queued, True), (JobStatus.deferred, True), (JobStatus.in_progress, True),
+                            (JobStatus.complete, False), (JobStatus.not_found, False)):
+        redis = _FakeRedis(**{_GUARD: "old"})
+        with patch.object(jobs, "_arq_pool", redis), \
+             patch("arq.jobs.Job", return_value=_fake_job(args=[1], status=status)):
+            if blocked:
+                with pytest.raises(jobs.GenerationInFlightError):
+                    asyncio.run(jobs.submit_generation(1))
+                assert redis.store[_GUARD] == "old" and not redis.enqueued, status
+            else:
+                assert asyncio.run(jobs.submit_generation(1)) == "j2", status
+                assert redis.store[_GUARD] == "j2" and len(redis.enqueued) == 1, status
+
+
+def test_submit_never_takes_over_on_a_guess():
+    """An unstamped guard (another submit mid-enqueue) or a failed status
+    lookup counts as in flight — never a second paid job."""
+    lookup_failed = MagicMock()
+    lookup_failed.status = AsyncMock(side_effect=ConnectionError("down"))
+    for held, job in (("1", _fake_job(args=[1])), ("old", lookup_failed)):
+        redis = _FakeRedis(**{_GUARD: held})
+        with patch.object(jobs, "_arq_pool", redis), patch("arq.jobs.Job", return_value=job):
+            with pytest.raises(jobs.GenerationInFlightError):
+                asyncio.run(jobs.submit_session_regeneration(1, 5, 1, 1))
+        assert redis.store[_GUARD] == held and not redis.enqueued
+
+
+def test_generation_running_while_the_job_waits_in_the_queue():
+    """BUG-10's delete guard reads this: a queued job must count as running."""
+    from arq.jobs import JobStatus
+    redis = _FakeRedis()
+    with patch.object(jobs, "_arq_pool", redis):
+        redis.next_job_id = "j1"
+        asyncio.run(jobs.submit_generation(1))
+        with patch("arq.jobs.Job", return_value=_fake_job(args=[1], status=JobStatus.queued)):
+            assert asyncio.run(jobs.generation_running(1)) is True
+        assert asyncio.run(jobs.get_inflight_job_id(1)) == "j1"
+
+
 # ── WEB-L12: exercise_name must respect VARCHAR(200) NOT NULL ────────────────
 
 def test_parse_text_bounds_and_defaults():

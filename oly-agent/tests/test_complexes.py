@@ -174,3 +174,69 @@ def test_prescription_label():
     assert prescription_label({"sets": 4, "reps": 3, "complex_id": 2, "notes": "complex 1+2"}) == "4×(1+2)"
     assert prescription_label({"sets": 5, "reps": 2, "complex_id": None, "notes": None}) == "5×2"
     assert prescription_label(SimpleNamespace(sets=3, reps=1, complex_id=None, notes="")) == "3×1"
+
+
+def test_saved_complex_replays_with_its_definition():
+    """BUG-27: a saved "Snatch + Overhead Squat" 4×(1+2) @ 80 % came back from
+    load_saved_sessions with `complex_id` but no `complex`, so the replay judged
+    it by its name (contains "squat": not a lift) — 0 reps into the week's total
+    and no ceiling check. It now counts exactly as it did when generated, through
+    the loader the audit uses."""
+    import json
+    from datetime import datetime
+    from decimal import Decimal
+
+    from program_audit import load_program_sessions
+    from program_resume import load_saved_sessions
+    live = annotate_complexes([_rx("Snatch + Overhead Squat", sets=4, pct=80.0)], CATALOGUE)
+    stored = {"id": 10, "session_id": 1, "created_at": None, "exercise_name": "Snatch + Overhead Squat",
+              "exercise_order": 1, "sets": 4, "reps": 3, "intensity_pct": Decimal("80.0"),
+              "intensity_reference": "snatch", "complex_id": 2, "notes": "complex 1+2"}
+    session = {"id": 1, "week_number": 1, "day_number": 1, "session_label": "Snatch"}
+    queries = []
+
+    def _fetch_all(conn, sql, params=None):
+        queries.append(sql)
+        if "FROM exercise_complexes" in sql:
+            assert params == ([2],)
+            return [{**SNATCH_OHS, "typical_intensity_low": Decimal("60"), "created_at": datetime(2026, 1, 1)}]
+        if "LEFT JOIN session_exercises" in sql:                     # program_audit.load_program_sessions
+            return [{**session, **stored}]
+        if "FROM session_exercises" in sql:
+            return [dict(stored)]
+        if "FROM program_sessions" in sql:
+            return [session]
+        raise AssertionError(sql)
+
+    with patch("program_resume.fetch_all", side_effect=_fetch_all):
+        saved, _max_test, empty = load_saved_sessions(MagicMock(), 55)
+    replayed = saved[(1, 1)]["exercises"]
+    assert not empty and replayed[0]["complex"]["exercises_ordered"] == SNATCH_OHS["exercises_ordered"]
+    assert sum("FROM exercise_complexes" in q for q in queries) == 1
+    json.dumps(replayed)                                             # no Decimal / timestamp rides along
+
+    week = {**WEEK, "intensity_ceiling": 75.0}
+    as_live = validate_session(live, week, [], {"exercise_preferences": {}})
+    as_replayed = validate_session(replayed, week, [], {"exercise_preferences": {}})
+    assert as_replayed.session_comp_reps == as_live.session_comp_reps == {"80-90": 4}
+    assert any("exceeds week ceiling" in e for e in as_replayed.errors)
+    assert (counts_as_competition_lift(replayed[0]), reps_for_prilepin(replayed[0]),
+            comp_reps_per_set(replayed[0])) == (True, 1, 1)
+    # the audit's loader goes through the same helper and counts the same
+    audited = load_program_sessions(MagicMock(), 55, fetch=_fetch_all)[0]["exercises"]
+    assert audited[0]["complex"] == replayed[0]["complex"]
+
+
+def test_saved_sessions_without_complexes_make_no_complex_query():
+    from program_resume import load_saved_sessions
+
+    def _fetch_all(conn, sql, params=None):
+        assert "exercise_complexes" not in sql
+        if "FROM session_exercises" in sql:
+            return [{"id": 10, "session_id": 1, "created_at": None, "exercise_name": "Snatch", "sets": 4,
+                     "complex_id": None}]
+        return [{"id": 1, "week_number": 1, "day_number": 1, "session_label": "Snatch"}]
+
+    with patch("program_resume.fetch_all", side_effect=_fetch_all):
+        saved, _max_test, _empty = load_saved_sessions(MagicMock(), 55)
+    assert "complex" not in saved[(1, 1)]["exercises"][0]

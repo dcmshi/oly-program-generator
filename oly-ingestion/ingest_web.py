@@ -57,6 +57,7 @@ from processors.progress import Progress
 from processors.section_processor import (
     SectionProcessor,
     SectionTarget,
+    mark_run_failed,
     new_section_stats,
     rollback_loaders,
     run_quarantine_pass,
@@ -73,7 +74,7 @@ from web_fetch import (  # noqa: F401 — re-exported: CLIs and tests use ingest
 )
 
 from shared import spend
-from shared.llm import light_model_for
+from shared.llm import LLMRunStop, light_model_for
 
 logging.basicConfig(
     level=logging.INFO,
@@ -861,11 +862,17 @@ def _ingest_article(article: dict, pipeline_components: dict, run_stats: dict,
             f"  Ingested: '{title}' — {chunks_loaded} chunks, {principles_count} principles"
         )
 
-    except Exception as e:
+    # LLMRunStop (flex declined, key expired, no credit) and KeyboardInterrupt are
+    # BaseExceptions: they used to pass this handler and leave the run `started`
+    # (REFAC-7). As in pipeline.ingest: roll back (fail_run raises on an aborted
+    # transaction), mark the run failed, and let a run stop end the whole run.
+    except (Exception, LLMRunStop, KeyboardInterrupt) as e:
         import traceback
-        sl.fail_run(run_id, error_message=str(e),
-                    error_details={"traceback": traceback.format_exc(), "spend": ledger.totals()})
-        logger.error(f"Failed to ingest '{title}': {e}")
+        rollback_loaders(sl, vl)
+        mark_run_failed(sl, run_id, e, {"traceback": traceback.format_exc(), "spend": ledger.totals()})
+        logger.error(f"Failed to ingest '{title}': {e or type(e).__name__}")
+        if not isinstance(e, Exception):
+            raise
         return run_stats, False
 
     return run_stats, True
@@ -1018,8 +1025,20 @@ def main():
 
 def _ingest_pending(args, pending: list, components: dict, run_stats: dict, ingested_urls: set[str],
                     progress_file: Path) -> None:
-    """The ingest loop: fetch each pending URL, ingest it, record progress."""
-    # ── Ingest loop ──
+    """The ingest loop: fetch each pending URL, ingest it, record progress.
+
+    The progress file is written on every way out (REFAC-7): a run stop
+    (`LLMRunStop` — a 401 / 402 or a declined flex fallback — or Ctrl-C) passes
+    the per-article handler on purpose, and without the `finally` it lost the
+    up-to-9 ingested (paid) articles since the last flush."""
+    try:
+        _ingest_loop(args, pending, components, run_stats, ingested_urls, progress_file)
+    finally:
+        save_progress(ingested_urls, progress_file)
+
+
+def _ingest_loop(args, pending: list, components: dict, run_stats: dict, ingested_urls: set[str],
+                 progress_file: Path) -> None:
     successes = 0
     progress = Progress(len(pending), logger, label="article")
     for i, (url, meta) in enumerate(pending, 1):
@@ -1068,8 +1087,6 @@ def _ingest_pending(args, pending: list, components: dict, run_stats: dict, inge
                 save_progress(ingested_urls, progress_file)
 
         time.sleep(args.delay)
-
-    save_progress(ingested_urls, progress_file)
 
 
 if __name__ == "__main__":
