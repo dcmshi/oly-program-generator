@@ -21,19 +21,16 @@ Writes eval/judge_adjudication.json (adjudicator grades + the per-judge report).
 import argparse
 import json
 import logging
-import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
+from eval.build_golden import grade_candidates
+from eval.judge_agreement import weighted_kappa
 
-from eval.build_golden import grade_candidates  # noqa: E402
-from eval.judge_agreement import weighted_kappa  # noqa: E402
-
-from shared.config import Settings  # noqa: E402
-from shared.db import fetch_all, get_connection  # noqa: E402
-from shared.llm import create_llm_client, estimate_cost  # noqa: E402
+from shared.config import Settings
+from shared.db import fetch_all, get_connection
+from shared.llm import create_llm_client, estimate_cost
 
 logger = logging.getLogger(__name__)
 HERE = Path(__file__).parent
@@ -60,6 +57,8 @@ def main(argv=None) -> int:
     ap.add_argument("--resume", action="store_true",
                     help="continue an aborted run: queries in <out>.partial.jsonl are not re-adjudicated")
     args = ap.parse_args(argv)
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
     judges = load_judges()

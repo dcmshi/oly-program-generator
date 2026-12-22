@@ -652,7 +652,6 @@ def test_web_path_validates_chunks():
     runs through SectionProcessor.process_prose like the book path."""
     comps = _components()
     comps["settings"].validate_chunks = True
-    comps["settings"].quarantine_invalid_chunks = False
     comps["classifier"].classify_sections.return_value = [_prose_section()]
     with patch("processors.section_processor.validate_chunk", wraps=__import__(
             "processors.chunker", fromlist=["validate_chunk"]).validate_chunk) as vc:
@@ -1124,3 +1123,64 @@ def test_run_stop_mid_loop_still_writes_the_progress_file(tmp_path, monkeypatch)
         ingest_web._ingest_pending(SimpleNamespace(site="catalyst", delay=0), pending, _components(), _stats(),
                                    set(), progress_file)
     assert ingest_web.load_progress(progress_file) == {"http://x/article/0/"}
+
+
+# ── BUG-61: --new-only remembers what it found but didn't ingest ──
+
+def test_new_only_offers_a_failed_article_again_after_a_newer_one_succeeded(tmp_path):
+    import ingest_web as w
+    base, section = w.BASE_URL, w.CATALYST_CATEGORIES["technique"]["name"]
+
+    def url(i):
+        return f"{base}/article/{i}/A{i}/"
+
+    pages = {f"{w.CATALYST_INDEX_URL}?start=0":
+             "".join(f'<a href="/article/{i}/A{i}/">x</a>' for i in (2283, 2282, 2281, 2280, 2279)),
+             f"{w.CATALYST_INDEX_URL}?start=10": "",
+             url(2280): _catalyst_title("Pulls", section), url(2281): _catalyst_title("Jerks", section),
+             url(2282): _catalyst_title("Chat", "Interviews")}                      # 2283's page is missing: a 404
+    down = {url(2281)}
+    pending_file = tmp_path / "pending.json"
+
+    def get(u, **kw):
+        if u.endswith("/robots.txt"):
+            return _mk_resp(status=404)
+        if u in down:
+            return _mk_resp(status=503, raise_http=True)
+        return _mk_resp(text=pages[u]) if u in pages else _mk_resp(status=404, raise_http=True)
+
+    def collect(known):
+        w.configure_web_fetching(cache_dir=tmp_path / "cache", min_interval_s=0)
+        try:
+            with patch.object(w.SESSION, "get", side_effect=get), patch("time.sleep"):
+                return w.collect_new_catalyst_urls(known, {section}, pending_file=pending_file)
+        finally:
+            web_fetch._policy = web_fetch._WebPolicy()
+
+    known = {url(2279)}
+    assert collect(known) == [(url(2280), section)]                  # 2281 is down this run
+    assert w.load_progress(pending_file) == {url(2280), url(2281)}   # not the 404, not the uncrawled category
+
+    # 2280 failed to ingest and a newer article went in: both are offered again
+    down.clear()
+    known.add(url(2283))
+    assert collect(known) == [(url(2280), section), (url(2281), section)]
+    known |= {url(2280), url(2281)}
+    assert collect(known) == [] and w.load_progress(pending_file) == set()
+
+
+def test_new_only_keeps_a_pending_article_outside_this_runs_categories(tmp_path):
+    import ingest_web as w
+    article = f"{w.BASE_URL}/article/50/A/"
+    pending_file = tmp_path / "pending.json"
+    w.save_progress({article}, pending_file)
+    page = _catalyst_title("Cycle", w.CATALYST_CATEGORIES["program_design"]["name"])
+    w.configure_web_fetching(cache_dir=tmp_path / "cache", min_interval_s=0)
+    try:
+        with patch.object(w.SESSION, "get", side_effect=lambda u, **kw: _mk_resp(status=404)
+                          if u.endswith("/robots.txt") else _mk_resp(text=page if u == article else "")):
+            assert w.collect_new_catalyst_urls({f"{w.BASE_URL}/article/60/B/"}, {"Something Else"},
+                                               pending_file=pending_file) == []
+    finally:
+        web_fetch._policy = web_fetch._WebPolicy()
+    assert w.load_progress(pending_file) == {article}

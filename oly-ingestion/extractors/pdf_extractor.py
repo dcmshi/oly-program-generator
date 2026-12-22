@@ -32,10 +32,9 @@ from shared.llm import (
     BatchRequestFailed,
     LLMRefusal,
     create_message_growing,
+    create_message_with_retries,
     is_refusal,
     message_text,
-    record_spend,
-    request_extras,
     run_message_batch,
     thinking_kwargs,
 )
@@ -118,6 +117,7 @@ class PDFExtractor:
         self.heartbeat = None            # optional callable(pages_done, pages_total) — set by the pipeline per run
         self.last_ocr_report: dict | None = None   # OCR-QA report of the last _extract_with_vision
         self.refused_pages: set[int] = set()        # 1-based pages a model declined to transcribe
+        self._failed_pages: set[int] = set()        # 1-based pages of batch groups that came back without a reply
 
     def extract(self, path: Path, max_pages: int = 0) -> list[str]:
         """Extract text from a PDF, returning a list of page texts.
@@ -263,6 +263,7 @@ class PDFExtractor:
         # ING-M5: pages already transcribed for this exact file + model come
         # from the cache; only page groups with a missing page go to the model.
         self.refused_pages = set()
+        self._failed_pages = set()
         cache = None
         if self._ocr_cache:
             from extractors.ocr_cache import OcrCache
@@ -318,6 +319,10 @@ class PDFExtractor:
             done_pages = len(pages)
             pending_groups = list(groups)
             in_flight = {}
+            # A failed group ends the document, but only after the groups already
+            # in flight are in and cached: they are paid for (BUG-62). No new
+            # group is sent once one has failed.
+            error: BaseException | None = None
             with ThreadPoolExecutor(max_workers=OCR_CONCURRENCY) as pool:
                 def submit_next():
                     start, end = pending_groups.pop(0)
@@ -330,7 +335,16 @@ class PDFExtractor:
                     finished, _ = wait(list(in_flight), return_when=FIRST_COMPLETED)
                     for fut in finished:
                         start, end = in_flight.pop(fut)
-                        batch_texts = keep_cached(start, fut.result())   # a failed group raises after its own retries
+                        try:
+                            texts = fut.result()         # raises after the group's own retries
+                        except BaseException as e:       # an LLMRunStop (402, declined flex) too
+                            logger.error(f"Vision OCR: pages {start + 1}–{end} failed ({type(e).__name__}: {e}) — "
+                                         f"stopping once the {len(in_flight)} group(s) in flight are in")
+                            # a run stop outranks an ordinary error: it must reach the caller as one
+                            if error is None or (isinstance(error, Exception) and not isinstance(e, Exception)):
+                                error = e
+                            continue
+                        batch_texts = keep_cached(start, texts)
                         fresh.extend(zip(range(start, end), batch_texts, strict=True))
                         done_pages += end - start
                         progress.tick(done_pages, f"({sum(len(t) for t in batch_texts):,} chars in pages {start + 1}–{end})")
@@ -343,12 +357,16 @@ class PDFExtractor:
                                 self.heartbeat(done_pages, n_pages)
                             except Exception as e:       # noqa: BLE001
                                 logger.debug(f"heartbeat failed: {e}")
-                        if pending_groups:
+                        if pending_groups and error is None:
                             submit_next()
+            if error is not None:
+                raise error
         for i, text in fresh:
             pages[i] = text
             if cache is not None:
                 self._cache_put(cache, i, text)
+        if cache is not None and fresh:         # a paid batch is on disk before the gate can fail
+            cache.save()
 
         # OCR quality gate (OCR-QA). No reference exists for a scan, so every
         # page is scored on signals that need none (processors/ocr_quality.py:
@@ -455,8 +473,9 @@ class PDFExtractor:
         return text
 
     def _cache_put(self, cache, index: int, text: str) -> None:
-        """Cache a page — except a declined one still blank, so the next run asks again."""
-        if text.strip() or index + 1 not in self.refused_pages:
+        """Cache a page — except a blank one the model declined or whose batch
+        request failed (BUG-69), so the next run asks again."""
+        if text.strip() or index + 1 not in self.refused_pages | self._failed_pages:
             cache.put(index, text, turned=True if index in self._flip else None)
 
     def _oriented(self, index: int, view: int) -> int:
@@ -469,7 +488,8 @@ class PDFExtractor:
 
         A group whose request failed yields empty pages and a warning — the
         same outcome as an unparseable synchronous reply — rather than
-        aborting the document.
+        aborting the document. Those pages go into `_failed_pages`, which
+        `_cache_put` never stores as blank.
         """
         requests = {
             f"pages-{start + 1}-{end}": self._ocr_request(doc, start, end)
@@ -484,6 +504,7 @@ class PDFExtractor:
             response = responses.get(f"pages-{start + 1}-{end}")
             if isinstance(response, BatchRequestFailed) or response is None:
                 logger.warning(f"Vision OCR: pages {start + 1}–{end} failed in batch: {response}")
+                self._failed_pages.update(range(start + 1, end + 1))
                 pages.extend([""] * (end - start))
                 continue
             texts = self._ocr_response_pages(response, start, end)
@@ -572,9 +593,10 @@ class PDFExtractor:
         if self._client is None:   # only reached on the vision path, which needs a client
             return None
         try:
-            response = self._client.messages.create(
+            response = create_message_with_retries(
+                self._client, spend_role="ocr_postcorrect", max_attempts=1,      # optional step — one try
                 model=model, max_tokens=OCR_POSTCORRECT_MAX_TOKENS,
-                **thinking_kwargs(model, "disabled"), **request_extras(self._client, model),
+                **thinking_kwargs(model, "disabled"),
                 messages=[{"role": "user", "content": (
                     "The text below is OCR output from a scanned book page and contains recognition errors. "
                     "Correct ONLY obvious OCR errors (broken words, wrong characters, spaced digits). "
@@ -582,9 +604,8 @@ class PDFExtractor:
                     "Return only the corrected text.\n\n" + text
                 )}],
             )
-            record_spend("ocr_postcorrect", model, response)
             fixed = message_text(response).strip()
-        except Exception as e:                       # noqa: BLE001 — never fail a page on post-correction
+        except Exception as e:                       # noqa: BLE001 — never fail a page on post-correction (a run stop still propagates)
             logger.warning(f"Vision OCR: post-correction of page {index + 1} failed: {e}")
             return None
         before, after = garbled_ratio(text), garbled_ratio(fixed)

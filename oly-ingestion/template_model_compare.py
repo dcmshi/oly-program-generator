@@ -292,6 +292,8 @@ def main() -> None:
                     help="with --out: continue an aborted run — sections in <out>.partial.jsonl are not re-sent")
     ap.add_argument("--rescore", type=Path, help="re-score a saved --out file against the current reference")
     args = ap.parse_args()
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
 
     reference = json.loads(REFERENCE.read_text(encoding="utf-8"))
     if args.build:

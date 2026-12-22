@@ -27,10 +27,12 @@
         </svg>
         Oly Agent
       </span>
+      {% if signup_open %}
       <p class="text-ink-muted text-sm mt-2">
         No account yet?
         <a href="/setup" class="text-ink font-medium hover:underline">Create one</a>
       </p>
+      {% endif %}
     </div>
 
     <div class="bg-paper rounded-xl shadow-sm border border-line p-8">

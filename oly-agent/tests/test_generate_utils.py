@@ -6,10 +6,11 @@ Tests for the pure utility functions in generate.py:
 
 No DB or API keys needed.
 
-Run: python tests/test_generate_utils.py
+Run: PYTHONUTF8=1 uv run pytest tests/test_generate_utils.py
 """
 
 import json
+import re
 import sys
 from datetime import date
 from pathlib import Path
@@ -53,16 +54,13 @@ def _make_athlete(*, recent_logs=None, previous_program=None, faults=None):
     )
 
 
-def _make_retrieval(*, template_references=None, programming_rationale=None,
-                    fault_correction_chunks=None, fault_exercises=None):
+def _make_retrieval(*, template_references=None, fault_correction_chunks=None, fault_exercises=None):
     return RetrievalContext(
         fault_exercises=fault_exercises or {},
         template_references=template_references or [],
-        programming_rationale=programming_rationale or [],
         fault_correction_chunks=fault_correction_chunks or [],
         available_substitutions={},
         active_principles=[],
-        prilepin_targets={},
         available_exercises=[
             {"name": "Snatch", "movement_family": "snatch", "complexity_level": 3,
              "typical_sets_low": 3, "typical_sets_high": 6,
@@ -510,65 +508,6 @@ def test_multiple_weak_lifts_all_named():
     assert "reduce intensity on those lifts" in prompt
 
 
-# ── build_session_prompt: fault_correction_chunks in context ──
-
-def test_fault_correction_chunks_appear_in_context_block():
-    """fault_correction chunks surface in ## Programming Context when athlete has faults."""
-    retrieval = _make_retrieval(
-        fault_correction_chunks=[_chunk(1, "fault_correction", "Forward lean fix: pause squats.")],
-        programming_rationale=[_chunk(2, "periodization", "Accumulation phase volume.")],
-    )
-    prompt = _make_prompt(_make_athlete(faults=["forward_lean"]), retrieval)
-    assert "Forward lean fix" in prompt
-    assert "## Programming Context" in prompt
-
-
-def test_fault_correction_chunks_prioritized_before_rationale():
-    """With faults, fault_correction chunks appear before programming_rationale in context."""
-    retrieval = _make_retrieval(
-        fault_correction_chunks=[_chunk(1, "fault_correction", "FAULT_TEXT_UNIQUE")],
-        programming_rationale=[_chunk(2, "periodization", "RATIONALE_TEXT_UNIQUE")],
-    )
-    prompt = _make_prompt(_make_athlete(faults=["forward_lean"]), retrieval)
-    assert prompt.index("FAULT_TEXT_UNIQUE") < prompt.index("RATIONALE_TEXT_UNIQUE")
-
-
-def test_context_block_capped_at_four_chunks():
-    """Context block never exceeds 4 chunks even when both lists are large."""
-    retrieval = _make_retrieval(
-        fault_correction_chunks=[_chunk(i, "fault_correction", f"Fault chunk {i}") for i in range(5)],
-        programming_rationale=[_chunk(i+10, "periodization", f"Rationale chunk {i}") for i in range(5)],
-    )
-    prompt = _make_prompt(_make_athlete(faults=["forward_lean"]), retrieval)
-    context_start = prompt.index("## Programming Context")
-    context_end = prompt.index("\n\n##", context_start + 1)
-    context_section = prompt[context_start:context_end]
-    chunk_count = context_section.count("  [")
-    assert chunk_count <= 4, f"Expected ≤ 4 chunks in context block, got {chunk_count}"
-
-
-def test_no_fault_correction_when_no_faults():
-    """Without technical faults, fault_correction chunks are not prioritized."""
-    retrieval = _make_retrieval(
-        fault_correction_chunks=[_chunk(1, "fault_correction", "FAULT_ONLY_TEXT")],
-        programming_rationale=[_chunk(2, "periodization", "RATIONALE_TEXT")],
-    )
-    prompt = _make_prompt(_make_athlete(faults=None), retrieval)
-    assert "FAULT_ONLY_TEXT" not in prompt
-    assert "RATIONALE_TEXT" in prompt
-
-
-def test_context_deduplicates_by_chunk_id():
-    """A chunk present in both lists is only shown once."""
-    shared_chunk = _chunk(42, "fault_correction", "SHARED_CONTENT")
-    retrieval = _make_retrieval(
-        fault_correction_chunks=[shared_chunk],
-        programming_rationale=[shared_chunk],
-    )
-    prompt = _make_prompt(_make_athlete(faults=["forward_lean"]), retrieval)
-    assert prompt.count("SHARED_CONTENT") == 1
-
-
 # ── build_session_prompt: fault cross-reference (Group C) ────
 
 def _fault_ex(name, faults_addressed, purpose="Corrects the fault"):
@@ -943,121 +882,6 @@ def test_generate_failed_reports_accumulated_tokens():
     assert result.output_tokens == 100, result.output_tokens  # 2 × 50, not 0
 
 
-# ── Runner ────────────────────────────────────────────────────
-
-TESTS = [
-    # AGT-L1 / L2 / L8
-    ("parse: numeric strings coerced (AGT-L1)", test_parse_coerces_numeric_strings),
-    ("parse: garbage numerics become None (AGT-L1)", test_parse_unparseable_numeric_becomes_none),
-    ("parse: bools + fractional ints become None (audit2-L1)", test_parse_bools_and_fractional_ints_become_none),
-    ("parse: source_principle_ids sanitized (audit5 M4)", test_parse_sanitizes_source_principle_ids),
-    ("parse: scalar source_principle_ids → list (audit5 M4)", test_parse_scalar_source_principle_ids_becomes_list),
-    ("prompt: malformed outcome_summary tolerated (AGT-L2)", test_prompt_tolerates_malformed_outcome_summary),
-    ("validate names: blank name no catalogue spam (AGT-L8)", test_validate_blank_name_no_suggestions),
-    ("prompt: shows plan sessions/week (audit2-L4)", test_prompt_shows_plan_sessions_per_week),
-    # parse_llm_response
-    ("parse: plain JSON array", test_parse_plain_json_array),
-    ("parse: JSON with ```json fences", test_parse_json_with_markdown_fences),
-    ("parse: JSON with plain ``` fences", test_parse_json_with_plain_fences),
-    ("parse: JSON array embedded in text", test_parse_json_array_embedded_in_text),
-    ("parse: single object → wrapped in list", test_parse_single_object_wrapped_in_list),
-    ("parse: multiple exercises returned", test_parse_multiple_exercises),
-    ("parse: invalid JSON → ValueError", test_parse_invalid_json_raises),
-    ("parse: empty array → empty list", test_parse_empty_array),
-    ("parse: all fields preserved", test_parse_preserves_all_fields),
-    # validate_exercise_names
-    ("validate names: all valid → no errors", test_validate_all_valid_names),
-    ("validate names: unknown → error", test_validate_unknown_name_returns_error),
-    ("validate names: close match → suggestion", test_validate_close_match_suggests_alternative),
-    ("validate names: case insensitive match", test_validate_case_insensitive),
-    ("validate names: multiple invalid", test_validate_multiple_invalid),
-    ("validate names: empty list → no errors", test_validate_empty_list),
-    # build_session_prompt: athlete fields
-    ("prompt: null exercise_preferences no crash (A-M6)", test_prompt_handles_null_exercise_preferences),
-    ("prompt: remaining budget is weekly not session (A-H2)", test_remaining_budget_is_weekly_not_session),
-    # build_session_prompt: recent_logs
-    ("prompt recent_logs: section present", test_recent_logs_section_present),
-    ("prompt recent_logs: empty → section omitted", test_recent_logs_empty_omits_the_section),
-    ("prompt recent_logs: entries formatted correctly", test_recent_logs_entries_formatted),
-    ("prompt recent_logs: null RPE/make_rate no crash", test_recent_logs_missing_rpe_and_make_rate_ok),
-    ("prompt recent_logs: capped at MAX_RECENT_LOGS_IN_PROMPT", test_recent_logs_capped_at_max),
-    # build_session_prompt: template_references
-    ("prompt templates: empty → section omitted", test_template_references_empty_omits_the_section),
-    ("prompt templates: name + notes shown, structure excluded", test_template_references_shows_name_and_notes),
-    ("prompt templates: capped at 2", test_template_references_capped_at_two),
-    # build_session_prompt: make_rate_by_lift directive
-    ("prompt make_rate: directive when lift < 75%", test_weak_lift_directive_appears_below_threshold),
-    ("prompt make_rate: no directive when all lifts >= 75%", test_no_directive_when_all_lifts_above_threshold),
-    ("prompt make_rate: no directive on first program", test_no_directive_when_no_previous_program),
-    ("prompt make_rate: multiple weak lifts all named", test_multiple_weak_lifts_all_named),
-    # build_session_prompt: fault_correction_chunks in context block
-    ("prompt context: fault chunks appear when faults present", test_fault_correction_chunks_appear_in_context_block),
-    ("prompt context: fault chunks prioritized before rationale", test_fault_correction_chunks_prioritized_before_rationale),
-    ("prompt context: capped at 4 chunks total", test_context_block_capped_at_four_chunks),
-    ("prompt context: no fault chunks without faults", test_no_fault_correction_when_no_faults),
-    ("prompt context: deduplicates by chunk id", test_context_deduplicates_by_chunk_id),
-    # build_session_prompt: fault cross-reference (Group C)
-    ("prompt fault xref: groups by fault", test_fault_block_groups_by_fault),
-    ("prompt fault xref: no exercises → fallback", test_fault_block_no_exercises_fallback_message),
-    ("prompt fault xref: multiple faults each listed", test_fault_block_multiple_faults_each_listed),
-    ("prompt fault xref: exercise under correct fault only", test_fault_block_exercise_not_shown_under_wrong_fault),
-    ("prompt fault xref: prescriptive header used", test_fault_block_header_updated),
-    # build_session_prompt: lift ratios (Group C)
-    ("prompt ratios: section present", test_lift_ratios_section_present),
-    ("prompt ratios: Sn/C&J computed and formatted", test_lift_ratios_computed_correctly),
-    ("prompt ratios: below target flags structural work", test_lift_ratios_below_target_flags_structural_work),
-    ("prompt ratios: missing max → ratio omitted", test_lift_ratios_missing_max_skipped),
-    ("prompt ratios: no maxes → section omitted", test_lift_ratios_omitted_when_no_maxes),
-    # T4: parse_llm_response fallback branches
-    ("parse: object after prose → object branch (lines 75-78)", test_parse_object_after_prose_hits_object_branch),
-    ("parse: invalid array falls through to object branch (line 70)", test_parse_invalid_array_falls_through_to_object_branch),
-    ("parse: both branches invalid → ValueError (line 80)", test_parse_invalid_object_raises_value_error),
-    # T5: generate_session_with_retries retry paths
-    ("generate: success on first attempt", test_generate_session_success_first_attempt),
-    ("generate: parse error triggers retry with JSON reminder", test_generate_session_parse_error_retries),
-    ("generate: name error triggers retry with error list", test_generate_session_name_error_retries),
-    ("generate: all retries exhausted → status=failed", test_generate_session_all_retries_exhausted),
-    # A-M7: malformed-but-parseable output → retry, not crash
-    ("parse: list of strings → ValueError (A-M7)", test_parse_list_of_strings_raises),
-    ("parse: list of scalars → ValueError (A-M7)", test_parse_list_of_scalars_raises),
-    ("validate names: null exercise_name no crash (A-M7)", test_validate_null_exercise_name_no_crash),
-    ("generate: list-of-strings response retries (A-M7)", test_generate_session_list_of_strings_retries),
-    # A-M2: cost guard counts every retry's tokens
-    ("generate: tokens accumulate across retries (A-M2)", test_generate_tokens_accumulate_across_retries),
-    ("generate: failed session reports burned tokens (A-M2)", test_generate_failed_reports_accumulated_tokens),
-]
-
-
-def main():
-    failures = []
-    results = []
-    for name, fn in TESTS:
-        try:
-            fn()
-            ok, msg = True, ""
-            results.append((name, ok, msg))
-            if not ok:
-                failures.append(name)
-        except Exception as e:
-            results.append((name, False, str(e)))
-            failures.append(name)
-
-    print(f"\n{'='*50}")
-    print("GENERATE UTILS — Test Results")
-    print(f"{'='*50}")
-    for name, ok, msg in results:
-        status = "✓" if ok else "✗"
-        print(f"  {status} {name}" + (f"\n      {msg}" if not ok else ""))
-
-    total = len(TESTS)
-    passed = total - len(failures)
-    print(f"\n{passed}/{total} passed")
-    if failures:
-        print("\nFailed:")
-        for f in failures:
-            print(f"  - {f}")
-        sys.exit(1)
-
 # ── Claude 5 request shape (generate_session_with_retries) ───────────────────
 
 def test_generate_drops_temperature_and_reads_text_blocks_on_sonnet_5():
@@ -1239,10 +1063,6 @@ def test_previous_program_block_renders_structure():
     assert block.index("Structure:") < block.index("Adherence:")
 
 
-if __name__ == "__main__":
-    main()
-
-
 # ── RAG-H3: per-session principle override ───────────────────────────────────
 
 def test_prompt_uses_per_session_principles_when_given():
@@ -1313,13 +1133,16 @@ def test_principle_block_is_below_static_dynamic_marker():
 
 def test_context_chunks_param_is_used_in_order_with_labels():
     """The orchestrator's composed per-session list is shown as given, labelled
-    [C1]…[Cn]; the program-level lists on the retrieval context are ignored."""
-    retrieval = _make_retrieval(programming_rationale=[_chunk(9, "periodization", "PROGRAM_LEVEL_TEXT")])
+    [C1]…[Cn]; the program-level fault chunks on the retrieval context are only
+    compose_session_context's input, never rendered from here (BUG-72)."""
+    retrieval = _make_retrieval(fault_correction_chunks=[_chunk(9, "fault_correction", "PROGRAM_LEVEL_TEXT")])
     session_chunks = [_chunk(1, "fault_correction", "FIRST_SESSION_TEXT"), _chunk(2, "periodization", "SECOND_SESSION_TEXT")]
     prompt = _make_prompt(_make_athlete(), retrieval, context_chunks=session_chunks)
     assert "[C1|fault_correction] FIRST_SESSION_TEXT" in prompt
     assert "[C2|periodization] SECOND_SESSION_TEXT" in prompt
     assert "PROGRAM_LEVEL_TEXT" not in prompt
+    without = _make_prompt(_make_athlete(faults=["forward_lean"]), retrieval)
+    assert "PROGRAM_LEVEL_TEXT" not in without and "(none retrieved)" in without
     assert prompt.index("FIRST_SESSION_TEXT") < prompt.index("SECOND_SESSION_TEXT")
 
 
@@ -1329,8 +1152,7 @@ def test_context_chunks_param_capped_and_empty_list_means_none_retrieved():
     many = [_chunk(i, "periodization", f"CTX_{i}_") for i in range(MAX_CONTEXT_CHUNKS + 3)]
     prompt = _make_prompt(_make_athlete(), _make_retrieval(), context_chunks=many)
     assert f"[C{MAX_CONTEXT_CHUNKS}|" in prompt and f"[C{MAX_CONTEXT_CHUNKS + 1}|" not in prompt
-    empty = _make_prompt(_make_athlete(), _make_retrieval(programming_rationale=[_chunk(9, "periodization", "X")]),
-                         context_chunks=[])
+    empty = _make_prompt(_make_athlete(), _make_retrieval(), context_chunks=[])
     assert "(none retrieved)" in empty
 
 
@@ -1673,12 +1495,9 @@ def _golden_rich_prompt():
                     {"name": "Snatch", "sets": 5, "reps": 2, "intensity_pct": 78}]}]}]}},
             {"name": "Notes Only", "notes": "Classic three-week wave", "program_structure": None},
         ],
-        programming_rationale=[],
         fault_correction_chunks=[],
         available_substitutions={"Jerk": [{"substitute_name": "Push Press", "notes": "wrist friendly"}]},
         active_principles=[],
-        prilepin_targets={"70-80": {"optimal_total_reps": 18, "total_reps_range_low": 12,
-                                    "total_reps_range_high": 24, "reps_per_set_low": 3, "reps_per_set_high": 6}},
         available_exercises=[
             {"name": "Snatch", "movement_family": "snatch", "complexity_level": 3,
              "typical_sets_low": 4, "typical_sets_high": 6, "typical_reps_low": 1, "typical_reps_high": 3,
@@ -1717,10 +1536,9 @@ def _golden_rich_prompt():
 
 def _golden_minimal_prompt():
     """The fallback paths: no faults, no previous program, no logs, no
-    templates/principles/substitutions, program-level context composition
-    (context_chunks=None), prescribed warm-ups, a volume deload and no blocks."""
+    templates/principles/substitutions, prescribed warm-ups, a volume deload
+    and no blocks."""
     retrieval = _make_retrieval(
-        programming_rationale=[_chunk(5, "periodization", "Rationale one."), _chunk(6, "concept", "Rationale two.")],
         fault_correction_chunks=[_chunk(9, "fault_correction", "Never shown: athlete has no faults.")],
     )
     athlete = _make_athlete()
@@ -1731,21 +1549,20 @@ def _golden_minimal_prompt():
         SessionTemplate(1, "Snatch + Squat", "snatch", [], 0.30), retrieval,
         week_number=4, duration_weeks=4, already_prescribed=[], session_rep_target=4,
         cumulative_comp_reps=0,
+        context_chunks=[_chunk(5, "periodization", "Rationale one."), _chunk(6, "concept", "Rationale two.")],
     )
 
 
 def _golden_faults_fallback_prompt():
-    """Faults + the program-level context fallback (fault chunks first), no
-    fault exercises retrieved for one fault, non-deload week."""
+    """Faults with a fault chunk first in the context, no fault exercises
+    retrieved for one fault, non-deload week."""
     retrieval = _make_retrieval(
-        programming_rationale=[_chunk(5, "periodization", "Rationale one.")],
-        fault_correction_chunks=[_chunk(9, "fault_correction", "Fix the arm bend."),
-                                 _chunk(5, "periodization", "Rationale one.")],
         fault_exercises={"snatch": [{"name": "Snatch Pull", "faults_addressed": ["early_arm_bend"]}]},
     )
     athlete = _make_athlete(faults=["early_arm_bend", "hips_rise_first"])
     athlete.maxes = {"snatch": 100.0, "clean_and_jerk": 150.0, "back_squat": 140.0}
-    return _make_prompt(athlete, retrieval)
+    return _make_prompt(athlete, retrieval, context_chunks=[
+        _chunk(9, "fault_correction", "Fix the arm bend."), _chunk(5, "periodization", "Rationale one.")])
 
 
 _GOLDEN_PROMPTS = {
@@ -1771,6 +1588,25 @@ def test_session_prompt_matches_the_golden_fixtures_byte_for_byte():
         prompt = build()
         assert prompt == expected, name
         assert split_prompt_for_caching(prompt) == split_prompt_for_caching(expected), name
+
+
+def test_prilepin_section_follows_the_week_and_counts_per_session():
+    """BUG-73: every session showed the zone of the first working week's
+    midpoint, labelled "reps/week"."""
+    from session_prompt import _volume_table_section
+
+    def zones(floor, ceiling):
+        text = _volume_table_section(WeekTarget(1, 1.0, floor, ceiling, 60, [2, 4], False), "accumulation")
+        assert text.startswith("## Prilepin's Chart Reference\n") and "reps/week" not in text
+        return re.findall(r"Zone ([\d-]+)%", text)
+
+    assert zones(71.0, 78.0) == ["70-80"]
+    assert zones(72.0, 82.0) == ["70-80", "80-90"]
+    assert zones(85.0, 95.0) == ["80-90", "90-100"]        # a later, heavier week shows its own rows
+    assert zones(70.0, 80.0) == ["70-80", "80-90"]         # a set at the ceiling is judged in the heavier zone
+    assert zones(45.0, 52.0) == []                         # below the chart
+    line = _volume_table_section(WeekTarget(1, 1.0, 71.0, 78.0, 60, [2, 4], False), "accumulation")
+    assert "optimal 18 reps/session (range 12-24), 3-6 reps/set" in line
 
 
 # ── AUD-6: per-attempt cache-aware cost + validation warnings in generation_log ─
@@ -2115,7 +1951,7 @@ def test_large_prompt_warns(caplog):
 
 def test_generate_logs_and_returns_the_openrouter_bill():
     """OpenRouter's `usage.cost` prices each attempt's log row and the result
-    (summed over attempts); without one the row falls back to estimate_cost (MODEL-3)."""
+    (summed over attempts); without one both fall back to estimate_cost (MODEL-3)."""
     from unittest.mock import patch
 
     ok = [MagicMock(text='{"exercises": [{"exercise_name": "Snatch", "exercise_order": 1, "sets": 3, "reps": 2, '
@@ -2137,14 +1973,67 @@ def test_generate_logs_and_returns_the_openrouter_bill():
         result = generate_session_with_retries("p", MagicMock(), settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1,
                                                MagicMock())
     assert [c.kwargs["billed_usd"] for c in log.call_args_list] == [0.002, 0.003]
-    assert result.billed_cost_usd == 0.005
+    assert abs(result.cost_usd - 0.005) < 1e-12
 
     with patch("generate._log_generation") as log, \
          patch("generate.create_message_with_retries", side_effect=[response(None)]), \
          patch("generate.validate_session", return_value=valid):
         result = generate_session_with_retries("p", MagicMock(), settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1,
                                                MagicMock())
-    assert log.call_args.kwargs["billed_usd"] is None and result.billed_cost_usd is None
+    from shared.llm import estimate_cost
+    assert log.call_args.kwargs["billed_usd"] is None and result.cost_usd == estimate_cost(10, 5, "m") > 0
+
+
+def test_result_cost_is_the_sum_of_its_log_rows_and_a_failed_call_carries_no_tier():
+    """BUG-75: an unbilled standard-tier fallback was logged at the standard rate
+    but guarded at the flex rate. BUG-36: the API-error row after it kept its
+    tier. PERF-9: only the API error is followed by a pause."""
+    from unittest.mock import patch
+
+    def response():
+        usage = SimpleNamespace(input_tokens=10_000, output_tokens=2_000, cache_read_input_tokens=5_000,
+                                cache_creation_input_tokens=0, service_tier="standard", model_extra={})
+        return MagicMock(content=[MagicMock(text=_SNATCH_REPLY)], stop_reason="end_turn", usage=usage)
+
+    from shared.llm import estimate_cost
+    model = "openai/gpt-6.1-sol"
+    settings = MagicMock(max_generation_retries=3, max_parse_retries=0, retry_delay_seconds=1,
+                         generation_model=model, generation_max_tokens=100, generation_temperature=0.3)
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    invalid = MagicMock(is_valid=False, errors=["too heavy"], warnings=[])
+    valid = MagicMock(is_valid=True, errors=[], warnings=[])
+    import generate
+    with patch("generate._log_generation", wraps=generate._log_generation) as log, patch("time.sleep") as slept, \
+         patch("generate.create_message_with_retries", side_effect=[response(), RuntimeError("down"), response()]), \
+         patch("generate.validate_session", side_effect=[invalid, valid]):
+        result = generate_session_with_retries("p", MagicMock(), settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1, conn)
+    assert [c.kwargs["service_tier"] for c in log.call_args_list] == ["standard", None, "standard"]
+    row_costs = [c.args[1][10] for c in cursor.execute.call_args_list if "INSERT INTO generation_log" in c.args[0]]
+    assert len(row_costs) == 3 and row_costs[1] == 0
+    assert abs(result.cost_usd - sum(row_costs)) < 1e-12
+    assert result.cost_usd > 2 * estimate_cost(10_000, 2_000, model, cache_read_tokens=5_000)   # not the flex rate
+    assert slept.call_count == 1
+
+
+def test_a_bad_reply_is_re_asked_without_a_pause():
+    """PERF-9: parse, name and truncation retries don't sleep either."""
+    from unittest.mock import patch
+
+    def reply(text, stop="end_turn"):
+        return MagicMock(content=[MagicMock(text=text)], stop_reason=stop,
+                         usage=SimpleNamespace(input_tokens=1, output_tokens=1))
+    settings = MagicMock(max_generation_retries=4, max_parse_retries=0, retry_delay_seconds=1,
+                         generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
+    replies = [reply("not json"), reply(_SNATCH_REPLY.replace('"Snatch"', '"Moon Lift"')),
+               reply("", "max_tokens"), reply(_SNATCH_REPLY)]
+    with patch("generate._log_generation"), patch("time.sleep") as slept, \
+         patch("generate.create_message_with_retries", side_effect=replies), \
+         patch("generate.validate_session", return_value=MagicMock(is_valid=True, errors=[], warnings=[])):
+        result = generate_session_with_retries("p", MagicMock(), settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1,
+                                               MagicMock())
+    assert result.status == "success" and result.attempt_number == 4
+    slept.assert_not_called()
 
 
 def test_previous_program_structure_skips_bare_week_labels():

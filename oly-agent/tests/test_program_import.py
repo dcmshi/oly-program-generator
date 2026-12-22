@@ -174,3 +174,77 @@ def test_other_posts_keep_the_64_kb_cap():
     assert r.status_code == 413 and "max 64 KB" in r.text and not update.called
     # and a GET /import with no flag shows no error
     assert "The file is over" not in _client().get("/import").text
+
+
+# ── BUG-43: what the database would reject is refused at the preview ─────────
+
+def _md(day_body: str, weeks: int = 1, days: int = 1) -> str:
+    return "".join(f"**Week {w + 1}**\n" + f"**Day 1**\n{day_body}\n" * days for w in range(weeks))
+
+
+@pytest.mark.parametrize(("text", "why"), [
+    (_md("Back Squat 75% 4x5", weeks=17), "17 weeks"),
+    (_md("Back Squat 75% 4x5", days=2), "appears twice"),
+    (_md("Back Squat 0% 4x5"), "usable intensity"),
+    (_md("Back Squat 75% 99999999999x5"), "out of range"),
+    (_md("S" * 201 + ": 3x5"), "exercise name is over 200"),
+    (_md("Back Squat 75% 4x5" + chr(0)), "NUL"),
+    ("**Week 1**\n", "no training days"),
+], ids=["17-weeks", "day-twice", "zero-pct", "huge-sets", "long-name", "nul", "no-days"])
+def test_md_values_the_database_rejects(text, why):
+    with pytest.raises(pi.ImportRefused, match=why):
+        pi.parse("md", text)
+
+
+@pytest.mark.parametrize(("text", "why"), [
+    (CSV.replace("Snatch,70", "Snatch,nan"), "usable intensity"),
+    (CSV.replace("Snatch,70", "Snatch,-5"), "usable intensity"),
+    (CSV.replace("Week 1 - BASE", "Week 1 - " + "B" * 220), "heading is over 200"),
+    (CSV.replace("Snatch", "S" * 140_000), "field larger"),
+], ids=["nan-pct", "negative-pct", "long-label", "huge-field"])
+def test_csv_values_the_database_rejects(text, why):
+    with pytest.raises(pi.ImportRefused, match=why):
+        pi.parse("csv", text)
+
+
+def test_the_limits_themselves_import():
+    assert len(pi.parse("md", _md("Back Squat 75% 4x5", weeks=16)).weeks) == 16
+    top = pi.parse("csv", CSV.replace("Snatch,70", "Snatch,130")).sessions[0][1].exercises[0]
+    assert top.intensity_pct == 120.0                                       # clamped, with a note, as before
+    assert pi.csvi._to_int("1e999") is None
+
+
+def test_a_nul_in_the_program_name_is_refused():
+    with pytest.raises(pi.ImportRefused, match="program name"):
+        pi.import_program(MagicMock(), 1, "md", MD, "f.md", name="a" + chr(0), phase="accumulation")
+
+
+def _confirm(fn):
+    """POST /import with the real `_with_conn` over a fake connection and `fn` as the import."""
+    conn = MagicMock()
+    with patch("shared.db.get_connection", return_value=conn), \
+         patch("web.routers.import_program._import", side_effect=fn), \
+         patch.object(pi, "preview", return_value=_PREVIEW):
+        r = _client().post("/import", data={"text": CSV, "filename": "block.csv", "name": "Block",
+                                            "phase": "general_prep"}, follow_redirects=False)
+    return r, conn
+
+
+def test_a_constraint_failure_is_an_import_error_not_a_500():
+    import psycopg2
+    from psycopg2 import errors
+    r, conn = _confirm(errors.CheckViolation("violates check constraint secret_check"))
+    assert r.status_code == 200 and "a value the database can&#39;t store" in r.text
+    assert "secret_check" not in r.text and conn.rollback.called and conn.close.called
+    # an outage is not the file's fault: it must not be blamed on it
+    with pytest.raises(psycopg2.OperationalError):
+        _confirm(psycopg2.OperationalError("server closed the connection"))
+
+
+def test_confirming_an_unreadable_file_shows_the_reason():
+    """The error page previews the file again, which raised a second time (500)."""
+    with patch("shared.db.get_connection", return_value=MagicMock()), \
+         patch("shared.db.fetch_one", return_value={"timezone": "UTC"}):
+        r = _client().post("/import", data={"text": "just some text", "filename": "p.md", "name": "P",
+                                            "phase": "accumulation"})
+    assert r.status_code == 200 and "Couldn&#39;t read the file" in r.text

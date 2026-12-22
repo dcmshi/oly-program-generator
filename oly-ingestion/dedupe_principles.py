@@ -59,18 +59,23 @@ def principle_text(row: dict) -> str:
 
 
 def candidate_pairs(rows: list[dict], vectors, min_cosine: float) -> list[tuple[int, int, float]]:
-    """(i, j, cosine) over same-category pairs with cosine >= min_cosine; i < j by list index.
-    `vectors` is an (n, d) array of unit-normalised embeddings."""
+    """(i, j, cosine) over same-category pairs with cosine >= min_cosine; i < j by
+    list index, sorted by (i, j). `vectors` is an (n, d) array of unit-normalised
+    embeddings. The similarity matrix is built per category (PERF-26), so its
+    size follows the largest category, not the whole table."""
     import numpy as np
 
-    sims = vectors @ vectors.T
-    out = []
-    n = len(rows)
-    for i in range(n):
-        js = np.nonzero(sims[i, i + 1:] >= min_cosine)[0] + i + 1
-        for j in js:
-            if rows[i]["category"] == rows[j]["category"]:
-                out.append((i, int(j), float(sims[i, j])))
+    by_category: dict[str | None, list[int]] = {}
+    for i, row in enumerate(rows):
+        by_category.setdefault(row["category"], []).append(i)
+    out: list[tuple[int, int, float]] = []
+    for members in by_category.values():
+        group = vectors[members]
+        sims = group @ group.T
+        # members ascend, so a < b in the group means i < j in the list
+        for a, b in zip(*np.nonzero(np.triu(sims >= min_cosine, k=1)), strict=True):
+            out.append((members[a], members[b], float(sims[a, b])))
+    out.sort(key=lambda pair: pair[:2])
     return out
 
 
@@ -255,6 +260,8 @@ def main(argv=None) -> int:
     ap.add_argument("--no-score-cache", action="store_true", help="re-judge every pair (ignore the Jev score cache)")
     ap.add_argument("--score-cache", type=Path, default=DEFAULT_SCORE_CACHE, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
 
     settings = Settings()
     conn = psycopg2.connect(settings.database_url)

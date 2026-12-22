@@ -530,3 +530,17 @@ def test_select_chunker_mapped_title_wins_over_article_sizing():
     assert IngestionPipeline._select_chunker(web, long_pages).source_profile is SourceProfile.THEORY_HEAVY
     book = SimpleNamespace(title="Some Unmapped Book", doc_type="book")
     assert IngestionPipeline._select_chunker(book, long_pages).source_profile is SourceProfile.PROGRAMMING_FOCUSED
+
+
+def test_no_template_window_for_text_the_last_one_already_held():
+    """REFAC-8: 9,001 chars paid a third call for one character inside window 2."""
+    from pipeline import parse_program_template_text
+
+    from shared.constants import TEMPLATE_WINDOW_CHARS, TEMPLATE_WINDOW_OVERLAP_CHARS
+    step = TEMPLATE_WINDOW_CHARS - TEMPLATE_WINDOW_OVERLAP_CHARS
+    for n_chars, calls in ((TEMPLATE_WINDOW_CHARS, 1), (2 * step + 1, 2), (step + TEMPLATE_WINDOW_CHARS, 2),
+                           (step + TEMPLATE_WINDOW_CHARS + 1, 3)):
+        client = MagicMock()
+        client.messages.create.side_effect = lambda **kw: _make_llm_response({"weeks": []})
+        parse_program_template_text(client, "claude-sonnet-4-6", 4096, "x" * n_chars, "label")
+        assert client.messages.create.call_count == calls, n_chars

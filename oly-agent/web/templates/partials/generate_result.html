@@ -1,4 +1,16 @@
-{% if job.status == "running" %}
+{% if job.regen %}
+{# BUG-48: the athlete's in-flight job is one session's regenerate, not a program #}
+<div id="gen-status"
+     {% if job.status == "running" %}
+     hx-get="/generate/status/{{ job_id }}" hx-trigger="every 3s" hx-swap="outerHTML"
+     {% endif %}
+     class="bg-blue-50 border border-blue-200 rounded-xl p-4 text-sm text-blue-800">
+  {% if job.status == "running" %}Regenerating{% elif job.status == "done" %}✓ Regenerated{% else %}Could not regenerate{% endif %}
+  week {{ job.regen.week }} day {{ job.regen.day }} of
+  <a href="/program/{{ job.regen.program_id }}" class="underline">program #{{ job.regen.program_id }}</a>{% if job.status == "running" %}…{% elif job.status == "done" %}.{% else %}: {{ job.error or "it failed" }}. The session was not changed.{% endif %}
+</div>
+
+{% elif job.status == "running" %}
 <div id="gen-status"
      hx-get="/generate/status/{{ job_id }}"
      hx-trigger="every 3s"
@@ -23,12 +35,12 @@
 
 {% elif job.status == "done" %}
 <div id="gen-status" class="bg-green-50 border border-green-200 rounded-xl p-4 text-sm">
-  <p class="font-semibold text-green-800 mb-1">✓ Program generated{% if job.duration_seconds %} in {{ job.duration_seconds }}s{% endif %}</p>
+  <p class="font-semibold text-green-800 mb-1">✓ {{ 'Program generated' if job.program_id else 'Test run finished' }}{% if job.duration_seconds %} in {{ job.duration_seconds }}s{% endif %}</p>
   {% if job.program_id %}
   <a href="/program/{{ job.program_id }}"
-     class="text-blue-600 hover:underline">View program #{{ job.program_id }} →</a>
+     class="inline-block mt-2 bg-navy text-white text-sm px-4 py-2 rounded-lg hover:bg-navy-700">Review &amp; activate →</a>
   {% else %}
-  <p class="text-green-700">Dry run complete — no program saved.</p>
+  <p class="text-green-700">Test run complete — a plan can be made from your profile. Nothing was saved.</p>
   {% endif %}
 </div>
 

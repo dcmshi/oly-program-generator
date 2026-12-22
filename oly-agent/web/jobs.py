@@ -212,6 +212,35 @@ async def generation_running(athlete_id: int) -> bool:
     return status in (JobStatus.queued, JobStatus.deferred, JobStatus.in_progress)
 
 
+def _regeneration_slot(info) -> dict | None:
+    """The {"program_id", "week", "day"} a session-regenerate job works on, from
+    the job's own enqueue payload; None for any other job."""
+    if info is None or getattr(info, "function", None) != "run_session_regeneration" or len(info.args) < 4:
+        return None
+    _athlete_id, program_id, week, day = info.args[:4]
+    return {"program_id": program_id, "week": week, "day": day}
+
+
+async def running_regeneration(athlete_id: int) -> dict | None:
+    """The session the athlete's queued or running job is regenerating, or None
+    when there is no such job or it is a program generation (BUG-42, BUG-48).
+    Fails open like `generation_running`."""
+    job_id = await get_inflight_job_id(athlete_id)
+    if not job_id or _arq_pool is None:
+        return None
+    try:
+        from arq.jobs import Job, JobStatus
+        job = Job(job_id, _arq_pool)
+        slot = _regeneration_slot(await job.info())
+        if slot is None:
+            return None
+        status = await job.status()
+    except Exception as e:
+        logger.warning(f"In-flight regenerate lookup failed for athlete {athlete_id}: {e}")
+        return None
+    return slot if status in (JobStatus.queued, JobStatus.deferred, JobStatus.in_progress) else None
+
+
 async def get_inflight_job_id(athlete_id: int) -> str | None:
     """Return the athlete's in-flight generation job id, if there is one.
 
@@ -232,7 +261,11 @@ async def get_inflight_job_id(athlete_id: int) -> str | None:
 
 
 async def get_job_status(job_id: str, athlete_id: int) -> dict:
-    """Return a normalised job dict.  Returns a 'failed / not found' sentinel on any error."""
+    """Return a normalised job dict.  Returns a 'failed / not found' sentinel on any error.
+
+    A session regenerate (FEAT-1) carries `regen` in every state — its program,
+    week and day, plus the outcome once it finished — so a reader can tell it
+    from a program generation, which never has the key (BUG-48)."""
     _not_found = {"status": "failed", "error": "Job not found", "program_id": None, "duration_seconds": None}
 
     if _arq_pool is None:
@@ -249,9 +282,11 @@ async def get_job_status(job_id: str, athlete_id: int) -> dict:
         return _not_found
 
     status = await job.status()
+    slot = _regeneration_slot(info)
+    regen_key = {"regen": slot} if slot else {}
 
     if status in (JobStatus.queued, JobStatus.deferred, JobStatus.in_progress):
-        return {"status": "running", "program_id": None, "error": None, "duration_seconds": None}
+        return {"status": "running", "program_id": None, "error": None, "duration_seconds": None, **regen_key}
 
     # Terminal state (complete/expired/not_found) with ownership verified —
     # release the in-flight guard so the athlete can generate again (WEB-L2),
@@ -273,7 +308,7 @@ async def get_job_status(job_id: str, athlete_id: int) -> dict:
                     "status": "done" if regen.get("ok") else "failed",
                     "program_id": program_id,
                     "error": regen.get("error"),
-                    "regen": regen,
+                    "regen": {**(slot or {}), **regen},
                     "duration_seconds": result.get("duration_seconds"),
                 }
             # orchestrator.run returns None on failure and the ARQ job still
@@ -310,11 +345,13 @@ async def get_job_status(job_id: str, athlete_id: int) -> dict:
             }
         except Exception as e:
             logger.error(f"Job {job_id} failed: {e}")
+            what = "The session regenerate" if slot else "Program generation"
             return {
                 "status": "failed",
                 "program_id": None,
-                "error": "Program generation failed. Check server logs for details.",
+                "error": f"{what} failed. Check server logs for details.",
                 "duration_seconds": None,
+                **regen_key,
             }
 
     # JobStatus.not_found or expired

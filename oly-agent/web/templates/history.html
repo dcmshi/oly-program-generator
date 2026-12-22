@@ -6,7 +6,7 @@
 <!-- Header -->
 <div class="mb-6">
   <a href="{{ back }}" class="text-sm text-ink-faint hover:text-ink-700">
-    ← {% if back.startswith('/log/') %}Back to session{% else %}Dashboard{% endif %}
+    ← {% if back.startswith('/log/') %}Back to session{% elif back.startswith('/program/') %}Back to program{% elif back == '/' %}Dashboard{% else %}Back{% endif %}
   </a>
   <h1 class="text-2xl font-bold mt-1">{{ exercise }}</h1>
   <p class="text-sm text-ink-muted mt-0.5">Training history</p>
@@ -33,10 +33,10 @@
 
   <div class="bg-paper rounded-xl border border-line shadow-sm px-4 py-3 text-center">
     {% if summary.trend == 'up' %}
-      <p class="text-2xl font-bold text-green-600">↑</p>
+      <p class="text-2xl font-bold text-green-800">↑</p>
       <p class="text-xs text-ink-muted mt-0.5">Trending up</p>
     {% elif summary.trend == 'down' %}
-      <p class="text-2xl font-bold text-red-500">↓</p>
+      <p class="text-2xl font-bold text-red-700">↓</p>
       <p class="text-xs text-ink-muted mt-0.5">Trending down</p>
     {% elif summary.trend == 'flat' %}
       <p class="text-2xl font-bold text-ink-faint">→</p>
@@ -68,21 +68,21 @@
     <table class="w-full text-sm">
       <thead>
         <tr class="text-xs text-ink-faint border-b border-line-light bg-paper-100">
-          <th class="text-left px-4 py-3 font-medium">Date</th>
-          <th class="text-left px-4 py-3 font-medium hidden sm:table-cell">Program</th>
-          <th class="text-right px-4 py-3 font-medium">Sets×Reps</th>
-          <th class="text-right px-4 py-3 font-medium">Weight</th>
-          <th class="text-right px-4 py-3 font-medium hidden md:table-cell">vs Prescribed</th>
-          <th class="text-right px-4 py-3 font-medium">RPE</th>
-          <th class="text-right px-4 py-3 font-medium">Makes</th>
-          <th class="text-left px-4 py-3 font-medium hidden lg:table-cell">Notes</th>
+          <th scope="col" class="text-left px-4 py-3 font-medium">Date</th>
+          <th scope="col" class="text-left px-4 py-3 font-medium hidden sm:table-cell">Program</th>
+          <th scope="col" class="text-right px-4 py-3 font-medium">Sets×Reps</th>
+          <th scope="col" class="text-right px-4 py-3 font-medium">Weight</th>
+          <th scope="col" class="text-right px-4 py-3 font-medium hidden md:table-cell">vs Prescribed</th>
+          <th scope="col" class="text-right px-4 py-3 font-medium">RPE</th>
+          <th scope="col" class="text-right px-4 py-3 font-medium">Makes</th>
+          <th scope="col" class="text-left px-4 py-3 font-medium hidden lg:table-cell">Notes</th>
         </tr>
       </thead>
       <tbody class="divide-y divide-line-faint">
         {% for r in rows %}
         <tr class="hover:bg-paper-150">
           <td class="px-4 py-2.5 text-ink-700 whitespace-nowrap">
-            {{ r.log_date.strftime('%d %b %Y') if r.log_date else '—' }}
+            {{ r.log_date | fmt_date }}
           </td>
           <td class="px-4 py-2.5 text-ink-muted text-xs whitespace-nowrap hidden sm:table-cell">
             {{ r.program_name }}<br>
@@ -101,7 +101,7 @@
           <td class="px-4 py-2.5 text-right whitespace-nowrap hidden md:table-cell">
             {% if r.weight_deviation_kg is not none %}
               {% set dev = r.weight_deviation_kg | float %}
-              <span class="text-xs {{ 'text-green-600' if dev >= 0 else 'text-amber-600' }}">
+              <span class="text-xs {{ 'text-green-800' if dev >= 0 else 'text-amber-800' }}">
                 {{ dev | fmt_weight_delta }}
               </span>
             {% else %}
@@ -110,10 +110,10 @@
           </td>
           <td class="px-4 py-2.5 text-right text-ink-muted whitespace-nowrap">
             {% if r.rpe is not none %}
-              {{ r.rpe | fmt_rpe }}
+              {{ '%.1f' | format(r.rpe) }}
               {% if r.rpe_deviation is not none %}
                 {% set rd = r.rpe_deviation | float %}
-                <span class="text-xs {{ 'text-amber-500' if rd | abs > 1.0 else 'text-ink-faint' }}">
+                <span class="text-xs {{ 'text-amber-800' if rd | abs > 1.0 else 'text-ink-faint' }}">
                   ({{ '+' if rd > 0 else '' }}{{ '%g' | format(rd) }})
                 </span>
               {% endif %}
@@ -124,7 +124,7 @@
           <td class="px-4 py-2.5 text-right whitespace-nowrap">
             {% if r.make_rate is not none %}
               {% set mr = (r.make_rate * 100) | round | int %}
-              <span class="{{ 'text-red-500' if mr < 75 else 'text-green-600' }} font-medium">
+              <span class="{{ 'text-red-700' if mr < 75 else 'text-green-800' }} font-medium">
                 {{ mr }}%
               </span>
             {% else %}

@@ -199,6 +199,8 @@ RPE_FLOOR_BY_INTENSITY: tuple[tuple[float, float], ...] = ((90.0, 8.0), (80.0, 7
 # session_exercises CHECK (intensity_pct <= 120): validate rejects above it,
 # the CSV importer clamps to it.
 STORABLE_INTENSITY_PCT_MAX: float = 120.0
+# generated_programs CHECK (duration_weeks BETWEEN 1 AND 16): the web import refuses a longer file (BUG-43).
+STORABLE_PROGRAM_WEEKS_MAX: int = 16
 
 # ── Whole-program audit (AGENT-0a, oly-agent/program_audit.py) ──
 # Weekly comp-lift reps further than DOSING_VOLUME_TOLERANCE from the summed
@@ -376,6 +378,15 @@ POPULATION_SOURCE_MISMATCH_PENALTY_RRF: float = 0.004  # the RAGX-7 penalty on t
 # under-counted notation like "(85%/4)4 20:108:280" by ~5× (measured: 24
 # tokens vs 5). The word estimate remains the offline fallback.
 EMBED_MAX_TOKENS: int = 8191          # text-embedding-3-* input limit
+# Embedding requests (REFAC-19): the client has max_retries=0 and our loop in
+# loaders/embedders.py owns every retry, like the LLM client. A batch answers in
+# seconds; an OpenAI-compatible server may be a CPU model on this machine, so it
+# keeps the SDK's own 10 minutes. A Retry-After above the cap fails the call.
+EMBED_BATCH_SIZE: int = 100           # texts per call (OpenAI allows 2048; smaller keeps long chunks safe)
+EMBED_REQUEST_TIMEOUT_S: float = 60.0
+EMBED_COMPAT_REQUEST_TIMEOUT_S: float = 600.0
+EMBED_REQUEST_ATTEMPTS: int = 5       # waits 1, 2, 4, 8 s, or Retry-After if longer
+EMBED_RETRY_AFTER_MAX_S: float = 120.0
 TOKENS_PER_WORD_FALLBACK: float = 1.3  # used only when tiktoken is unavailable
 
 # ── Program template rendering (RAG-M4) ─────────────────────────
@@ -436,6 +447,12 @@ PRINCIPLE_DUPLICATE_THRESHOLD: float = 0.7
 # reply is ~12 output tokens, so the retries cost almost nothing.
 PRINCIPLE_EMPTY_RETRY_MIN_CHARS: int = 2_000
 PRINCIPLE_EMPTY_RETRIES: int = 2
+# Ingestion: long sections are read in overlapping character windows, one LLM
+# call each (processors/windows.overlapping_windows, REFAC-8).
+PRINCIPLE_WINDOW_CHARS: int = 8_000
+PRINCIPLE_WINDOW_OVERLAP_CHARS: int = 500
+TEMPLATE_WINDOW_CHARS: int = 5_000
+TEMPLATE_WINDOW_OVERLAP_CHARS: int = 500
 
 # ── Jev section classifier (JEV-1c) ────────────────────────────────
 # pipeline.py --classifier jev takes Jev's content-type Choice for a section
@@ -505,9 +522,14 @@ OCR_CONCURRENCY: int = 4
 CONTEXTUALIZE_CONCURRENCY: int = 6
 # Program generation (AUD-4): week 1 runs first, then weeks 2..N run this many
 # at a time (days in order within a week, one psycopg2 connection per worker).
-# 1 = fully sequential. Four matches OCR_CONCURRENCY's per-key headroom on
-# OpenRouter; a 48-session block drops from ~13 min of LLM time to ~5.
-GENERATION_WEEK_CONCURRENCY: int = 4
+# 1 = fully sequential. The pool never opens more workers than the wave has
+# weeks left, so this is only a ceiling: eight covers every block length
+# (BLOCK_WEEKS_MAX_BY_LEVEL tops out at 8 weeks = 7 after the anchor) in one
+# round (PERF-2; four added a week's latency for every 4 weeks past the anchor).
+# The worker runs one job at a time, so it is also the per-key ceiling: ~35 short
+# calls a minute, and a 429 waits and retries inside the job deadline. Lower it
+# if the log shows rate-limit waits.
+GENERATION_WEEK_CONCURRENCY: int = 8
 # GEN-4: a web generation stopped by the job time limit is continued
 # automatically (a resume of the same draft) up to this many times, and only
 # while each run saves new sessions. The cost guard carries the spend across.

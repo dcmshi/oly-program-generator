@@ -28,24 +28,16 @@ import argparse
 import re
 import statistics
 import sys
-from pathlib import Path
 
-_HERE = Path(__file__).resolve().parent
-_AGENT = _HERE.parent
-_REPO = _AGENT.parent
-for p in (str(_AGENT),):     # shared/ is installed (CLEAN-5)
-    if p not in sys.path:
-        sys.path.insert(0, p)
+from complexes import comp_reps_per_set
+from dosing import _counts_for_volume
+from eval.model_baseline import summarize_log_rows
+from program_audit import load_final_attempts
 
-from complexes import comp_reps_per_set  # noqa: E402
-from dosing import _counts_for_volume  # noqa: E402
-from eval.model_baseline import summarize_log_rows  # noqa: E402
-from program_audit import load_final_attempts  # noqa: E402
-
-from shared.config import Settings  # noqa: E402
-from shared.constants import DOSING_VOLUME_TOLERANCE  # noqa: E402
-from shared.db import fetch_all, get_connection  # noqa: E402
-from shared.llm import parse_llm_json  # noqa: E402
+from shared.config import Settings
+from shared.constants import DOSING_VOLUME_TOLERANCE
+from shared.db import fetch_all, get_connection
+from shared.llm import parse_llm_json
 
 _TARGET_RE = re.compile(      # "at most N" on deload weeks since DOSE-1d
     r"(?:Target competition lift reps this session:|Competition lift reps this session: at most) (\d+)")

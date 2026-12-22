@@ -71,7 +71,7 @@ from shared.constants import (
     MAX_PRINCIPLES_IN_PROMPT,
 )
 from shared.db import execute, fetch_all, get_connection
-from shared.llm import LLMRunStop, create_llm_client, estimate_cost
+from shared.llm import LLMRunStop, create_llm_client
 
 logging.basicConfig(
     level=logging.INFO,
@@ -109,8 +109,8 @@ def run(
             program: generation stops once this many sessions exist, the
             max-test session is skipped, EXPLAIN still runs (it is part of the
             per-program cost) and the draft's rationale says it is partial.
-        week_concurrency: Weeks 2..N generated at once (AUD-4); None =
-            GENERATION_WEEK_CONCURRENCY, 1 = sequential. Week 1 always runs
+        week_concurrency: Weeks 2..N generated at once (AUD-4), never more than
+            the wave has left; None = GENERATION_WEEK_CONCURRENCY, 1 = sequential. Week 1 always runs
             first and alone, as does the first week after a mid-block deload
             (it starts a new wave — DOG-2e).
         new_macrocycle: Plan a macrocycle (PLAN-3e) — the block sequence to the
@@ -429,12 +429,16 @@ def _abort_reason(outcomes: list, n_sessions: int, total_planned: int,
                   cost_limit: float, spent: float) -> str | None:
     """The draft rationale for a deadline / cost abort, or None when no week aborted.
 
-    Weeks record their own abort; the earliest (week, day) names the stop point.
+    Weeks record their own abort. The reason comes from the week that hit a
+    limit; the stop point is the earliest slot any week left ungenerated — a
+    concurrent week that stopped on the shared flag ("stopped") may be earlier
+    than the one that raised it (BUG-38).
     """
-    aborts = [o.abort for o in outcomes if o.abort is not None]
-    if not aborts:
+    aborts = sorted((o.abort for o in outcomes if o.abort is not None), key=lambda a: (a[1], a[2]))
+    kind = next((a[0] for a in aborts if a[0] != "stopped"), None)
+    if kind is None:
         return None
-    kind, week_number, day_number = min(aborts, key=lambda a: (a[1], a[2]))
+    _, week_number, day_number = aborts[0]
     if kind == "deadline":
         return (
             f"# Generation Aborted — Time Limit\n"
@@ -543,12 +547,16 @@ def _audit_program(g: "_GenerationRun", conn, program_id: int, max_sessions: int
 
 def _repair_from_audit(g: "_GenerationRun", conn, report: dict | None) -> tuple[dict | None, set]:
     """GEN-2: one repair round over the audit's empty-slot and weekly-volume
-    errors (`audit_repair.repair_targets`). Every target is regenerated with
-    the finding in its dynamic tail, then swapped in alone and kept only when
-    the re-audit has fewer errors and no new one (`audit_repair.accept`); a
-    rejected candidate is rolled back and its attempts marked superseded.
+    errors (`audit_repair.repair_targets`). Targets go one at a time in (week,
+    day) order: each is regenerated with the finding in its dynamic tail,
+    swapped in and kept only when the re-audit has fewer errors and no new one
+    (`audit_repair.accept`) before the next is generated — so a candidate is
+    always dosed against the sessions that are stored, never against a
+    rejected one (BUG-34). A rejected candidate is rolled back and its attempts
+    marked superseded, and so is one an error interrupts (BUG-32).
     Returns (the audit of what is now stored, the (week, day) slots repaired).
-    Never fails the program: any error (a flag outage too) keeps it as it was.
+    Never fails the program: an error (a flex outage too) ends the round and
+    keeps what was already accepted.
     """
     if not AUDIT_REPAIR_ENABLED or not report or not error_keys(report):
         return report, set()
@@ -556,37 +564,41 @@ def _repair_from_audit(g: "_GenerationRun", conn, report: dict | None) -> tuple[
         logger.info("Audit repair skipped: too close to the job deadline")
         return report, set()
     program_id = g.program_id
+    current, repaired, rejected = report, set(), []
+    before_id = 0
+    pending: tuple[int, int] | None = None      # the slot being generated / swapped
     try:
         plans = session_plans_from_plan(g.program_plan, g.athlete_context.level)
         sessions = load_program_sessions(conn, program_id, fetch=fetch_all)
         logged = {(r["week_number"], r["day_number"]) for r in fetch_all(conn, """
             SELECT ps.week_number, ps.day_number FROM program_sessions ps
             JOIN training_logs tl ON tl.session_id = ps.id WHERE ps.program_id = %s""", (program_id,))}
-        targets = [t for t in repair_targets(report, sessions, plans) if (t[0], t[1]) not in logged]
+        targets = sorted(t for t in repair_targets(report, sessions, plans) if (t[0], t[1]) not in logged)
         if not targets:
             return report, set()
         logger.info(f"Audit repair: regenerating {', '.join(f'W{w}D{d}' for w, d, _ in targets)}")
         before_id = last_attempt_id(fetch_all, conn, program_id)
-        saved, _max_test, _empty = _load_saved_sessions(conn, program_id)
-        slots = {(w, d) for w, d, _ in targets}
-        rg = dataclasses.replace(
-            g, saved_sessions={k: v for k, v in saved.items() if k not in slots},
-            generate_only=slots, session_notes={(w, d): note for w, d, note in targets}, defer_save=True)
-        last_week = max(w for w, _, _ in targets)
-        schedule = [(wt, lim) for wt, lim in _schedule_weeks(g.program_plan, None) if wt.week_number <= last_week]
         spent_before = g.spend.spent
-        outcomes = _run_weeks(rg, conn, schedule, 1)
-        conn.commit()                       # the attempts' generation_log rows: paid whatever is kept
-        new = {(s["week"], s["day"]): s for o in outcomes for s in o.sessions
-               if s.get("session_id") is None and (s["week"], s["day"]) in slots}
         templates = {t.day_number: t for t in g.program_plan.session_templates}
-        current, repaired, rejected = report, set(), []
-        for w, d, _note in targets:
-            cand = new.get((w, d))
+        for w, d, note in targets:
+            if not error_keys(current):
+                break                       # an earlier repair cleared the rest: accept() could keep nothing more
+            pending = (w, d)
+            # re-read per target: the earlier repairs that were kept are in it
+            saved, _max_test, _empty = _load_saved_sessions(conn, program_id)
+            rg = dataclasses.replace(
+                g, saved_sessions={k: v for k, v in saved.items() if k != (w, d)},
+                generate_only={(w, d)}, session_notes={(w, d): note}, defer_save=True)
+            schedule = [(wt, lim) for wt, lim in _schedule_weeks(g.program_plan, None) if wt.week_number <= w]
+            outcomes = _run_weeks(rg, conn, schedule, 1)
+            conn.commit()                   # the attempts' generation_log rows: paid whatever is kept
+            cand = next((s for o in outcomes for s in o.sessions
+                         if s.get("session_id") is None and (s["week"], s["day"]) == (w, d)), None)
             if not cand or not cand["exercises"] or d not in templates:
                 rejected.append(f"W{w}D{d}")
                 supersede_attempts(execute, conn, program_id, w, d, after_id=before_id)
                 conn.commit()
+                pending = None
                 continue
             execute(conn, "DELETE FROM program_sessions WHERE program_id = %s AND week_number = %s "
                           "AND day_number = %s", (program_id, w, d))
@@ -603,6 +615,7 @@ def _repair_from_audit(g: "_GenerationRun", conn, report: dict | None) -> tuple[
                 supersede_attempts(execute, conn, program_id, w, d, after_id=before_id)
                 conn.commit()
                 rejected.append(f"W{w}D{d}")
+            pending = None
         execute(conn, "UPDATE generated_programs SET generation_params = COALESCE(generation_params, '{}'::jsonb) "
                       "|| jsonb_build_object('repair', %s::jsonb) WHERE id = %s",
                 (json.dumps({"targets": [f"W{w}D{d}" for w, d, _ in targets],
@@ -613,12 +626,16 @@ def _repair_from_audit(g: "_GenerationRun", conn, report: dict | None) -> tuple[
                     f"${g.spend.spent - spent_before:.4f}", extra={"program_id": program_id})
         return current, repaired
     except (Exception, LLMRunStop) as e:   # noqa: BLE001 — a repair never fails the program
-        logger.warning(f"Audit repair failed (program kept as it was): {e}")
+        logger.warning(f"Audit repair stopped ({len(repaired)} repaired, the rest kept as it was): {e}")
         try:
             conn.rollback()
-        except Exception:                       # noqa: BLE001
-            pass
-        return report, set()
+            if pending is not None:
+                # its logged attempts are not what the slot holds (BUG-32)
+                supersede_attempts(execute, conn, program_id, *pending, after_id=before_id)
+                conn.commit()
+        except Exception as cleanup_error:      # noqa: BLE001
+            logger.warning(f"Audit repair cleanup failed: {cleanup_error}")
+        return current, repaired
 
 
 RATIONALE_SKIPPED_MARKER = "# Rationale Skipped"     # web.queries.program._STOPPED_RATIONALE_MARKERS
@@ -632,7 +649,7 @@ RATIONALE_SKIPPED_TIME_LIMIT = (
 def _explain_program(g: "_GenerationRun", all_sessions_data: list[dict], cumulative_cost: float,
                      audit: dict | None = None) -> tuple[str, float]:
     """Step 6: (rationale, cumulative cost including the explain call)."""
-    if cumulative_cost > g.cost_limit:
+    if g.cost_limit <= 0 or cumulative_cost > g.cost_limit:
         # Generation landed at/over the limit — don't spend more on the
         # rationale call, and don't hide that from the reader (AGT-L7).
         logger.warning("Skipping EXPLAIN — cost limit already reached")
@@ -666,12 +683,6 @@ def _coach_record(athlete_context) -> dict | None:
     """The applied coach constraints (generation_params.coach), tolerant of mocks."""
     value = getattr(athlete_context, "coach_constraints", None)
     return value if isinstance(value, dict) and value else None
-
-
-def _billed(result) -> float | None:
-    """A GenerationResult's billed cost, tolerant of mocks without the field."""
-    value = getattr(result, "billed_cost_usd", None)
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
 def _prefix_rationale_warnings(rationale: str, session_cap: int | None, n_sessions: int,
@@ -733,7 +744,8 @@ class _SpendGuard:
     1 always finishes first, so it is known before any concurrency). With
     nothing in flight that is exactly the sequential rule — abort once spent >
     limit — so concurrency adds no overshoot beyond the one session the
-    sequential guard already allows.
+    sequential guard already allows. A limit of 0 means no spend: nothing
+    starts (BUG-33 — ``0 > 0`` let one paid session through).
     """
 
     def __init__(self, limit: float):
@@ -747,7 +759,7 @@ class _SpendGuard:
     def try_start(self) -> bool:
         with self._lock:
             avg = self.spent / self._completed if self._completed else 0.0
-            if self.spent + self._in_flight * avg > self.limit:
+            if self.limit <= 0 or self.spent + self._in_flight * avg > self.limit:
                 return False
             self._in_flight += 1
             return True
@@ -782,7 +794,8 @@ class _WeekOutcome:
     templates: list = field(default_factory=list)        # SessionTemplate per row (deferred save)
     failed: list[str] = field(default_factory=list)
     flagged: list[str] = field(default_factory=list)     # saved with unresolved validation errors
-    abort: tuple[str, int, int] | None = None            # ("deadline" | "cost", week, day)
+    # ("deadline" | "cost" | "stopped", week, day); stopped = another week raised the flag
+    abort: tuple[str, int, int] | None = None
 
 
 def summarize_block_template(exercises: list[dict], max_chars: int = BLOCK_TEMPLATE_MAX_CHARS) -> str | None:
@@ -1052,8 +1065,9 @@ def _generate_week(g: _GenerationRun, week_target, conn, day_limit: int, anchor:
             if g.generate_only is not None and \
                     (week_target.week_number, session_template.day_number) not in g.generate_only:
                 continue        # FEAT-1: not the slot being regenerated, and nothing saved there
-            if g.spend.stopped():
-                break  # another week hit the deadline / cost limit / an error
+            if g.spend.stopped():       # another week hit the deadline / cost limit / an error
+                outcome.abort = ("stopped", week_target.week_number, session_template.day_number)
+                break
             logger.info(
                 f"  Generating W{week_target.week_number}D{session_template.day_number}: {session_template.label}"
             )
@@ -1162,8 +1176,8 @@ def _admit_session(g: _GenerationRun, outcome: "_WeekOutcome", week_number: int,
     # try_start also counts sessions other weeks have in flight.
     if not g.spend.try_start():
         logger.error(
-            f"Cost limit exceeded: ${g.spend.spent:.4f} > "
-            f"${g.cost_limit:.2f}. Aborting before "
+            f"Cost limit ${g.cost_limit:.2f} reached "
+            f"(spent ${g.spend.spent:.4f}). Aborting before "
             f"W{week_number}D{day_number}."
         )
         outcome.abort = ("cost", week_number, day_number)
@@ -1184,14 +1198,8 @@ def _resolve_session_exercises(g: _GenerationRun, exercises: list[dict], week_nu
         )
     exercises = resolve_weights(exercises, g.effective_maxes)
     # Trace against what THIS session was shown: [Cn] citations in the
-    # rationale map onto the labelled list; heuristic fallback otherwise
-    return attach_source_chunk_ids(exercises, {
-        "context_chunks": session_chunks[:MAX_CONTEXT_CHUNKS],
-        "programming_rationale": session_chunks,
-        "fault_correction_chunks": [
-            c for c in session_chunks if c.get("chunk_type") == "fault_correction"
-        ],
-    })
+    # rationale map onto the labelled list; [none] stores no chunk (BUG-30)
+    return attach_source_chunk_ids(exercises, {"context_chunks": session_chunks[:MAX_CONTEXT_CHUNKS]})
 
 
 def _generate_session(g: _GenerationRun, conn, week_target, session_template, week: _WeekState,
@@ -1271,12 +1279,7 @@ def _generate_session(g: _GenerationRun, conn, week_target, session_template, we
         g.spend.abandon()
         raise
 
-    g.spend.finish(estimate_cost(
-        result.input_tokens, result.output_tokens, g.settings.generation_model,
-        cache_read_tokens=getattr(result, "cache_read_tokens", 0) or 0,
-        cache_creation_tokens=getattr(result, "cache_creation_tokens", 0) or 0,
-        billed_usd=_billed(result),
-    ))
+    g.spend.finish(result.cost_usd)     # the sum of its generation_log rows (BUG-75)
 
     if result.exercises is None:
         outcome.failed.append(f"W{week_number}D{day_number}")

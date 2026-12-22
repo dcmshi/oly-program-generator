@@ -163,3 +163,33 @@ def test_a_failed_window_raises_instead_of_reading_as_no_principles():
     with patch("processors.principle_extractor.create_message_growing", return_value=bad), \
             pytest.raises(ValueError):
         extractor._extract_window("text", "Book")
+
+
+def test_enum_values_are_read_in_any_case():
+    """MODEL-17: structured outputs don't guarantee enum casing. "Peaking" fell
+    back to periodization, and a condition the matcher compares exactly
+    ("Accumulation") never matched."""
+    cond = {"phase": ["Accumulation", "REALIZATION"], "athlete_level": ["Advanced"], "movement_family": "Snatch",
+            "week_of_block": {"op": "GTE", "values": [3]}}
+    assert sanitize_condition(cond) == {"phase": ["accumulation", "realization"], "athlete_level": ["advanced"],
+                                        "movement_family": "snatch", "week_of_block": {"gte": 3}}
+    assert sanitize_condition({"phase": "Taper"}) == {"phase": "Taper"}          # not a member: left as it came
+
+    item = {"principle_name": "Taper", "category": "Peaking", "rule_type": "Hard_Constraint", "condition": {},
+            "recommendation": {}, "rationale": "r", "priority": 8}
+    message = MagicMock()
+    message.content = [MagicMock(text=json.dumps({"principles": [item, {**item, "category": "bogus"}]}))]
+    first, second = PrincipleExtractor._parse_response(message, "Book")
+    assert (first.category, first.rule_type) == ("peaking", "hard_constraint")
+    assert second.category == "periodization"
+
+
+def test_overlapping_windows_validates_and_covers_the_text():
+    import pytest
+    from processors.windows import overlapping_windows
+
+    assert overlapping_windows("", 10, 2) == [""] and overlapping_windows("a" * 10, 10, 2) == ["a" * 10]
+    assert overlapping_windows("abcdefghijk", 10, 2) == ["abcdefghij", "ijk"]
+    for overlap in (-1, 10):
+        with pytest.raises(ValueError):
+            overlapping_windows("abc", 10, overlap)

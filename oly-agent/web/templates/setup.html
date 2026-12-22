@@ -54,21 +54,21 @@
         <div class="grid grid-cols-1 gap-4">
 
           <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="username">Username <span class="text-red-500">*</span></label>
+            <label class="block text-xs font-medium text-ink-sec mb-1" for="username">Username <span class="text-red-700">*</span></label>
             <input type="text" name="username" id="username" value="{{ form.get('username','') }}"
                    required maxlength="100" autocomplete="username"
                    class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
           </div>
 
-          <div class="grid grid-cols-2 gap-4">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label class="block text-xs font-medium text-ink-sec mb-1" for="password">Password <span class="text-red-500">*</span></label>
+              <label class="block text-xs font-medium text-ink-sec mb-1" for="password">Password <span class="text-red-700">*</span></label>
               <input type="password" name="password" id="password" required minlength="8" autocomplete="new-password"
                      class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
               <p class="text-xs text-ink-faint mt-1">Min. 8 characters</p>
             </div>
             <div>
-              <label class="block text-xs font-medium text-ink-sec mb-1" for="confirm_password">Confirm password <span class="text-red-500">*</span></label>
+              <label class="block text-xs font-medium text-ink-sec mb-1" for="confirm_password">Confirm password <span class="text-red-700">*</span></label>
               <input type="password" name="confirm_password" id="confirm_password" required minlength="8" autocomplete="new-password"
                      class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
             </div>
@@ -86,17 +86,17 @@
       <!-- ── Profile ─────────────────────────────────────────── -->
       <div class="bg-paper rounded-xl border border-line shadow-sm p-6">
         <h2 class="font-semibold text-ink mb-4">Profile</h2>
-        <div class="grid grid-cols-2 gap-4">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
 
-          <div class="col-span-2">
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="name">Full name <span class="text-red-500">*</span></label>
+          <div class="sm:col-span-2">
+            <label class="block text-xs font-medium text-ink-sec mb-1" for="name">Full name <span class="text-red-700">*</span></label>
             <input type="text" name="name" id="name" value="{{ form.get('name','') }}"
                    required maxlength="200"
                    class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
           </div>
 
           <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="level">Level <span class="text-red-500">*</span></label>
+            <label class="block text-xs font-medium text-ink-sec mb-1" for="level">Level <span class="text-red-700">*</span></label>
             <select name="level" id="level" required
                     class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
               <option value="">— select —</option>
@@ -154,7 +154,7 @@
       <!-- ── Training Setup ──────────────────────────────────── -->
       <div class="bg-paper rounded-xl border border-line shadow-sm p-6">
         <h2 class="font-semibold text-ink mb-4">Training</h2>
-        <div class="grid grid-cols-2 gap-4 mb-5">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-5">
 
           <div>
             <label class="block text-xs font-medium text-ink-sec mb-1" for="training_age_years">Years of weightlifting experience</label>
@@ -184,7 +184,7 @@
             <input type="text" name="timezone" id="timezone" value="{{ form.get('timezone') or 'UTC' }}"
                    placeholder="e.g. America/New_York" maxlength="64"
                    class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
-            <p class="text-xs text-ink-faint mt-1">IANA name — used for week &amp; log-date math.</p>
+            <p class="text-xs text-ink-faint mt-1">Used to date your sessions and to tell which training week you are in.</p>
             {# UX-11: start from the browser's zone while the field is empty or the
                UTC default (the server still validates it) #}
             <script>
@@ -285,7 +285,7 @@
       <div class="bg-paper rounded-xl border border-line shadow-sm p-6">
         <h2 class="font-semibold text-ink mb-1">Current Maxes</h2>
         <p class="text-xs text-ink-faint mb-4">Leave blank for exercises you haven't tested. You can add or update maxes from the dashboard.</p>
-        <div class="grid grid-cols-2 gap-4">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
           {% for ex in max_exercises %}
           {% set field = "max_" ~ ex.lower().replace(" ", "_").replace("&", "and") %}
           <div>
@@ -302,9 +302,9 @@
       <div class="bg-paper rounded-xl border border-line shadow-sm p-6">
         <h2 class="font-semibold text-ink mb-1">Training Goal</h2>
         <p class="text-xs text-ink-faint mb-4">Optional — you can set or change this later.</p>
-        <div class="grid grid-cols-2 gap-4">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
 
-          <div class="col-span-2">
+          <div class="sm:col-span-2">
             <label class="block text-xs font-medium text-ink-sec mb-1" for="goal_type">Primary goal</label>
             <select name="goal_type" id="goal_type"
                     class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
@@ -321,7 +321,7 @@
                    class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
           </div>
 
-          <div></div><!-- spacer -->
+          <div class="hidden sm:block"></div><!-- spacer -->
 
           <div>
             <label class="block text-xs font-medium text-ink-sec mb-1" for="target_snatch_kg">Target Snatch (kg)</label>

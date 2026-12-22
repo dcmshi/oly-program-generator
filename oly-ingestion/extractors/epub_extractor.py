@@ -1,7 +1,7 @@
 # extractors/epub_extractor.py
 """
 Extracts chapter texts from EPUB files.
-Requires: ebooklib (uncomment in requirements.txt)
+Requires: ebooklib (a dependency in pyproject.toml)
 """
 
 import logging

@@ -12,6 +12,7 @@ Handles:
 import hashlib
 import logging
 import re
+import threading
 from collections import OrderedDict
 from collections.abc import Collection
 from typing import Any
@@ -56,11 +57,19 @@ def cap_embedding_inputs(texts: list[str]) -> list[str]:
     return capped
 
 
-class VectorLoader:
-    # OpenAI allows up to 2048 texts per embedding call.
-    # We use a smaller batch to avoid context length issues with long chunks.
-    EMBED_BATCH_SIZE = 100
+def _values_sql(columns: int, rows: int) -> str:
+    """The `(%s, %s), (%s, %s)` placeholder list of a multi-row VALUES."""
+    return ", ".join(["(" + ", ".join(["%s"] * columns) + ")"] * rows)
 
+
+# Query vectors by (provider, model, dim, text), shared by every VectorLoader in
+# the process: the web worker builds a loader per run, so a per-loader cache made
+# each resume, regenerate and repair embed the same queries again (PERF-3).
+_QUERY_CACHE: OrderedDict[tuple[str, str, int, str], list[float]] = OrderedDict()
+_QUERY_CACHE_LOCK = threading.Lock()
+
+
+class VectorLoader:
     def __init__(self, settings):
         self.settings = settings
         self.conn = psycopg2.connect(settings.database_url)
@@ -80,10 +89,53 @@ class VectorLoader:
     @staticmethod
     def _record_chunk_sources(cursor, pairs: list[tuple[int, int]]) -> None:
         """Insert (chunk_id, source_id) provenance rows; duplicates are no-ops (RAG-L5)."""
-        cursor.executemany(
-            "INSERT INTO chunk_sources (chunk_id, source_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-            pairs,
+        cursor.execute(
+            f"INSERT INTO chunk_sources (chunk_id, source_id) VALUES {_values_sql(2, len(pairs))} ON CONFLICT DO NOTHING",
+            tuple(value for pair in pairs for value in pair),
         )
+
+    def _insert_chunks(self, cursor, rows: list[tuple[Chunk, str, list[float]]], source_id: int) -> dict[str, int]:
+        """Insert (chunk, content_hash, embedding) rows in one statement and
+        return {content_hash: new id}. Ids are matched by hash (UNIQUE), because
+        Postgres doesn't promise the order of RETURNING."""
+        params: list[Any] = []
+        for chunk, content_hash, embedding in rows:
+            params += [
+                chunk.content,
+                chunk.raw_content,
+                content_hash,
+                embedding,
+                source_id,
+                # VARCHAR(300): a long heading line that matched a section-break
+                # regex raised StringDataRightTruncation and lost the whole
+                # section to the section-level handler (RAG-L8)
+                (chunk.metadata.get("chapter") or "")[:CHUNK_TITLE_MAX_CHARS],
+                (chunk.metadata.get("section_title") or "")[:CHUNK_TITLE_MAX_CHARS],
+                chunk.metadata.get("chunk_type", "concept"),
+                chunk.topics or [],
+                chunk.information_density,
+                chunk.contains_specific_numbers,
+                self.settings.embedding_model,  # which vector space this row lives in (RAG-M8)
+                chunk.metadata.get("context_prefix"),  # LLM-written retrieval context (RAG-M3)
+            ]
+        cursor.execute(
+            f"""
+            INSERT INTO knowledge_chunks
+                (content, raw_content, content_hash, embedding,
+                 source_id, chapter, section,
+                 chunk_type, topics,
+                 information_density, contains_specific_numbers,
+                 embedding_model, context_prefix)
+            VALUES {_values_sql(13, len(rows))}
+            RETURNING id, content_hash
+            """,
+            params,
+        )
+        ids = {content_hash: chunk_id for chunk_id, content_hash in cursor.fetchall()}
+        missing = [h for _c, h, _e in rows if h not in ids]
+        if missing:
+            raise RuntimeError(f"INSERT INTO knowledge_chunks returned no id for {len(missing)} of {len(rows)} rows")
+        return ids
 
     @staticmethod
     def _partition_new_chunks(chunks, hashes, existing):
@@ -181,76 +233,28 @@ class VectorLoader:
         # Step 2: Batch embed all new chunks (capped at the model's input limit).
         all_embeddings = self._embed_batch(cap_embedding_inputs([chunk.content for chunk, _ in new_chunks]))
 
-        # Step 3: Insert chunks with their embeddings.
-        # Collect log entries and write them after committing so the FK is satisfied.
-        pending_log: list[tuple] = []  # (chunk_id, page_number, section_title, classification)
-
-        for (chunk, content_hash), embedding in zip(new_chunks, all_embeddings, strict=True):
-            cursor.execute(
-                """
-                INSERT INTO knowledge_chunks
-                    (content, raw_content, content_hash, embedding,
-                     source_id, chapter, section,
-                     chunk_type, topics,
-                     information_density, contains_specific_numbers,
-                     embedding_model, context_prefix)
-                VALUES (%s, %s, %s, %s,
-                        %s, %s, %s,
-                        %s, %s,
-                        %s, %s,
-                        %s, %s)
-                RETURNING id
-                """,
-                (
-                    chunk.content,
-                    chunk.raw_content,
-                    content_hash,
-                    embedding,
-                    source_id,
-                    # VARCHAR(300): a long heading line that matched a section-break
-                    # regex raised StringDataRightTruncation and lost the whole
-                    # section to the section-level handler (RAG-L8)
-                    (chunk.metadata.get("chapter") or "")[:CHUNK_TITLE_MAX_CHARS],
-                    (chunk.metadata.get("section_title") or "")[:CHUNK_TITLE_MAX_CHARS],
-                    chunk.metadata.get("chunk_type", "concept"),
-                    chunk.topics or [],
-                    chunk.information_density,
-                    chunk.contains_specific_numbers,
-                    self.settings.embedding_model,  # which vector space this row lives in (RAG-M8)
-                    chunk.metadata.get("context_prefix"),  # LLM-written retrieval context (RAG-M3)
-                ),
-            )
-            chunk_id = cursor.fetchone()[0]
-            self._record_chunk_sources(cursor, [(chunk_id, source_id)])
-            loaded += 1
-
-            if run_id is not None and structured_loader is not None:
-                pending_log.append((
-                    chunk_id,
-                    chunk.metadata.get("page_number"),
-                    (chunk.metadata.get("section_title") or "")[:CHUNK_TITLE_MAX_CHARS] or None,
-                    chunk.metadata.get("chunk_type"),
-                ))
-
-            if loaded % self.batch_size == 0:
-                self.conn.commit()
+        # Step 3: Insert chunks with their embeddings, one statement per commit
+        # batch (PERF-24). The log rows go in after the commit: they are written on
+        # the structured loader's connection, which can't see the FK target before.
+        rows = [(chunk, h, vec) for (chunk, h), vec in zip(new_chunks, all_embeddings, strict=True)]
+        for start in range(0, len(rows), self.batch_size):
+            batch = rows[start:start + self.batch_size]
+            ids = self._insert_chunks(cursor, batch, source_id)
+            self._record_chunk_sources(cursor, [(ids[h], source_id) for _c, h, _v in batch])
+            self.conn.commit()
+            loaded += len(batch)
+            if loaded < len(rows):
                 logger.info(f"  Committed batch: {loaded} chunks loaded so far")
-                # Log committed chunks now that the FK exists (pending_log only
-                # fills when structured_loader is set)
-                if structured_loader is not None:
-                    for entry in pending_log:
-                        structured_loader.log_chunk(run_id=run_id, chunk_id=entry[0],
-                                                    page_number=entry[1], section_title=entry[2],
-                                                    classification=entry[3])
-                pending_log.clear()
-
-        self.conn.commit()
-        # Log any remaining chunks from the final (possibly partial) batch
-        if pending_log and structured_loader is not None:
-            for entry in pending_log:
-                structured_loader.log_chunk(run_id=run_id, chunk_id=entry[0],
-                                            page_number=entry[1], section_title=entry[2],
-                                            classification=entry[3])
+            if run_id is not None and structured_loader is not None:
+                structured_loader.log_chunks(run_id, [
+                    (
+                        ids[h],
+                        chunk.metadata.get("page_number"),
+                        (chunk.metadata.get("section_title") or "")[:CHUNK_TITLE_MAX_CHARS] or None,
+                        chunk.metadata.get("chunk_type"),
+                    )
+                    for chunk, h, _v in batch
+                ])
         cursor.close()
         self.last_skipped_count = skipped
         logger.info(f"  Loaded {loaded} chunks into knowledge_chunks")
@@ -261,29 +265,33 @@ class VectorLoader:
         retries live in the provider). Vectors arrive fitted to embedding_dim."""
         return self.embedder.embed_documents(texts)
 
-    _QUERY_CACHE_MAX = 512  # distinct query strings kept per loader instance
+    _QUERY_CACHE_MAX = 512  # distinct query strings kept per process
+    _query_cache = _QUERY_CACHE
 
     def _embed(self, text: str) -> list[float]:
-        """Embed a single text for query-time search, with an in-process LRU.
+        """Embed a single text for query-time search, with a process-wide LRU.
 
         Production queries are fixed templates (`build_session_query`,
         `build_fault_query`, `build_limiter_query`), so the same strings recur
         across sessions, programs and eval runs in the long-lived worker; caching
         by (provider, model, dim, text) removes those repeat API calls and makes
         repeated evals deterministic (RAG-L2). Keyed on the model so a settings
-        change can never serve a vector from another embedding space.
+        change can never serve a vector from another embedding space. The lock
+        isn't held during the API call: two threads missing on one query at once
+        both embed it. Callers must not modify the returned list.
         """
-        cache = getattr(self, "_query_cache", None)
-        if cache is None:
-            cache = self._query_cache = OrderedDict()
         key = (self.embedder.provider, self.embedder.model_name, self.embedder.dim, text)
-        if key in cache:
-            cache.move_to_end(key)
-            return cache[key]
+        with _QUERY_CACHE_LOCK:
+            cached = _QUERY_CACHE.get(key)
+            if cached is not None:
+                _QUERY_CACHE.move_to_end(key)
+                return cached
         vector = self.embedder.embed_query(text)
-        cache[key] = vector
-        if len(cache) > self._QUERY_CACHE_MAX:
-            cache.popitem(last=False)
+        with _QUERY_CACHE_LOCK:
+            _QUERY_CACHE[key] = vector
+            _QUERY_CACHE.move_to_end(key)
+            while len(_QUERY_CACHE) > self._QUERY_CACHE_MAX:
+                _QUERY_CACHE.popitem(last=False)
         return vector
 
     def _apply_hnsw_query_settings(self, cursor) -> None:
@@ -298,11 +306,28 @@ class VectorLoader:
 
         ``set_config(..., is_local=true)`` is transaction-scoped, so this runs on
         every search (each search's transaction is rolled back at its end).
-        Wrapped in a SAVEPOINT: on pgvector < 0.8 the GUC doesn't exist and the
-        error would otherwise abort the transaction the SELECT runs in. Only that
-        error marks the settings unsupported; any other one propagates.
+        The first call is wrapped in a SAVEPOINT: on pgvector < 0.8 the GUC doesn't
+        exist and the error would otherwise abort the transaction the SELECT runs
+        in. Only that error marks the settings unsupported; any other one
+        propagates. Once they are known to work, both go in one statement with no
+        savepoint (PERF-6).
         """
         if self._hnsw_settings_supported is False:
+            return
+        if self._hnsw_settings_supported:
+            try:
+                cursor.execute(
+                    "SELECT set_config('hnsw.iterative_scan', %s, true), set_config('hnsw.ef_search', %s, true)",
+                    (HNSW_ITERATIVE_SCAN, str(HNSW_EF_SEARCH)),
+                )
+            except psycopg2.Error as e:
+                if not self._is_missing_guc_error(e):
+                    raise
+                # A backend that hasn't loaded pgvector yet accepts any `hnsw.*`
+                # name as a placeholder, so an old pgvector can pass the first
+                # probe and fail here. The search's transaction holds nothing yet.
+                self._mark_hnsw_settings_unsupported(e)
+                self.conn.rollback()
             return
         try:
             cursor.execute("SAVEPOINT hnsw_cfg")
@@ -316,15 +341,18 @@ class VectorLoader:
                 # says nothing about pgvector: leave the flag alone and let the
                 # search fail; similarity_search rolls back (BUG-2).
                 raise
-            self._hnsw_settings_supported = False
-            logger.warning(
-                f"hnsw.iterative_scan/ef_search unavailable ({type(e).__name__}: {e}) — "
-                "filtered ANN queries may return fewer than top_k rows; upgrade pgvector to >= 0.8"
-            )
+            self._mark_hnsw_settings_unsupported(e)
             try:
                 cursor.execute("ROLLBACK TO SAVEPOINT hnsw_cfg")
             except psycopg2.Error as rb_err:
                 logger.debug(f"ROLLBACK TO SAVEPOINT hnsw_cfg failed (non-fatal): {rb_err}")
+
+    def _mark_hnsw_settings_unsupported(self, exc: psycopg2.Error) -> None:
+        self._hnsw_settings_supported = False
+        logger.warning(
+            f"hnsw.iterative_scan/ef_search unavailable ({type(exc).__name__}: {exc}) — "
+            "filtered ANN queries may return fewer than top_k rows; upgrade pgvector to >= 0.8"
+        )
 
     # 42704 undefined_object ("unrecognized configuration parameter"); 42602
     # invalid_name (a GUC under an extension's reserved prefix that this

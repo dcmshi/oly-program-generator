@@ -13,7 +13,6 @@ friends keep working; patch `web_fetch.SESSION` / `web_fetch._policy` to
 change what the fetcher itself sees.
 """
 
-import hashlib
 import json
 import logging
 import time
@@ -23,8 +22,11 @@ from urllib.parse import urlsplit
 from urllib.robotparser import RobotFileParser
 
 import requests
+from paths import WEB_CACHE_DIR
 
 from shared.constants import WEB_HOST_DOWN_AFTER_URLS
+from shared.hashing import text_sha256
+from shared.jsonio import write_json_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +52,7 @@ SESSION.headers.update({
 # re-run, an audit or an eval reads the copy instead of the site. The policy
 # is off until a CLI calls `configure_web_fetching()`, which keeps library
 # callers and the unit tests from sleeping or writing a cache.
-WEB_CACHE_DIR = Path(__file__).parent / "sources" / ".web_cache"   # gitignored with the sources
+# The cache is `paths.WEB_CACHE_DIR` (sources/.web_cache, gitignored with the sources).
 WEB_MIN_REQUEST_INTERVAL_S = 3.0
 RETRY_AFTER_MAX_S = 300.0          # longest Retry-After we wait out; beyond it the host is left for the next run
 
@@ -132,7 +134,7 @@ def _cache_file(url: str, params: dict | None) -> Path | None:
     if not (_policy.enabled and _policy.cache_dir):
         return None
     key = url + ("?" + json.dumps(params, sort_keys=True) if params else "")
-    return _policy.cache_dir / f"{hashlib.sha256(key.encode()).hexdigest()}.json"
+    return _policy.cache_dir / f"{text_sha256(key)}.json"
 
 
 class _CachedResponse:
@@ -212,11 +214,10 @@ def _get_with_retry(url: str, timeout: int = 30, attempts: int = 3, params: dict
             resp = SESSION.get(url, timeout=timeout, params=params)
             resp.raise_for_status()
             if cache_file:
-                cache_file.parent.mkdir(parents=True, exist_ok=True)
-                cache_file.write_text(json.dumps({
+                write_json_atomic(cache_file, {
                     "url": url, "params": params, "encoding": resp.encoding, "text": resp.text,
                     "fetched_at": datetime.now(UTC).isoformat(timespec="seconds"),
-                }, ensure_ascii=False), encoding="utf-8")
+                })
             _policy.failed_urls.pop(host, None)        # the host answers: start counting again
             return resp, False
         except requests.HTTPError as e:

@@ -25,7 +25,7 @@
         <div class="text-right">
           <span class="text-lg font-bold tabular-nums
             {% if r.status == 'ok' %}text-green-700
-            {% elif r.status == 'low' %}text-amber-600
+            {% elif r.status == 'low' %}text-amber-700
             {% elif r.status in ('near_low', 'near_high') %}text-ink-sec
             {% else %}text-blue-600{% endif %}">
             {{ r.value }}

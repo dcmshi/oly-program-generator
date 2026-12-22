@@ -409,3 +409,70 @@ def test_a_table_with_a_caption_line_keeps_caption_and_column_header_in_every_pi
     assert all(p.splitlines()[:2] == [caption, header] for p in pieces)
     assert all(count_tokens(p) <= chunker.chunk_size for p in pieces)
     assert [r for p in pieces for r in p.splitlines()[2:]] == rows
+
+
+# ── BUG-66: week labels vs wrapped prose ─────────────────────────
+
+def test_week_label_pattern_takes_labels_not_wrapped_prose():
+    from processors.chunker import WEEK_BOUNDARY_RE
+    for label in ("Week 9", "Week # 9", "Week #10 -", "WEEK 3", "Week 3:", "Week 3 - Control competition",
+                  "Week # 12 - July", "Week # 31 (August)", "Week # 48   December", "Week 9  \nSnatch 3x3",
+                  "WEEK 7 (Preparation Mesocycle) 212 repetitions", "WEEK 7—(Preparation Mesocycle)"):
+        assert WEEK_BOUNDARY_RE.match(label), label
+    for prose in ("Week 3 of the cycle is the heaviest", "Week 1 should always have the lowest volume",
+                  "Week 5 and Week 6 will have four training days", "Week 3-4 of the block", "Weekly volume"):
+        assert not WEEK_BOUNDARY_RE.match(prose), prose
+
+
+def test_a_wrapped_line_starting_with_week_n_does_not_split_the_paragraph():
+    from shared.constants import WEEK_BOUNDARY_FLUSH_FRACTION
+    lead = "The volume climbs steadily while the lifter still recovers between sessions. " * 8
+    prose = lead + "Back off in\nWeek 3 of the cycle, when the total is highest."
+    size = SemanticChunker._estimate_tokens(prose) + 5
+    assert SemanticChunker._estimate_tokens(lead) > size * WEEK_BOUNDARY_FLUSH_FRACTION     # a label here would flush
+    chunker = SemanticChunker(chunk_size_override=size, chunk_overlap_override=20)
+    assert chunker._chunk_section(prose) == [prose]
+    # a label in capitals glued to the line above opens a paragraph, and here a chunk
+    log = lead.strip() + "\nWEEK 3\nSnatch 70% 3x3"
+    assert chunker._chunk_section(log) == [lead.strip(), "WEEK 3\nSnatch 70% 3x3"]
+
+
+# ── PERF-25: joining under a token budget ────────────────────────
+
+def test_token_buffer_matches_counting_every_time_and_counts_far_less():
+    import random
+
+    from processors.chunker import _TokenBuffer
+    from processors.tokens import count_tokens
+
+    rng = random.Random(7)
+    vocab = ["snatch", "70%/3x3", "(85%/4)4", "20:108:280", "Sn.", "|", "1986", "pull-ups", "—"]
+    words = [rng.choice(vocab) for _ in range(1500)]
+    limit = 200
+
+    want, buf = [], []
+    for w in words:                                       # the old way: the whole buffer, every word
+        if buf and count_tokens(" ".join([*buf, w])) > limit:
+            want.append(" ".join(buf))
+            buf = []
+        buf.append(w)
+    want.append(" ".join(buf))
+
+    counted = []
+
+    def count(text):
+        counted.append(len(text))
+        return count_tokens(text)
+
+    got, tb = [], _TokenBuffer(count, limit, " ")
+    for w in words:
+        if not tb.add(w):
+            got.append(tb.take())
+            assert tb.add(w)
+    got.append(tb.take())
+    assert got == want and not tb
+    quadratic = sum(i * len(p) / max(1, p.count(" ")) for p in want for i in range(p.count(" ")))
+    assert sum(counted) < quadratic / 3
+
+    oversized = _TokenBuffer(count_tokens, 1, " ")
+    assert oversized.add("one long unit over the limit") and not oversized.add("x")   # the first is always taken

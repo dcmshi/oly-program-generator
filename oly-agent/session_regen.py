@@ -107,6 +107,26 @@ def regenerate_session(athlete_id: int, settings: Settings, program_id: int, wee
     attempt (``ok`` False with the reason)."""
     conn = get_connection(settings.database_url)
     vector_loader = None
+    attempts_before: int | None = None      # set while the old session is still the stored one
+
+    def _failed(error: str) -> dict:
+        """The old session stays: roll back, and mark this run's logged attempts
+        superseded so the old ones stay final (BUG-32). The cost is the sum of
+        those log rows (BUG-76): a run stopped mid-session never reaches the spend guard."""
+        cost = 0.0
+        try:
+            conn.rollback()
+            if attempts_before is not None:
+                supersede_attempts(execute, conn, program_id, week, day, after_id=attempts_before)
+                conn.commit()
+                rows = fetch_all(conn, "SELECT COALESCE(SUM(estimated_cost_usd), 0) AS spent FROM generation_log "
+                                       "WHERE program_id = %s AND week_number = %s AND day_number = %s AND id > %s",
+                                 (program_id, week, day, attempts_before))
+                cost = float(rows[0]["spent"]) if rows else 0.0
+        except Exception as cleanup_error:  # noqa: BLE001 — the original failure is what matters
+            logger.warning(f"Could not supersede the failed attempts of W{week}D{day}: {cleanup_error}")
+        return {"ok": False, "status": "failed", "error": error, "cost_usd": round(cost, 4), "session_id": None}
+
     try:
         resume, old_row = _check_slot(conn, program_id, athlete_id, week, day)
         vector_loader = _make_vector_loader(settings)
@@ -155,6 +175,17 @@ def regenerate_session(athlete_id: int, settings: Settings, program_id: int, wee
             return {"ok": False, "status": "failed", "error": f"No new version: {reason}; the old one is kept",
                     "cost_usd": cost, "session_id": old_row["id"]}
 
+        # A log saved while the model ran would make the DELETE fail on
+        # training_logs.session_id (no cascade) and lose the paid result with a raw
+        # DB error (BUG-42). Lock the row — a log insert's FK check then waits — and
+        # re-check: a logged session is kept.
+        locked = fetch_all(conn, """
+            SELECT ps.id, EXISTS (SELECT 1 FROM training_logs tl WHERE tl.session_id = ps.id) AS logged
+            FROM program_sessions ps WHERE ps.id = %s FOR UPDATE OF ps""", (old_row["id"],))
+        if locked and locked[0]["logged"]:
+            return _failed(f"Week {week} day {day} was logged while it was being regenerated; "
+                           "the logged session is kept")
+
         # One transaction: the old row goes, the new one comes in (UNIQUE(program, week, day))
         execute(conn, "DELETE FROM program_sessions WHERE id = %s", (old_row["id"],))
         supersede_attempts(execute, conn, program_id, week, day, up_to_id=attempts_before)
@@ -172,6 +203,7 @@ def regenerate_session(athlete_id: int, settings: Settings, program_id: int, wee
                           "status": status, "cost_usd": cost,
                           "at": datetime.now(UTC).isoformat(timespec="seconds")}]), program_id))
         conn.commit()
+        attempts_before = None              # swapped: the new attempts are the final ones
         _audit_program(g, conn, program_id, None)
         logger.info(f"Program {program_id} W{week}D{day} regenerated ({status}, ${cost:.4f})")
         return {"ok": True, "status": status, "error": None, "cost_usd": cost, "session_id": session_id}
@@ -179,13 +211,10 @@ def regenerate_session(athlete_id: int, settings: Settings, program_id: int, wee
         conn.rollback()
         return {"ok": False, "status": "refused", "error": str(e), "cost_usd": 0.0, "session_id": None}
     except LLMRunStop as e:
-        conn.rollback()
-        return {"ok": False, "status": "failed", "error": f"Model unavailable: {e}", "cost_usd": 0.0,
-                "session_id": None}
+        return _failed(f"Model unavailable: {e}")
     except Exception as e:                  # noqa: BLE001 — reported to the caller, old session kept
         logger.exception(f"Regenerate W{week}D{day} of program {program_id} failed")
-        conn.rollback()
-        return {"ok": False, "status": "failed", "error": str(e), "cost_usd": 0.0, "session_id": None}
+        return _failed(f"The regeneration failed and the old session is kept ({type(e).__name__})")
     finally:
         conn.close()
         if vector_loader:

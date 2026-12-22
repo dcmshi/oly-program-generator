@@ -2,10 +2,11 @@
 {% block title %}Generate Program — Oly Agent{% endblock %}
 
 {% block content %}
+{% import "partials/badges.html" as badges %}
 <h1 class="text-2xl font-bold mb-2">Generate Program</h1>
 <p class="text-ink-muted text-sm mb-6">
-  Runs ASSESS → PLAN → RETRIEVE → GENERATE → EXPLAIN. Takes a few minutes —
-  one paid model call per session, so it also costs real money.
+  Plans a training block from your profile, maxes and logged training, then writes every session.
+  It takes a few minutes, and each session is a paid AI call, so it also costs real money.
 </p>
 
 <!-- Last program summary -->
@@ -14,13 +15,9 @@
   <p class="text-ink-muted mb-1">Last generated</p>
   <p class="font-semibold">{{ last_program.name }}</p>
   <div class="flex items-center gap-2 mt-1">
-    <span class="text-xs px-2 py-0.5 rounded-full font-medium {{ last_program.phase | phase_color }}">
-      {{ last_program.phase | upper }}
-    </span>
-    <span class="text-xs px-2 py-0.5 rounded-full font-medium {{ last_program.status | status_color }}">
-      {{ last_program.status }}
-    </span>
-    <a href="/program/{{ last_program.id }}" class="text-blue-600 hover:underline text-xs">View →</a>
+    {{ badges.phase_badge(last_program.phase) }}
+    {{ badges.status_badge(last_program.status) }}
+    <a href="/program/{{ last_program.id }}" class="text-blue-700 hover:underline text-xs">View →</a>
   </div>
 </div>
 {% endif %}
@@ -31,6 +28,7 @@
 {% if macro.can_generate %}
 <div class="bg-paper border border-line rounded-xl p-5 shadow-sm mb-6">
   <form hx-post="/generate/run" hx-target="#gen-output" hx-swap="innerHTML">
+    {% include "partials/athlete_field.html" %}
     <input type="hidden" name="macrocycle_id" value="{{ macro.id }}">
     <p class="text-sm mb-3">
       Next: block {{ macro.next.index + 1 }} — {{ macro.next.phase | replace('_', ' ') }}, {{ macro.next.weeks }} weeks.
@@ -50,6 +48,7 @@
   <form hx-post="/generate/run"
         hx-target="#gen-output"
         hx-swap="innerHTML">
+    {% include "partials/athlete_field.html" %}
     <label class="block text-sm mb-4">
       <span class="block mb-1">Block length (weeks)</span>
       <input type="number" name="weeks" min="2" max="8" step="1" placeholder="auto"
@@ -57,37 +56,37 @@
       <span class="block text-xs text-ink-muted mt-1">Leave blank for the phase default (beginners up to 4, intermediates 6, advanced 8). A competition date overrides this.</span>
     </label>
     <label class="flex items-center gap-2 text-sm mb-2 cursor-pointer">
-      <input type="checkbox" name="macrocycle" class="rounded">
+      <input type="checkbox" name="macrocycle" id="macrocycle" class="rounded">
       Plan a macrocycle{% if macro %} (replaces the current one){% endif %}
     </label>
     <label class="block text-sm mb-4">
       <span class="block mb-1">Macrocycle length (weeks)</span>
-      <input type="number" name="macrocycle_weeks" min="{{ macro_min }}" max="{{ macro_max }}" step="1" placeholder="12"
-             class="border border-line rounded-lg px-3 py-1.5 w-28 bg-paper">
+      <input type="number" name="macrocycle_weeks" id="macrocycle_weeks" min="{{ macro_min }}" max="{{ macro_max }}" step="1" placeholder="12"
+             class="border border-line rounded-lg px-3 py-1.5 w-28 bg-paper disabled:opacity-50 disabled:cursor-not-allowed">
       <span class="block text-xs text-ink-muted mt-1">The whole block sequence ending in a peak / max-test block; block 1 is generated now, each later block when the previous one is completed. A competition date on your goal sets the length.</span>
     </label>
     <label class="flex items-center gap-2 text-sm mb-4 cursor-pointer">
       <input type="checkbox" name="dry_run" class="rounded">
-      Dry run (ASSESS + PLAN only, no LLM calls)
+      Test run — check that a plan can be made, without writing sessions or saving anything (free)
     </label>
 
     <!-- Coach constraints (COACH-1) -->
-    <details class="border border-line rounded-xl p-4 mb-4 bg-paper-100">
+    <details id="coach-constraints" class="border border-line rounded-xl p-4 mb-4 bg-paper-100">
       <summary class="text-sm font-medium cursor-pointer">Coach constraints</summary>
       <p class="text-xs text-ink-muted mt-1 mb-3">
         Pre-filled from the profile. Anything you change applies to this program only — the profile is not edited.
         The block length above still sets the number of weeks.
       </p>
       <label class="flex items-center gap-2 text-sm mb-3 cursor-pointer">
-        <input type="checkbox" name="coach_mode" class="rounded">
-        Apply these constraints
+        <input type="checkbox" name="coach_mode" id="coach_mode" class="rounded">
+        <span>Apply these constraints <span class="text-xs text-ink-muted">(ticked for you when you change one)</span></span>
       </label>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
         <label class="block">
           <span class="block text-xs font-medium text-ink-sec mb-1">Phase</span>
           <select name="coach_phase" class="w-full border border-line-dark rounded-lg px-3 py-1.5 bg-paper">
             <option value="">Auto (from goal and history)</option>
-            {% for p in coach_phases %}<option value="{{ p }}">{{ p | replace('_', ' ') | title }}</option>{% endfor %}
+            {% for p in coach_phases %}<option value="{{ p }}">{{ p | phase_label }}</option>{% endfor %}
           </select>
         </label>
         <label class="block">
@@ -173,4 +172,26 @@
   {% if job_id %}{% include "partials/generate_result.html" %}{% endif %}
 </div>
 
+{% endblock %}
+
+{% block extra_js %}
+<script>
+(function () {
+  // UX-38: the length only means something for a macrocycle
+  const macro = document.getElementById('macrocycle');
+  const macroWeeks = document.getElementById('macrocycle_weeks');
+  function syncMacro() { macroWeeks.disabled = !macro.checked; }
+  macro.addEventListener('change', syncMacro);
+  syncMacro();
+
+  // UX-37: the constraints are only sent when the box is ticked, so the first
+  // edit ticks it — unless the coach has unticked it on purpose.
+  const mode = document.getElementById('coach_mode');
+  let declined = false;
+  document.getElementById('coach-constraints').addEventListener('input', function (evt) {
+    if (evt.target === mode) declined = !mode.checked;
+    else if (!declined) mode.checked = true;
+  });
+})();
+</script>
 {% endblock %}

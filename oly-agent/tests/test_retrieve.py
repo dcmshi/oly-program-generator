@@ -118,7 +118,6 @@ def test_no_injuries_gives_empty_substitutions():
 def test_no_vector_loader_gives_empty_chunks():
     with patch("retrieve.fetch_all", side_effect=[[], []]):
         result = retrieve(_ctx(), _plan(), conn=None, vector_loader=None)
-    assert result.programming_rationale == []
     assert result.fault_correction_chunks == []
 
 def test_available_exercises_populated_from_db():
@@ -173,14 +172,6 @@ def test_injuries_trigger_substitution_lookup():
     assert "Clean & Jerk" in result.available_substitutions
     assert result.available_substitutions["Clean & Jerk"][0]["substitute_name"] == "Hang Clean"
 
-
-# ── Prilepin targets ─────────────────────────────────────────────────────────
-
-def test_prilepin_targets_populated_from_weekly_targets():
-    with patch("retrieve.fetch_all", side_effect=[[], []]):
-        result = retrieve(_ctx(), _plan(phase="accumulation"), conn=None, vector_loader=None)
-    # Should have at least one zone key
-    assert len(result.prilepin_targets) >= 1
 
 def test_active_principles_passed_through_from_plan():
     principles = [{"id": 1, "principle_name": "Test", "recommendation": {}}]
@@ -258,55 +249,25 @@ def test_balanced_emphasis_not_added_to_query():
     )
 
 
-# ── Vector search: strength_limiters searches ─────────────────────────────────
+# ── Strength limiters ─────────────────────────────────
 
-def test_strength_limiters_trigger_extra_searches():
-    """Each strength limiter produces an additional vector search."""
+def test_strength_limiters_reach_the_session_query_not_a_search_of_their_own():
+    """BUG-72: retrieve() paid one search per limiter whose chunks never reached
+    a prompt. The limiters steer retrieval through the session query."""
     vl = _mock_vector_loader()
-    limiters = ["squat_limited", "overhead_limited"]
+    ctx, plan = _ctx(strength_limiters=["squat_limited", "overhead_limited"]), _plan()
     with patch("retrieve.fetch_all", side_effect=[[], []]):
-        retrieve(_ctx(strength_limiters=limiters), _plan(), conn=None, vector_loader=vl)
-
-    limiter_queries = [
-        call.kwargs.get("query") or call.args[0]
-        for call in vl.similarity_search.call_args_list
-        if "strength development" in (call.kwargs.get("query") or (call.args[0] if call.args else ""))
-    ]
-    assert len(limiter_queries) == 2, (
-        f"Expected 2 limiter searches, got {len(limiter_queries)}: {limiter_queries}"
-    )
-    assert any("squat" in q for q in limiter_queries)
-    assert any("overhead" in q for q in limiter_queries)
+        retrieve(ctx, plan, conn=None, vector_loader=vl)
+    vl.similarity_search.assert_not_called()
+    query = build_session_query(ctx, plan, plan.session_templates[0], plan.weekly_targets[0])
+    assert "addressing strength limiters: squat limited, overhead limited" in query
 
 
-def test_strength_limiters_term_cleaned_in_query():
-    """'_limited' suffix is stripped from the query term (e.g. 'squat_limited' → 'squat')."""
-    vl = _mock_vector_loader()
-    with patch("retrieve.fetch_all", side_effect=[[], []]):
-        retrieve(_ctx(strength_limiters=["squat_limited"]), _plan(), conn=None, vector_loader=vl)
-
-    limiter_queries = [
-        call.kwargs.get("query") or call.args[0]
-        for call in vl.similarity_search.call_args_list
-        if "strength development" in (call.kwargs.get("query") or (call.args[0] if call.args else ""))
-    ]
-    assert len(limiter_queries) == 1
-    assert "squat_limited" not in limiter_queries[0]
-    assert "squat" in limiter_queries[0]
-
-
-def test_no_strength_limiters_no_extra_search():
-    """Empty strength_limiters list produces no limiter-specific searches."""
-    vl = _mock_vector_loader()
-    with patch("retrieve.fetch_all", side_effect=[[], []]):
-        retrieve(_ctx(strength_limiters=[]), _plan(), conn=None, vector_loader=vl)
-
-    limiter_queries = [
-        call.kwargs.get("query") or call.args[0]
-        for call in vl.similarity_search.call_args_list
-        if "strength development" in (call.kwargs.get("query") or (call.args[0] if call.args else ""))
-    ]
-    assert limiter_queries == []
+def test_limiter_query_strips_the_suffix():
+    """Eval-only since BUG-72; the golden set's limiter family is built on it."""
+    from retrieve import build_limiter_query
+    assert build_limiter_query("squat_limited", "advanced") == (
+        "squat strength development for advanced athlete weightlifter")
 
 
 # ── Prompt: fault_correction_chunks in context block ─────────────────────────
@@ -377,22 +338,6 @@ def test_fault_search_passes_min_similarity():
         )
 
 
-def test_limiter_search_passes_min_similarity():
-    """similarity_search for strength limiters passes min_similarity=0.45."""
-    vl = _mock_vector_loader()
-    with patch("retrieve.fetch_all", side_effect=[[], []]):
-        retrieve(_ctx(strength_limiters=["squat_limited"]), _plan(), conn=None, vector_loader=vl)
-
-    limiter_calls = [c for c in vl.similarity_search.call_args_list
-                     if "strength development" in _get_call_query(c)]
-    assert len(limiter_calls) > 0
-    for call in limiter_calls:
-        assert call.kwargs.get("min_similarity") == VECTOR_SEARCH_MIN_SIMILARITY, (
-            f"Expected min_similarity={VECTOR_SEARCH_MIN_SIMILARITY}, "
-            f"got {call.kwargs.get('min_similarity')}"
-        )
-
-
 def test_session_template_search_exception_caught():
     """similarity_search raising for a session is caught — the session gets an
     empty context, and the failure is NOT cached (BUG-2)."""
@@ -400,7 +345,6 @@ def test_session_template_search_exception_caught():
     vl.similarity_search.side_effect = RuntimeError("DB connection lost")
     with patch("retrieve.fetch_all", side_effect=[[], []]):
         result = retrieve(_ctx(), _plan(), conn=None, vector_loader=vl)
-    assert result.programming_rationale == []
     plan, cache = _plan(), {}
     chunks = retrieve_session_context(vl, _ctx(), plan, plan.session_templates[0], plan.weekly_targets[0], result, cache=cache)
     queries = [k for k in cache if not k.startswith("\x00")]   # skip the AUD-3 state entry
@@ -495,47 +439,25 @@ def test_fault_search_exception_caught():
     assert result.fault_correction_chunks == []
 
 
-def test_limiter_search_exception_caught():
-    """similarity_search raising for limiter search is caught — not re-raised."""
-    vl = _mock_vector_loader()
-    vl.similarity_search.side_effect = RuntimeError("timeout")
-    with patch("retrieve.fetch_all", side_effect=[[], []]):
-        result = retrieve(
-            _ctx(strength_limiters=["squat_limited"]), _plan(), conn=None, vector_loader=vl
-        )
-    assert result.programming_rationale == []
-
-
 # ── Runner ───────────────────────────────────────────────────────────────────
 
 # ── RAG-H2: chunk_type is a soft preference, never a hard filter ─────────────
 
-def _all_search_calls(faults=None, limiters=None):
+def _all_search_calls(faults=None):
     vl = _mock_vector_loader()
     with patch("retrieve.fetch_all", return_value=[]):
-        retrieve(_ctx(faults=faults, strength_limiters=limiters), _plan(), conn=None, vector_loader=vl)
+        retrieve(_ctx(faults=faults), _plan(), conn=None, vector_loader=vl)
     return vl.similarity_search.call_args_list
 
 
 def test_no_search_uses_hard_chunk_type_filter():
     """The hard `chunk_types` filter reached 15% of the corpus (0 of the deload
     chunks); every production search must use `preferred_chunk_types` instead."""
-    calls = _all_search_calls(faults=["early_arm_bend"], limiters=["squat_limited"])
+    calls = _all_search_calls(faults=["early_arm_bend"])
     assert calls, "expected similarity_search calls"
     for call in calls:
         assert "chunk_types" not in call.kwargs, f"hard filter still used: {call.kwargs}"
         assert call.kwargs.get("preferred_chunk_types"), f"no preference passed: {call.kwargs}"
-
-
-def test_session_and_limiter_searches_prefer_rationale_and_periodization():
-    calls = _all_search_calls(limiters=["squat_limited"])
-    prefs = [tuple(c.kwargs["preferred_chunk_types"]) for c in calls]
-    assert all(set(p) == {"programming_rationale", "periodization"} for p in prefs), prefs
-
-
-def test_limiter_search_no_longer_names_never_assigned_methodology():
-    calls = _all_search_calls(limiters=["squat_limited"])
-    assert all("methodology" not in c.kwargs["preferred_chunk_types"] for c in calls)
 
 
 def test_fault_search_prefers_fault_correction():
@@ -646,12 +568,12 @@ def test_all_production_searches_pass_hybrid_flag():
 
     vl = _mock_vector_loader()
     with patch("retrieve.fetch_all", return_value=[]):
-        rc = retrieve(_ctx(faults=["early_arm_bend"], strength_limiters=["squat_limited"]), _plan(),
+        rc = retrieve(_ctx(faults=["early_arm_bend"]), _plan(),
                       conn=None, vector_loader=vl)
     plan = _plan()
     retrieve_session_context(vl, _ctx(), plan, plan.session_templates[0], plan.weekly_targets[0], rc, cache={})
     calls = vl.similarity_search.call_args_list
-    assert len(calls) >= 3  # fault + limiter + session
+    assert len(calls) == 2  # fault + session
     assert all(c.kwargs.get("hybrid") is HYBRID_SEARCH_ENABLED for c in calls), [c.kwargs for c in calls]
 
 

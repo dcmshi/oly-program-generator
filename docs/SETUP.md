@@ -264,14 +264,15 @@ make test-ingestion    # oly-ingestion unit tests
 make coverage          # coverage report for both subsystems
 ```
 
-Tests that need a live DB or API keys are not included in `make test` — run them directly after `make up`:
+Without `make` (Windows), `python tasks.py test|lint|typecheck|up|migrate|web|worker|css` runs the same targets from the Makefile's own lists. `PYTHONUTF8=1 uv run python -m shared.doctor` (from either subsystem) is a free preflight to run before anything paid.
+
+Tests that need a live DB or API keys are not included in `make test`. They skip unless `INTEGRATION_TESTS=1`; they write test rows to the database and the keyed ones are paid — run them directly after `make up`:
 
 ```bash
-cd oly-agent     && uv run pytest tests/test_feedback.py
-cd oly-ingestion && uv run pytest tests/test_structured_loader.py
-cd oly-ingestion && uv run pytest tests/test_vector_loader.py       # OPENAI_API_KEY
-cd oly-ingestion && uv run pytest tests/test_principle_extractor.py # the LLM provider's key
-cd oly-ingestion && uv run pytest tests/test_pipeline.py            # both keys, e2e
+cd oly-ingestion && INTEGRATION_TESTS=1 uv run pytest tests/test_structured_loader.py
+cd oly-ingestion && INTEGRATION_TESTS=1 uv run pytest tests/test_vector_loader.py       # OPENAI_API_KEY
+cd oly-ingestion && INTEGRATION_TESTS=1 uv run pytest tests/test_principle_extractor.py # the LLM provider's key
+cd oly-ingestion && INTEGRATION_TESTS=1 uv run pytest tests/test_pipeline.py            # both keys, e2e
 # retrieval quality: oly-agent/eval/ (run_eval vs baseline.json) — docs/RETRIEVAL_EVAL.md
 ```
 
@@ -395,7 +396,7 @@ oly-program-generator/
 │   └── volume_tables.py             # Selectable comp-lift volume tables: Prilepin / Medvedev (PLAN-3d)
 │
 ├── oly-ingestion/                   # Ingestion pipeline (CLI only)
-│   ├── pyproject.toml · uv.lock · requirements.txt
+│   ├── pyproject.toml · uv.lock
 │   ├── .env.example                 # Template for the gitignored .env (keys, provider, model roles)
 │   ├── docker-compose.yml           # Postgres + PgBouncer + Redis
 │   ├── config.py                    # Shim re-exporting shared/config.py

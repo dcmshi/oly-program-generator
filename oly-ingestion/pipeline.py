@@ -31,9 +31,11 @@ from processors.section_processor import (  # noqa: F401 — CHUNK_TYPE_KEYWORDS
     mark_run_failed,
     run_quarantine_pass,
 )
+from processors.windows import overlapping_windows
 
 from shared import spend
 from shared.constants import INGEST_STALE_RUN_MINUTES as STALE_RUN_MINUTES
+from shared.constants import TEMPLATE_WINDOW_CHARS, TEMPLATE_WINDOW_OVERLAP_CHARS
 from shared.exercise_mapping import ACCESSORY_FAMILIES, infer_movement_family
 from shared.llm import (
     LLMRunStop,
@@ -220,8 +222,6 @@ TEXT:
 Respond ONLY with valid JSON, no other text."""
 
 
-_TEMPLATE_WINDOW_CHARS = 5000
-_TEMPLATE_WINDOW_OVERLAP = 500
 _TEMPLATE_MAX_EMPTY_WINDOWS = 2   # tolerate prose-only windows between week blocks
 
 # BUG-4: a `started` / `processing` run whose last heartbeat is older than
@@ -253,8 +253,8 @@ RESUME_CONFIG_DEFAULTS: dict = {
 # The counters a checkpoint carries, so a resumed run's totals cover the whole
 # file (BUG-53).
 RUN_COUNTER_KEYS: tuple[str, ...] = (
-    "prose_chunks", "prose_chunks_valid", "prose_chunks_quarantined", "chunks_loaded",
-    "chunks_skipped_dedup", "principles", "programs", "exercises", "tables_parsed",
+    "prose_chunks", "prose_chunks_valid", "chunks_loaded", "chunks_skipped_dedup",
+    "principles", "programs", "exercises", "tables_parsed",
 )
 
 
@@ -337,7 +337,7 @@ def parse_program_template_text(client, model: str, max_tokens: int, content: st
                                 on_message=None, errors: list | None = None) -> dict:
     """Parse one program-template section into `{duration_weeks, …, weeks: [...]}`.
 
-    Sections over `_TEMPLATE_WINDOW_CHARS` are read in overlapping windows: the
+    Sections over `TEMPLATE_WINDOW_CHARS` are read in overlapping windows: the
     first with `_PROGRAM_PARSE_PROMPT` (metadata + first weeks), the rest with
     `_PROGRAM_CONTINUATION_PROMPT` (weeks after the last one seen). The ingest
     path and `template_model_compare.py` (ING-EVAL-1) both call this, so the
@@ -377,10 +377,12 @@ def parse_program_template_text(client, model: str, max_tokens: int, content: st
             raise TemplateParseError(f"Program template {what} failed for '{label}': {e}") from e
         errors.append(f"{what}: {e}")
 
+    windows = overlapping_windows(content, TEMPLATE_WINDOW_CHARS, TEMPLATE_WINDOW_OVERLAP_CHARS)
+
     # --- First chunk: full parse for metadata + initial weeks ---
     parsed = {}
     try:
-        parsed = _llm_call(_PROGRAM_PARSE_PROMPT.format(text=content[:_TEMPLATE_WINDOW_CHARS]),
+        parsed = _llm_call(_PROGRAM_PARSE_PROMPT.format(text=windows[0]),
                            PROGRAM_TEMPLATE_SCHEMA)
     except Exception as e:
         _failed("parsing", e)
@@ -397,7 +399,7 @@ def parse_program_template_text(client, model: str, max_tokens: int, content: st
     # Run even when the first window parsed to {} — a section can open with
     # 5k of prose before the week blocks; gating on parsed["weeks"] dropped
     # every later week in that case (ING-L4). _TEMPLATE_MAX_EMPTY_WINDOWS bounds the scan.
-    if len(content) > _TEMPLATE_WINDOW_CHARS:
+    if len(windows) > 1:
         parsed.setdefault("weeks", [])
         # is-not-None: a null week_number here hit max({1, None}) below —
         # TypeError outside the try, whole template lost (audit3-L2)
@@ -405,12 +407,9 @@ def parse_program_template_text(client, model: str, max_tokens: int, content: st
             w["week_number"] for w in parsed["weeks"]
             if isinstance(w, dict) and w.get("week_number") is not None
         }
-        step = _TEMPLATE_WINDOW_CHARS - _TEMPLATE_WINDOW_OVERLAP
-        offset = step
         empty_streak = 0
-        while offset < len(content):
+        for chunk in windows[1:]:
             last_week = max(seen_weeks, default=0)
-            chunk = content[offset : offset + _TEMPLATE_WINDOW_CHARS]
             try:
                 # The window before this one may have ended inside `last_week`,
                 # so ask from the week before it and merge that week's missing
@@ -442,7 +441,6 @@ def parse_program_template_text(client, model: str, max_tokens: int, content: st
                 empty_streak += 1
                 if empty_streak >= _TEMPLATE_MAX_EMPTY_WINDOWS:
                     break
-            offset += step
     return parsed
 
 
@@ -538,7 +536,6 @@ class IngestionPipeline:
             "source_id": source_id,
             "prose_chunks": 0,
             "prose_chunks_valid": 0,
-            "prose_chunks_quarantined": 0,
             "chunks_loaded": 0,
             "chunks_skipped_dedup": 0,
             "principles": 0,

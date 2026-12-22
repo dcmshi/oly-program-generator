@@ -14,13 +14,11 @@ import sys
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
-if str(_HERE.parent) not in sys.path:
-    sys.path.insert(0, str(_HERE.parent))
 
-from coach_rubric import COACH_RUBRIC_KEYS  # noqa: E402
+from coach_rubric import COACH_RUBRIC_KEYS
 
-from shared.config import Settings  # noqa: E402
-from shared.db import fetch_all, get_connection  # noqa: E402
+from shared.config import Settings
+from shared.db import fetch_all, get_connection
 
 
 def labels_json(rows: list[dict]) -> dict:

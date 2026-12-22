@@ -36,7 +36,6 @@ from shared.constants import (
     DEFAULT_SESSION_DURATION_MINUTES,
     MAX_ACCESSORY_SESSIONS_PER_WEEK,
     MAX_CONTEXT_CHUNKS,
-    MAX_FAULT_CHUNKS_IN_CONTEXT,
     MAX_PRINCIPLES_IN_PROMPT,
     MAX_RECENT_LOGS_IN_PROMPT,
     MAX_TEMPLATE_CHARS_IN_PROMPT,
@@ -49,6 +48,7 @@ from shared.constants import (
 )
 from shared.excerpt import focused_excerpt
 from shared.exercise_mapping import is_accessory
+from shared.prilepin import PRILEPIN_ZONES, get_prilepin_data
 
 logger = logging.getLogger(__name__)
 
@@ -614,23 +614,30 @@ def _session_template_section(session_template: SessionTemplate, session_rep_tar
     return "\n".join(lines)
 
 
-def _volume_table_section(week_target: WeekTarget, phase: str, prilepin_targets: dict[str, dict]) -> str:
+def _volume_table_section(week_target: WeekTarget, phase: str) -> str:
     """Prilepin's chart, or Medvedyev's zone distribution when the athlete
     chose that volume table (PLAN-3d)."""
     if getattr(week_target, "volume_table", "prilepin") == "medvedev":
         from shared.volume_tables import medvedev_distribution_lines
         return "## Volume Table (Medvedyev)\n" + "\n".join(medvedev_distribution_lines(phase))
-    return _prilepin_section(prilepin_targets)
+    return _prilepin_section(week_target)
 
 
-def _prilepin_section(prilepin_targets: dict[str, dict]) -> str:
-    prilepin_lines = [
-        f"  Zone {zone}%: optimal {data['optimal_total_reps']} reps/week "
-        f"(range {data['total_reps_range_low']}-{data['total_reps_range_high']}), "
-        f"{data['reps_per_set_low']}-{data['reps_per_set_high']} reps/set"
-        for zone, data in prilepin_targets.items()
-    ]
-    block = "\n".join(prilepin_lines) if prilepin_lines else "  (standard Prilepin guidelines apply)"
+def _prilepin_section(week_target: WeekTarget) -> str:
+    """The chart rows this week's floor–ceiling range touches (BUG-73). The
+    totals are per session, as `validate._check_prilepin_session_volume` reads
+    them; a set at exactly the ceiling falls in the heavier zone, so that zone
+    is listed too."""
+    lines = []
+    for zone in (str(z["zone"]) for z in PRILEPIN_ZONES):
+        low, high = (float(bound) for bound in zone.split("-"))
+        data = get_prilepin_data(zone)
+        if data is None or high <= week_target.intensity_floor or low > week_target.intensity_ceiling:
+            continue
+        lines.append(f"  Zone {zone}%: optimal {data['optimal_total_reps']} reps/session "
+                     f"(range {data['total_reps_range_low']}-{data['total_reps_range_high']}), "
+                     f"{data['reps_per_set_low']}-{data['reps_per_set_high']} reps/set")
+    block = "\n".join(lines) if lines else "  (standard Prilepin guidelines apply)"
     return f"## Prilepin's Chart Reference\n{block}"
 
 
@@ -673,34 +680,10 @@ def _principles_section(active_principles: list[dict]) -> str:
     return "## Active Principles\n" + "\n".join(principle_lines)
 
 
-def _select_context_chunks(athlete_context: AthleteContext, retrieval_context: RetrievalContext,
-                           context_chunks: list[dict] | None) -> list[dict]:
-    """Per-session context (RAG-H4): the orchestrator passes the chunks composed
-    for THIS session (retrieve.retrieve_session_context — its own query, fault
-    chunks round-robined, per-source cap). Without it, fall back to the old
-    program-level composition: ≤2 fault chunks, then rationale, cap 4."""
-    if context_chunks is not None:
-        return list(context_chunks)[:MAX_CONTEXT_CHUNKS]
-    selected: list[dict] = []
-    seen_ctx_ids: set[int] = set()
-    if athlete_context.technical_faults:
-        for c in retrieval_context.fault_correction_chunks[:MAX_FAULT_CHUNKS_IN_CONTEXT]:
-            if c.get("id") not in seen_ctx_ids:
-                seen_ctx_ids.add(c["id"])
-                selected.append(c)
-    for c in retrieval_context.programming_rationale:
-        if c.get("id") not in seen_ctx_ids:
-            seen_ctx_ids.add(c["id"])
-            selected.append(c)
-        if len(selected) >= MAX_CONTEXT_CHUNKS:
-            break
-    return selected
-
-
 def _programming_context_section(chunks: list[dict]) -> str:
     """Labelled [C1]…[Cn] so the model can cite what it used. A chunk longer
     than SNIPPET_MAX_CHARS is shown as a query-focused excerpt (AUD-2): the
-    part that matches the query that retrieved it — a fault / limiter chunk's
+    part that matches the query that retrieved it — a fault / population chunk's
     own query, else the session query — not just its first 1,500 chars."""
     chunk_lines = []
     for i, c in enumerate(chunks, 1):
@@ -819,6 +802,10 @@ def build_session_prompt(
     condition (phase, level, movement family, weeks out, …) holds for this
     week and this day. Falls back to the program-level candidate list.
 
+    context_chunks are the chunks composed for THIS session
+    (`retrieve.retrieve_session_context`, RAG-H4), shown in order; without
+    them the context section says none were retrieved.
+
     effective_maxes (projected targets in realization) replaces the recorded
     maxes when given.
     """
@@ -853,11 +840,10 @@ def build_session_prompt(
                            _deload_rule(week_target, prefs["deload_style"])),
         _session_template_section(session_template, session_rep_target, bool(week_target.is_deload)),
         block_section,
-        _volume_table_section(week_target, phase, retrieval_context.prilepin_targets),
+        _volume_table_section(week_target, phase),
         _already_prescribed_section(already_prescribed, week_target, cumulative_comp_reps),
         _principles_section(active_principles),
-        _programming_context_section(
-            _select_context_chunks(athlete_context, retrieval_context, context_chunks)),
+        _programming_context_section(list(context_chunks or [])[:MAX_CONTEXT_CHUNKS]),
         _templates_section(retrieval_context.template_references, week_number),
         _session_note_section(session_note),
         _INSTRUCTIONS_SECTION,

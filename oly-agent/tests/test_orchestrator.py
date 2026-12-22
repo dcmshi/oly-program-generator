@@ -115,11 +115,9 @@ def _retrieval_context():
     return RetrievalContext(
         fault_exercises={},
         template_references=[],
-        programming_rationale=[],
         fault_correction_chunks=[],
         available_substitutions={},
         active_principles=[],
-        prilepin_targets={},
         available_exercises=[{"name": "Snatch", "id": 1}],
     )
 
@@ -140,6 +138,7 @@ def _generation_result(exercises=None):
         status="success",
         error_message=None,
         attempt_number=1,
+        cost_usd=0.01,
     )
 
 
@@ -167,7 +166,6 @@ _PATCHES = {
     "validate":                     "orchestrator.validate_session",
     "explain":                      "orchestrator.explain",
     "create_llm_client":            "orchestrator.create_llm_client",
-    "estimate_cost":                "orchestrator.estimate_cost",
     "resolve_exercise_ids":         "orchestrator.resolve_exercise_ids",
     "resolve_weights":              "orchestrator.resolve_weights",
     "attach_source_chunk_ids":      "orchestrator.attach_source_chunk_ids",
@@ -202,7 +200,6 @@ def _full_mock_stack(stack: ExitStack, overrides: dict | None = None) -> dict:
         # explain returns (rationale, input_tokens, output_tokens, cost_usd) — AGT-L7
         "explain": ("# Program rationale\nTest rationale text.", 100, 50, 0.001),
         "create_llm_client": MagicMock(),
-        "estimate_cost": 0.01,
         "resolve_exercise_ids": lambda exs, lu: exs,
         "resolve_weights": lambda exs, mx: exs,
         "attach_source_chunk_ids": lambda exs, ctx: exs,
@@ -306,11 +303,11 @@ def test_cost_limit_exceeded_returns_program_id():
     """When cost exceeds the limit mid-program, pipeline aborts but returns program_id.
 
     The guard checks cumulative_cost > limit *before* each session.
-    With limit=0.0 and one session costing 0.01, the first session runs
-    (0.0 > 0.0 is False) but a second session would be blocked.
+    With limit=0.005 and one session costing 0.01, the first session runs
+    but a second session would be blocked.
     """
     settings = _settings()
-    settings.cost_limit_per_program = 0.0  # first session runs, subsequent ones blocked
+    settings.cost_limit_per_program = 0.005  # first session runs, subsequent ones blocked
 
     # 2-session plan so the second session hits the limit
     two_session_plan = ProgramPlan(
@@ -365,8 +362,9 @@ def test_cost_limit_usd_zero_is_honored():
         })
         result = run(1, _settings())  # global limit is 1.00
     assert result is not None
-    # With limit 0 honored, session 2 is blocked; without the fix both would run.
-    assert mocks["generate"].call_count == 1
+    # 0 = no spend: not even the first session (BUG-33 — `0 > 0` let one through)
+    mocks["generate"].assert_not_called()
+    mocks["explain"].assert_not_called()
 
 
 def test_cost_limit_abort_writes_rationale():
@@ -519,7 +517,7 @@ def test_max_test_day_none_for_all_deload_realization():
 def test_explain_skipped_when_cost_limit_reached():
     """Generation landing at the limit must not still fire the explain call."""
     settings = _settings()
-    settings.cost_limit_per_program = 0.0  # first session runs, then over limit
+    settings.cost_limit_per_program = 0.005  # first session runs, then over limit
 
     with ExitStack() as stack:
         mocks = _full_mock_stack(stack)
@@ -678,7 +676,7 @@ def test_session_context_retrieved_per_session_with_shared_cache():
     prompt_calls = mocks["build_session_prompt"].call_args_list
     assert all(c.kwargs["context_chunks"] == fake_chunks for c in prompt_calls)
     attach_calls = mocks["attach_source_chunk_ids"].call_args_list
-    assert all(c.args[1]["programming_rationale"] == fake_chunks for c in attach_calls)
+    assert all(c.args[1] == {"context_chunks": fake_chunks} for c in attach_calls)
 
 
 # ── RAG-M5: orchestrator passes the labelled retrieval set + context_chunks ───
@@ -930,6 +928,44 @@ def test_abort_reason_names_the_earliest_stop_point():
     assert "$1.00 reached (spent $1.2500). 5 of 8 sessions" in reason
     deadline = _abort_reason([_WeekOutcome(2, abort=("deadline", 2, 1))], 2, 8, 1.0, 0.1)
     assert deadline.startswith("# Generation Aborted — Time Limit\nStopped before W2D1")
+
+
+def test_abort_reason_counts_weeks_that_stopped_on_the_shared_flag():
+    """BUG-38: week 3 hit the limit; week 2 stopped on the flag at an earlier
+    slot. The reason is week 3's, the stop point week 2's."""
+    from orchestrator import _abort_reason, _generate_week, _WeekOutcome
+    g = _generation_run()
+    g.spend.stop()
+    stopped = _generate_week(g, _week_target(2), MagicMock(), 2, BlockAnchor(), prefetched={1: [], 2: []}, save=False)
+    assert stopped.abort == ("stopped", 2, 1)
+    reason = _abort_reason([_WeekOutcome(1), stopped, _WeekOutcome(3, abort=("cost", 3, 2))], 3, 6, 1.0, 1.2)
+    assert reason.startswith("# Generation Aborted — Cost Limit\nStopped before W2D1")
+    assert _abort_reason([stopped], 2, 6, 1.0, 0.1) is None       # a flag alone is no reason
+
+
+def test_the_spend_guard_uses_the_session_cost_as_logged():
+    """BUG-75: the guard re-priced the summed tokens without the service tier."""
+    g = _generation_run()
+    from orchestrator import _generate_week
+    with patch("orchestrator.generate_session_with_retries",
+               return_value=GenerationResult(**{**_generation_result().__dict__, "cost_usd": 0.123})), \
+         patch("orchestrator.build_session_prompt", return_value="p"), \
+         patch("orchestrator.validate_session", return_value=_validation_result()):
+        _generate_week(g, _week_target(1), MagicMock(), 1, BlockAnchor(), prefetched={1: []}, save=False)
+    assert g.spend.spent == 0.123
+
+
+def test_default_week_concurrency_runs_every_later_week_of_the_longest_block_at_once():
+    """PERF-2: the pool is weeks − 1, bounded by the constant."""
+    from shared.constants import BLOCK_WEEKS_MAX_BY_LEVEL, GENERATION_WEEK_CONCURRENCY
+    weeks = max(BLOCK_WEEKS_MAX_BY_LEVEL.values())
+    assert weeks - 1 <= GENERATION_WEEK_CONCURRENCY
+    with ExitStack() as stack:
+        mocks = _full_mock_stack(stack, overrides={"plan": _multi_week_plan(weeks, 1)})
+        barrier = threading.Barrier(weeks - 1, timeout=10)      # breaks unless they all overlap
+        mocks["generate"].side_effect = _gen_side_effect(barrier_weeks=range(2, weeks + 1), barrier=barrier)
+        assert run(1, _settings()) == 42
+    assert mocks["generate"].call_count == weeks
 
 
 def test_prefix_rationale_warnings_puts_the_failed_warning_first():

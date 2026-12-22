@@ -105,3 +105,93 @@ def test_round_rolls_back_a_candidate_that_adds_an_error():
 def test_round_with_an_empty_candidate_changes_nothing():
     current, repaired, conn, execute, insert, _ = _repair([], [])
     assert repaired == set() and not insert.called
+
+
+def _repair_two(run_weeks, reports, stored):
+    """The round over two empty slots, W1D1 and W1D2; `run_weeks(rg)` stands in for
+    generation and `stored` is what `_load_saved_sessions` reads at that moment."""
+    import orchestrator as o
+    report = {"findings": [_err("slots", 1, 2), _err("slots", 1, 1)]}     # unordered on purpose
+    g = _g()
+    g.program_plan.session_templates.insert(0, SimpleNamespace(day_number=1, label="Snatch day",
+                                                               primary_movement="snatch"))
+    conn = MagicMock()
+
+    def fetch(conn_, sql, params=None):
+        return [{"id": 400}] if "MAX(id)" in sql else []
+
+    def insert(conn_, program_id, w, d, **kw):
+        stored[(w, d)] = {"exercises": kw["exercises"]}
+        return 1, []
+
+    def rollback():
+        stored.clear()
+        stored.update(committed)
+    committed = dict(stored)
+    conn.commit.side_effect = lambda: (committed.clear(), committed.update(stored))
+    conn.rollback.side_effect = rollback
+    with patch.object(o, "AUDIT_REPAIR_ENABLED", True), \
+         patch.object(o, "session_plans_from_plan", return_value=[_plan(1, 1, 10), _plan(1, 2, 10)]), \
+         patch.object(o, "load_program_sessions", return_value=[]), \
+         patch.object(o, "fetch_all", side_effect=fetch), \
+         patch.object(o, "_load_saved_sessions", side_effect=lambda *_: (dict(stored), None, [])), \
+         patch.object(o, "_schedule_weeks", return_value=[(SimpleNamespace(week_number=1), 2)]), \
+         patch.object(o, "_run_weeks", side_effect=lambda rg, *_: run_weeks(rg)), \
+         patch.object(o.program_store, "insert_session", side_effect=insert), \
+         patch.object(o, "_audit_report", side_effect=reports), \
+         patch.object(o, "execute") as execute:
+        current, repaired = o._repair_from_audit(g, conn, report)
+    superseded = [c.args[2] for c in execute.call_args_list if "_superseded" in c.args[1]]
+    return current, repaired, superseded
+
+
+def _outcomes_for(slot):
+    return [SimpleNamespace(sessions=[{"week": slot[0], "day": slot[1], "session_id": None,
+                                       "exercises": [_snatch(5)]}])]
+
+
+def test_each_repair_is_generated_against_what_is_stored():
+    """BUG-34: D2 was generated beside the new D1 and kept after D1 was rejected."""
+    seen = []
+
+    def run_weeks(rg):
+        (slot,) = rg.generate_only
+        seen.append((slot, sorted(rg.saved_sessions), list(rg.session_notes)))
+        return _outcomes_for(slot)
+    worse = {"findings": [_err("slots", 1, 2), _err("intensity", 1, 1, exercise="Snatch")]}
+    better = {"findings": [_err("slots", 1, 1)]}
+    current, repaired, _ = _repair_two(run_weeks, [worse, better], {})
+    assert seen == [((1, 1), [], [(1, 1)]), ((1, 2), [], [(1, 2)])]       # the rejected D1 is not shown to D2
+    assert repaired == {(1, 2)} and current == better
+
+    seen.clear()
+    _, repaired, _ = _repair_two(run_weeks, [{"findings": [_err("slots", 1, 2)]}, {"findings": []}], {})
+    assert seen[1] == ((1, 2), [(1, 1)], [(1, 2)]) and repaired == {(1, 1), (1, 2)}     # the kept D1 is
+
+
+def test_repair_stops_paying_once_no_error_is_left():
+    calls = []
+
+    def run_weeks(rg):
+        calls.append(rg.generate_only)
+        return _outcomes_for(next(iter(rg.generate_only)))
+    current, repaired, _ = _repair_two(run_weeks, [{"findings": []}], {})
+    assert calls == [{(1, 1)}] and repaired == {(1, 1)} and current == {"findings": []}
+
+
+def test_an_interrupted_repair_supersedes_its_attempts_and_keeps_the_accepted_one():
+    """BUG-32: the attempts are logged as they run; when the round fails after
+    one, the slot still holds the old session, so they must not read as final."""
+    from shared.llm import LLMRunStop
+
+    for error in (RuntimeError("db"), LLMRunStop("no credit")):
+        def run_weeks(rg, error=error):
+            (slot,) = rg.generate_only
+            if slot == (1, 2):
+                raise error
+            return _outcomes_for(slot)
+        left = {"findings": [_err("slots", 1, 2)]}
+        current, repaired, superseded = _repair_two(run_weeks, [left], {})
+        assert repaired == {(1, 1)} and current == left                   # committed: the caller must know
+        assert superseded[-1][:4] == (50, 1, 2, 400)
+        assert superseded[0] == (50, 1, 1, 0, 400) and len(superseded) == 2

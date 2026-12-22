@@ -35,7 +35,6 @@ from shared.constants import (
 )
 from shared.db import fetch_all
 from shared.exercise_mapping import is_competition_lift, is_warmup_set, needs_blocks
-from shared.prilepin import get_prilepin_data, get_prilepin_zone
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +92,12 @@ def build_fault_query(fault: str, level: str) -> str:
 
 
 def build_limiter_query(limiter: str, level: str) -> str:
-    """The retrieval query for one strength limiter (`squat_limited` → `squat`)."""
+    """The retrieval query for one strength limiter (`squat_limited` → `squat`).
+
+    Eval-only since BUG-72: production no longer runs this search (its chunks
+    never reached a prompt; `build_session_query` names the limiters instead).
+    Kept because the golden set's limiter family and the frozen baseline are
+    built on these queries (`eval/queries.py`)."""
     term = limiter.replace("_limited", "").replace("_", " ").strip()
     return f"{term} strength development for {level} athlete weightlifter"
 
@@ -643,22 +647,18 @@ def retrieve(
     template_references = completed_program_references(athlete_context, plan, conn)
 
     # ── Path C: Vector search ─────────────────────────────────
-    programming_rationale: list[dict] = []
     fault_correction_chunks: list[dict] = []
     population_chunks: list[dict] = []
 
     if vector_loader is not None:
-        seen_chunk_ids: set[int] = set()
         reranker = default_reranker(None, settings)   # None unless RERANK_ENABLED (AUD-3)
-
-        strength_limiters = athlete_context.athlete.get("strength_limiters") or []
 
         # Session-template queries no longer run here: retrieval for the
         # session prompt is per session (retrieve_session_context), keyed by
         # template + phase + intensity band. The old program-level pass queried
         # only session_templates[:2] and every prompt reused the same four
-        # snippets (RAG-H4). `programming_rationale` now carries the
-        # limiter-driven chunks only.
+        # snippets (RAG-H4). Nor do strength limiters: build_session_query
+        # names them, so every session search already covers them (BUG-72).
 
         # Fault correction — search ALL faults, not just the first two
         if athlete_context.technical_faults:
@@ -673,25 +673,6 @@ def retrieve(
         if populations:
             population_chunks = fetch_population_chunks(vector_loader, populations, top_k, reranker)
 
-        # Strength limiter searches — pull targeted programming content per limiter
-        for limiter in strength_limiters:
-            limiter_query = build_limiter_query(limiter, athlete_context.level)
-            try:
-                chunks = vector_loader.similarity_search(
-                    query=limiter_query,
-                    top_k=max(top_k, RERANK_TOP_N) if reranker is not None else top_k,
-                    # `methodology` dropped: the inference never assigns it (RAG-H2)
-                    preferred_chunk_types=SESSION_PREFERRED_TYPES,
-                    min_similarity=VECTOR_SEARCH_MIN_SIMILARITY,
-                    hybrid=HYBRID_SEARCH_ENABLED,
-                )
-                chunks = rerank_candidates(limiter_query, chunks, reranker, top_k=top_k)
-                for c in chunks:
-                    if c.get("id") not in seen_chunk_ids:
-                        seen_chunk_ids.add(c["id"])
-                        programming_rationale.append({**c, "retrieval_query": limiter_query})
-            except Exception as e:
-                logger.warning(f"Vector search failed for limiter '{limiter}': {e}")
     else:
         logger.info("No vector_loader provided — skipping similarity search")
 
@@ -736,23 +717,9 @@ def retrieve(
             orig = row["original_name"]
             available_substitutions.setdefault(orig, []).append(row)
 
-    # ── Prilepin targets for this intensity range ─────────────
-    prilepin_targets: dict[str, dict] = {}
-    if plan.weekly_targets:
-        # Use the first non-deload week as representative
-        working_weeks = [t for t in plan.weekly_targets if not t.is_deload]
-        ref = working_weeks[0] if working_weeks else plan.weekly_targets[0]
-        midpoint = (ref.intensity_floor + ref.intensity_ceiling) / 2
-        zone_key = get_prilepin_zone(midpoint)
-        if zone_key:
-            data = get_prilepin_data(zone_key)
-            if data:
-                prilepin_targets[zone_key] = data
-
     logger.info(
         f"Retrieved: {sum(len(v) for v in fault_exercises.values())} fault exercises, "
         f"{len(template_references)} completed-program refs, "
-        f"{len(programming_rationale)} rationale chunks, "
         f"{len(fault_correction_chunks)} fault chunks, "
         f"{len(population_chunks)} population chunks, "
         f"{len(available_exercises)} available exercises"
@@ -761,12 +728,10 @@ def retrieve(
     return RetrievalContext(
         fault_exercises=fault_exercises,
         template_references=template_references,
-        programming_rationale=programming_rationale,
         fault_correction_chunks=fault_correction_chunks,
         population_chunks=population_chunks,
         available_substitutions=available_substitutions,
         active_principles=plan.active_principles,
-        prilepin_targets=prilepin_targets,
         available_exercises=available_exercises,
         available_complexes=available_complexes,
     )

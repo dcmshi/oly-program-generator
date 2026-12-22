@@ -203,6 +203,8 @@ def main() -> None:
     ap.add_argument("--resume", action="store_true",
                     help="continue an aborted run: windows in <out>.partial.jsonl are not re-sent")
     args = ap.parse_args()
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
     from shared.checkpoint import Checkpoint
     checkpoint = Checkpoint(args.out, resume=args.resume, signature={"script": "principle_model_compare"})
     import ingest_web

@@ -33,7 +33,9 @@ EXERCISE_NAME_TO_INTENSITY_REF: dict[str, str] = {
 
 # Competition lift intensity_reference values — used for Prilepin volume counting,
 # intensity floor warnings, and competition-lifts-first principle checking.
-COMP_LIFT_REFS: frozenset[str] = frozenset({"snatch", "clean_and_jerk", "clean"})
+# `jerk` is one of them (BUG-31): without it a jerk loaded off the jerk max
+# escaped the ceiling, reps-per-set, Prilepin, volume and warm-up rules.
+COMP_LIFT_REFS: frozenset[str] = frozenset({"snatch", "clean_and_jerk", "clean", "jerk"})
 # References whose max is a clean max (a jerk max is not): with a snatch, they
 # make an athlete's maxes "recently tested" (assess.has_recent_tested_maxes).
 CLEAN_MAX_REFS: frozenset[str] = frozenset({"clean_and_jerk", "clean"})
@@ -71,13 +73,18 @@ def to_intensity_ref(name: str) -> str:
         ref = name.lower().replace(" ", "_").replace("&", "and")
     return ref
 
-# Name fragments that mark a derivative of a competition lift — pulls, deadlifts,
-# squats, presses, balances — which coaches routinely prescribe as a percentage
-# of the snatch / clean / C&J max (Clean Pull @ 90% of clean) without the row
-# being a competition lift.
-NON_COMP_LIFT_NAME_MARKERS: tuple[str, ...] = (
-    "pull", "deadlift", "extension", "squat", "press", "balance", "rdl", "row", "good morning",
-    "shrug", "carry",
+# Words that mark a derivative of a competition lift — pulls, deadlifts, squats,
+# presses, balances, the supramaximal jerk dips and recoveries — which coaches
+# routinely prescribe as a percentage of the snatch / clean / C&J / jerk max
+# (Clean Pull @ 90% of clean) without the row being a competition lift. They
+# match from a word start, so "Narrow Grip Snatch" holds no "row", and "Squat
+# Snatch / Clean / Jerk" is the full lift, not a squat (BUG-70). "Pause Jerk
+# (in dip)" is still a jerk.
+NON_COMP_LIFT_NAME_RE = re.compile(
+    r"\b(?:pull|deadlift|extension|press|balance|rdl|rows?\b|good morning|shrug|carry"
+    r"|squat(?!\s+(?:snatch|clean|jerk)\b(?!\s+grip))"
+    r"|jerk\s+(?:dip|drive|recover|support))",
+    re.I,
 )
 
 
@@ -161,17 +168,18 @@ def is_competition_lift(exercise_name, intensity_reference) -> bool:
     """
     if intensity_reference not in COMP_LIFT_REFS:
         return False
-    name = (exercise_name or "").lower()
-    return not any(marker in name for marker in NON_COMP_LIFT_NAME_MARKERS)
+    return not NON_COMP_LIFT_NAME_RE.search(exercise_name or "")
 
 
 def lift_family(intensity_reference) -> str | None:
-    """'snatch' or 'clean' for a competition-lift reference, else None. Warm-up
-    ordering is per family: a muscle snatch or power snatch at 45–60 % is a
-    valid warm-up for the snatch, a power clean for the clean & jerk."""
-    if intensity_reference == "snatch":
-        return "snatch"
-    if intensity_reference in ("clean", "clean_and_jerk", "jerk"):
+    """'snatch', 'clean' or 'jerk' for a competition-lift reference, else None.
+    Warm-up ordering is per family: a muscle snatch or power snatch at 45–60 %
+    is a valid warm-up for the snatch, a power clean for the clean & jerk. Work
+    off the jerk max is its own family: a jerk's warm-ups rightly come after
+    the session's working cleans (BUG-31)."""
+    if intensity_reference in ("snatch", "jerk"):
+        return intensity_reference
+    if intensity_reference in ("clean", "clean_and_jerk"):
         return "clean"
     return None
 

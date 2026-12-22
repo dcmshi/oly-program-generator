@@ -10,6 +10,7 @@ answered by a fake that routes on the SQL text.
 """
 
 import json
+import re
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -206,3 +207,56 @@ def test_compute_trend():
     assert _compute_trend([0.0, 0.0, 2.0, 2.0], invert=True) == "descending"
     assert _compute_trend([0.8, 0.8, 0.7, 0.7], threshold=0.07) == "descending"   # make-rate scale
     assert _compute_trend([0.8, 0.8, 0.79, 0.79], threshold=0.07) == "stable"
+
+
+# ── TEST-18 / BUG-74: the verdict and the next plan agree ────────────────────
+
+def _assert_verdict_matches_plan(prev_phase, summary, verdict):
+    """`plan` on the stored summary goes to the verdict's phase, and moves the
+    targets exactly when (and in the direction) the verdict says it will."""
+    from plan import _advance_phase, _apply_outcome_adjustments
+    from schemas import OutcomeSummary
+
+    where = (prev_phase, summary)
+    next_phase, _ = _advance_phase(prev_phase, OutcomeSummary.model_validate(summary), None)
+    assert verdict["next_phase"] == next_phase, where
+
+    target = {"week_number": 1, "volume_modifier": 1.0, "intensity_floor": 60.0, "intensity_ceiling": 80.0,
+              "is_deload": False}
+    got = _apply_outcome_adjustments([target], {"outcome_summary": summary})[0]
+    volume = sum(float(re.search(r"([+-]\d+)%", a).group(1)) for a in verdict["adjustments"] if a.startswith("Volume"))
+    ceiling = sum(float(re.search(r"([+-][\d.]+)%", a).group(1)) for a in verdict["adjustments"]
+                  if a.startswith("Intensity ceiling"))
+    # volume labels are whole percents, one rounding per label
+    assert abs((got["volume_modifier"] - 1.0) * 100 - volume) <= 1.5, where
+    assert abs((got["intensity_ceiling"] - 80.0) - ceiling) < 0.051, where
+
+
+def test_phase_verdict_mirrors_plan_over_a_grid():
+    for prev in (None, "general_prep", "accumulation", "intensification", "realization"):
+        for adherence in (0.0, 40.0, 69.9, 70.0, 70.1, 89.9, 90.0, 100.0):
+            for make in (None, 0.0, 0.5, 0.74, 0.75, 0.76, 0.84, 0.85, 1.0):
+                for rpe in (-1.0, 0.0, 1.0, 1.01, 1.5, 1.51, 3.0):
+                    summary = {"adherence_pct": adherence, "avg_make_rate": make, "avg_rpe_deviation": rpe}
+                    _assert_verdict_matches_plan(prev, summary, _compute_phase_verdict(prev, adherence, make, rpe))
+
+
+def test_stored_outcome_gives_plan_the_same_answer_at_the_threshold_edges():
+    """BUG-74: the verdict read the raw values, plan the rounded stored ones."""
+    for prescribed, completed, makes, deviations, advanced in (
+        (2500, 1749, [0.9], [0.2], True),                    # 69.96 % adherence → 70.0
+        (2500, 1748, [0.9], [0.2], False),                   # 69.92 % → 69.9
+        (10, 10, [0.746, 0.746], [0.2], True),               # make rate → 0.75
+        (10, 10, [0.744, 0.744], [0.2], False),
+        (10, 10, [0.9], [1.504, 1.504], True),               # RPE deviation → 1.50, not above it
+        (10, 10, [0.9], [1.506, 1.506], False),
+    ):
+        with _fake_db(prescribed=prescribed, completed=completed,
+                      make_rows=[{"make_rate": m, "intensity_reference": "snatch"} for m in makes],
+                      rpe_rows=[{"deviation": d} for d in deviations]):
+            out = compute_outcome(7, 1, MagicMock())
+        with patch.object(feedback, "execute") as execute:
+            save_outcome(out, MagicMock())
+        stored = json.loads(execute.call_args.args[2][0])
+        assert out.phase_verdict["advanced"] is advanced, stored
+        _assert_verdict_matches_plan("accumulation", stored, out.phase_verdict)

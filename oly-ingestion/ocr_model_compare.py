@@ -232,6 +232,8 @@ def main() -> None:
     ap.add_argument("--split-spreads", action="store_true",
                     help="send two-page spreads as left / right halves, as an ingest does (OCR-ROLE 2b)")
     args = ap.parse_args()
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
     from shared.checkpoint import Checkpoint
     signature = {"script": "ocr_model_compare", **({"split_spreads": True} if args.split_spreads else {})}
     checkpoint = Checkpoint(args.out, resume=args.resume, signature=signature)

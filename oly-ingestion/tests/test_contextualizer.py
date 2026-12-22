@@ -7,6 +7,7 @@ and the context_prefix column on insert.
 Run: PYTHONUTF8=1 uv run pytest tests/test_contextualizer.py -q
 """
 
+import hashlib
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -108,8 +109,7 @@ def test_insert_writes_context_prefix_column():
     vl.batch_size = 50
     vl.last_skipped_count = 0
     cur = MagicMock()
-    cur.fetchall.return_value = []
-    cur.fetchone.return_value = (1,)
+    cur.fetchall.side_effect = [[], [(1, hashlib.sha256(b"body").hexdigest())]]   # known hashes, then the new id
     vl.conn = MagicMock()
     vl.conn.cursor.return_value = cur
     vl._embed_batch = lambda texts: [[0.0] * 2 for _ in texts]

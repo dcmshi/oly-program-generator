@@ -47,14 +47,14 @@ import argparse
 import json
 import logging
 import re
-import sys
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent))
+from paths import LOGS_DIR, OCR_CACHE_DIR, OCR_CACHE_DIRNAME, SOURCES_DIR, ocr_cache_path
 
-from shared.constants import SCAN_TEXT_MIN_CHARS_PER_PAGE  # noqa: E402 — after the sys.path setup
+from shared.constants import SCAN_TEXT_MIN_CHARS_PER_PAGE
+from shared.jsonio import JsonlAppender, read_json, write_json_atomic
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -301,12 +301,11 @@ def file_text(path: Path) -> str:
             text = "\n\n".join(page.get_text() for page in doc)
             n_pages = doc.page_count
         if len(text.strip()) < SCAN_TEXT_MIN_CHARS_PER_PAGE * max(1, n_pages):   # a scan — use the OCR cache
-            from extractors.ocr_cache import CACHE_DIRNAME, file_sha256
-            cache = path.parent / CACHE_DIRNAME / f"{file_sha256(path)}.json"
+            cache = ocr_cache_path(path, path.parent / OCR_CACHE_DIRNAME)
             if not cache.exists():
-                cache = Path(__file__).parent / "sources" / CACHE_DIRNAME / f"{file_sha256(path)}.json"
+                cache = OCR_CACHE_DIR / cache.name
             if cache.exists():
-                pages = json.loads(cache.read_text(encoding="utf-8")).get("pages", {})
+                pages = read_json(cache).get("pages", {})
                 text += "\n\n" + "\n\n".join(pages[k] for k in sorted(pages, key=int))
         return text
     return ""
@@ -368,7 +367,7 @@ def add_web_texts(cur, texts: dict[int, str], source_ids: set[int], cache_path: 
     failure — timeout, 5xx, a host marked down for this run, an exception — is
     not cached, so the next run tries again (BUG-21: it used to be cached as
     None forever, leaving that source unverifiable)."""
-    cache = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
+    cache = read_json(cache_path, default={})
     cur.execute("SELECT id, url FROM sources WHERE id = ANY(%s) AND url IS NOT NULL", (sorted(source_ids),))
     got = 0
     for sid, url in cur.fetchall():
@@ -383,8 +382,7 @@ def add_web_texts(cur, texts: dict[int, str], source_ids: set[int], cache_path: 
                 logger.warning(f"Transient fetch failure for source {sid} ({url}) — not cached, retried next run")
                 continue
             cache[key] = text
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(json.dumps(cache), encoding="utf-8")
+            write_json_atomic(cache_path, cache)
         if cache[key]:
             texts[sid] = texts.get(sid, "") + "\n\n" + cache[key]
             got += 1
@@ -444,7 +442,7 @@ def apply_changes(cur, changes: list[dict]) -> None:
                     (json.dumps(ch["after"]), ch["id"]))
 
 
-INGEST_BACKUP = Path(__file__).parent / "logs" / "prin_audit_ingest_backup.jsonl"
+INGEST_BACKUP = LOGS_DIR / "prin_audit_ingest_backup.jsonl"
 
 
 def audit_source(source_id: int, settings, document_text: str = "", *, apply: bool = True,
@@ -469,10 +467,9 @@ def audit_source(source_id: int, settings, document_text: str = "", *, apply: bo
         for line in lines:
             logger.info(f"Principle audit: unsupported number —{line[1:]}")
         if apply and changes:
-            backup_path.parent.mkdir(parents=True, exist_ok=True)
-            with backup_path.open("a", encoding="utf-8") as f:
-                for ch in changes:
-                    f.write(json.dumps({"source_id": source_id, **ch}) + "\n")
+            backup = JsonlAppender(backup_path)
+            for ch in changes:
+                backup.append({"source_id": source_id, **ch})
             apply_changes(cur, changes)
             conn.commit()
         return {"claims": claims, "unsupported": unsupported, "rows_changed": len(changes) if apply else 0}
@@ -495,8 +492,8 @@ def run_audit_pass(source_id: int, settings, document_text: str = "") -> dict | 
 
 def source_files() -> list[Path]:
     """Every book / paper file under sources/ (PDF, EPUB, TXT; not the OCR cache)."""
-    root = Path(__file__).parent / "sources"
-    return [p for p in root.rglob("*") if p.suffix in (".pdf", ".epub", ".txt") and ".ocr_cache" not in p.parts]
+    return [p for p in SOURCES_DIR.rglob("*")
+            if p.suffix in (".pdf", ".epub", ".txt") and OCR_CACHE_DIRNAME not in p.parts]
 
 
 def main() -> None:
@@ -546,8 +543,7 @@ def main() -> None:
     print(f"\nrecommendation rows that --apply would change: {len(changes)}")
 
     if args.apply and changes:
-        args.backup.parent.mkdir(parents=True, exist_ok=True)
-        args.backup.write_text(json.dumps(changes, indent=1), encoding="utf-8")
+        write_json_atomic(args.backup, changes, indent=1)
         apply_changes(cur, changes)
         conn.commit()
         print(f"applied; backup of the previous values in {args.backup}")

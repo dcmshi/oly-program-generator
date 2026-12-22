@@ -15,9 +15,14 @@ from demographics import age_band, age_from_dob
 from models import AthleteContext
 from weight_resolver import build_maxes_dict
 
-from shared.constants import COLD_START_MAX_RECENCY_DAYS, MAX_PREVIOUS_PROGRAM_EXERCISES, MAX_PREVIOUS_PROGRAM_TOP_SETS
+from shared.constants import (
+    COLD_START_MAX_RECENCY_DAYS,
+    MAX_PREVIOUS_PROGRAM_EXERCISES,
+    MAX_PREVIOUS_PROGRAM_TOP_SETS,
+    SQUAT_MAX_REFS,
+)
 from shared.db import fetch_all, fetch_one
-from shared.exercise_mapping import CLEAN_MAX_REFS, to_intensity_ref
+from shared.exercise_mapping import CLEAN_MAX_REFS, COMP_LIFT_REFS, to_intensity_ref
 from shared.formulas import round_kg
 from shared.timeutil import today_in_tz
 
@@ -266,12 +271,12 @@ def summarize_program_structure(conn, program_id: int) -> dict:
         WHERE ps.program_id = %s
           AND ps.week_number = (SELECT max(week_number) FROM program_sessions WHERE program_id = %s)
           AND se.intensity_pct IS NOT NULL
-          AND se.intensity_reference IN ('snatch', 'clean', 'clean_and_jerk', 'back_squat', 'front_squat')
+          AND se.intensity_reference = ANY(%s)
         GROUP BY se.exercise_name, se.intensity_reference
         ORDER BY max(se.intensity_pct) DESC, se.exercise_name
         LIMIT %s
         """,
-        (program_id, program_id, MAX_PREVIOUS_PROGRAM_TOP_SETS),
+        (program_id, program_id, sorted(COMP_LIFT_REFS) + list(SQUAT_MAX_REFS), MAX_PREVIOUS_PROGRAM_TOP_SETS),
     )
     return {
         "cycles": [

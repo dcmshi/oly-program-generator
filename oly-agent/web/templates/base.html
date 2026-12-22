@@ -11,8 +11,14 @@
 </head>
 <body class="text-ink min-h-screen">
 
-  <!-- Nav -->
-  <nav class="bg-navy text-white shadow">
+  <a href="#main" class="sr-only focus:not-sr-only focus:absolute focus:left-3 focus:top-3 focus:z-50 focus:rounded-lg focus:bg-paper focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-ink print:hidden">Skip to content</a>
+
+  <!-- Nav. UX-20: the section being viewed is marked; `request.url` is absent
+       only when the template is rendered outside a request. -->
+  {% set path = request.url.path if request.url else '' %}
+  {% set nav_items = [('/', 'Dashboard'), ('/program', 'Programs'), ('/generate', 'Generate'), ('/coach', 'Coach')]
+                     + ([('/admin/jobs', 'Jobs')] if request.session.get('is_admin') else []) %}
+  <nav aria-label="Main" class="bg-navy text-white shadow">
     <div class="px-4 py-3 flex items-center gap-4">
       <a href="/" class="flex items-center gap-2 font-bold text-lg tracking-tight shrink-0">
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 84 28" fill="none" class="h-7 w-auto">
@@ -30,13 +36,11 @@
       </a>
       <!-- Desktop links -->
       <div class="hidden sm:flex items-center gap-5 ml-1">
-        <a href="/" class="text-navy-100 hover:text-white text-sm">Dashboard</a>
-        <a href="/program" class="text-navy-100 hover:text-white text-sm">Programs</a>
-        <a href="/generate" class="text-navy-100 hover:text-white text-sm">Generate</a>
-        <a href="/coach" class="text-navy-100 hover:text-white text-sm">Coach</a>
-        {% if request.session.get("is_admin") %}
-        <a href="/admin/jobs" class="text-navy-100 hover:text-white text-sm">Jobs</a>
-        {% endif %}
+        {% for href, label in nav_items %}
+        {% set active = path == href or (href != '/' and path.startswith(href ~ '/')) %}
+        <a href="{{ href }}"{% if active %} aria-current="page"{% endif %}
+           class="{{ 'text-white font-medium' if active else 'text-navy-100 hover:text-white' }} text-sm">{{ label }}</a>
+        {% endfor %}
       </div>
       <!-- Desktop right. Guarded on athlete_id, the session key AuthMiddleware
            actually checks: every page extending base is behind the guard today,
@@ -63,13 +67,11 @@
     </div>
     <!-- Mobile menu (hidden by default) -->
     <div id="nav-menu" class="hidden sm:hidden border-t border-navy-line px-4 py-2 space-y-0.5">
-      <a href="/" class="block py-2 text-navy-100 hover:text-white text-sm">Dashboard</a>
-      <a href="/program" class="block py-2 text-navy-100 hover:text-white text-sm">Programs</a>
-      <a href="/generate" class="block py-2 text-navy-100 hover:text-white text-sm">Generate</a>
-      <a href="/coach" class="block py-2 text-navy-100 hover:text-white text-sm">Coach</a>
-      {% if request.session.get("is_admin") %}
-      <a href="/admin/jobs" class="block py-2 text-navy-100 hover:text-white text-sm">Jobs</a>
-      {% endif %}
+      {% for href, label in nav_items %}
+      {% set active = path == href or (href != '/' and path.startswith(href ~ '/')) %}
+      <a href="{{ href }}"{% if active %} aria-current="page"{% endif %}
+         class="block py-2 {{ 'text-white font-medium' if active else 'text-navy-100 hover:text-white' }} text-sm">{{ label }}</a>
+      {% endfor %}
       {% if request.session.get("athlete_id") %}
       {% if request.session.get("athlete_name") %}
       <a href="/profile" class="block py-2 text-navy-200 hover:text-white text-sm">{{ request.session.get("athlete_name") }}</a>
@@ -113,7 +115,7 @@
   </script>
 
   <!-- Content -->
-  <main class="max-w-5xl mx-auto px-3 sm:px-4 py-6 sm:py-8">
+  <main id="main" tabindex="-1" class="focus:outline-none max-w-5xl mx-auto px-3 sm:px-4 py-6 sm:py-8">
     {% if request.session.get("acting_athlete_id") %}
     {# COACH-2: every page below works on the coached athlete until "Back to me" #}
     <div class="mb-5 flex flex-wrap items-center justify-between gap-3 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-sm text-amber-800 print:hidden">
@@ -132,10 +134,10 @@
        class="hidden fixed bottom-4 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-md
               bg-red-50 border border-red-200 rounded-xl shadow-lg px-4 py-3 print:hidden">
     <div class="flex items-start gap-2.5">
-      <span class="shrink-0 text-red-500 leading-5">⚠</span>
+      <span class="shrink-0 text-red-700 leading-5">⚠</span>
       <p id="htmx-error-message" class="flex-1 text-sm text-red-800"></p>
       <button type="button" id="htmx-error-dismiss" aria-label="Dismiss"
-              class="shrink-0 text-red-400 hover:text-red-700 text-xs leading-5 px-1">✕</button>
+              class="shrink-0 text-red-700 hover:text-red-700 text-xs leading-5 px-1">✕</button>
     </div>
   </div>
   <script>

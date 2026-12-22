@@ -43,26 +43,21 @@ import argparse
 import itertools
 import json
 import logging
-import sys
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Literal
 
 _HERE = Path(__file__).resolve().parent
-_AGENT = _HERE.parent
-for p in (str(_AGENT),):     # shared/ is installed (CLEAN-5)
-    if p not in sys.path:
-        sys.path.insert(0, p)
 
-from coach_rubric import COACH_RUBRIC  # noqa: E402
-from demographics import age_band, age_from_dob  # noqa: E402
-from explain import _exercise_label  # noqa: E402
-from pydantic import BaseModel, ConfigDict, Field, ValidationError  # noqa: E402
-from weight_resolver import cited_context_labels  # noqa: E402
+from coach_rubric import COACH_RUBRIC
+from demographics import age_band, age_from_dob
+from explain import _exercise_label
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from weight_resolver import cited_context_labels
 
-from shared import spend  # noqa: E402
-from shared.constants import (  # noqa: E402
+from shared import spend
+from shared.constants import (
     CITATION_JUDGE_BATCH,
     CITATION_JUDGE_MAX_TOKENS,
     EVAL_ATHLETE_ID,
@@ -70,9 +65,9 @@ from shared.constants import (  # noqa: E402
     PROGRAM_JUDGE_RATIONALE_MAX_CHARS,
     SNIPPET_MAX_CHARS,
 )
-from shared.excerpt import focused_excerpt  # noqa: E402
-from shared.exercise_mapping import is_warmup_set  # noqa: E402
-from shared.llm import (  # noqa: E402
+from shared.excerpt import focused_excerpt
+from shared.exercise_mapping import is_warmup_set
+from shared.llm import (
     create_message_with_retries,
     json_schema_kwargs,
     message_text,

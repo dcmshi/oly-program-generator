@@ -33,22 +33,18 @@ tuned on its misses.
 """
 
 import argparse
-import hashlib
 import json
 import logging
 import sys
 from collections import Counter
 from pathlib import Path
 
-_HERE = Path(__file__).resolve().parent
-_AGENT = _HERE.parent
-_REPO = _AGENT.parent
-for p in (str(_REPO), str(_AGENT), str(_REPO / "oly-ingestion")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+from shared.hashing import short_hash
 
-from eval.judge_agreement import weighted_kappa  # noqa: E402
-from eval.judge_v2 import (  # noqa: E402
+_HERE = Path(__file__).resolve().parent
+
+from eval.judge_agreement import weighted_kappa
+from eval.judge_v2 import (
     JUDGE_V2_PROMPT,
     JudgeCost,
     PassageJudgment,
@@ -146,6 +142,8 @@ def main(argv=None) -> int:
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--out", type=Path, default=OUT)
     args = ap.parse_args(argv)
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     for noisy in ("httpx", "httpx2", "anthropic"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
@@ -178,7 +176,7 @@ def main(argv=None) -> int:
     if missing:
         print(f"  {len(missing)} chunk(s) no longer in the corpus — their pairs are skipped")
 
-    prompt_hash = hashlib.sha256(JUDGE_V2_PROMPT.encode()).hexdigest()[:12]
+    prompt_hash = short_hash(JUDGE_V2_PROMPT)
     checkpoint = Checkpoint(args.out, resume=args.resume, signature={"model": model, "prompt": prompt_hash})
     client = create_llm_client(settings)
     cost = JudgeCost()

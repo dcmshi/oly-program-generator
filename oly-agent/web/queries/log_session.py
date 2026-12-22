@@ -3,10 +3,10 @@
 
 from datetime import date, timedelta
 
+from web.formparse import MAX_REASONABLE_FLOAT, parse_text
 from web.formparse import parse_float as _float  # noqa: F401 (WEB-L4)
 from web.formparse import parse_int as _int
-from web.formparse import parse_text
-from web.options import FIELD_BOUNDS, LOG_MAKE_RATE_PCT_RANGE, LOG_RPE_RANGE, MAX_KG
+from web.options import FIELD_BOUNDS, LOG_MAKE_RATE_PCT_RANGE, LOG_RPE_RANGE, MAX_KG, MAX_LOG_SETS
 
 from shared.constants import EXERCISE_NAME_MAX_CHARS, MAX_LOG_BACKFILL_DAYS
 
@@ -28,6 +28,17 @@ def _make_rate(v) -> float | None:
     """The form's 0–100 % as the 0–1 fraction the column stores."""
     pct = _bounded(v, LOG_MAKE_RATE_PCT_RANGE)
     return pct / 100.0 if pct is not None else None
+
+
+def _weight(v) -> float | None:
+    """A load in kg: None when blank, unparseable or negative (BUG-50). No
+    MAX_KG here — a leg press can pass it, and `maybe_promote_max` holds a
+    promoted max to it."""
+    return _bounded(v, (0.0, MAX_REASONABLE_FLOAT))
+
+
+def _sets(v) -> int | None:
+    return _int(v, lo=1, hi=MAX_LOG_SETS)
 
 
 def _bodyweight(v) -> float | None:
@@ -140,7 +151,7 @@ async def update_exercise_log(conn, tle_id: int, form: dict, log_id: int):
     """
     from web.async_db import async_execute, async_fetch_one
 
-    weight_kg = _float(form.get("weight_kg"))
+    weight_kg = _weight(form.get("weight_kg"))
     rpe = _rpe(form.get("rpe"))
     make_rate = _make_rate(form.get("make_rate"))
 
@@ -167,7 +178,7 @@ async def update_exercise_log(conn, tle_id: int, form: dict, log_id: int):
     rpe_deviation = round(rpe - prescribed_rpe, 1) if (rpe and prescribed_rpe) else None
 
     # NOT NULL columns — same defaults as create_exercise_log (WEB-M5)
-    sets_completed = _int(form.get("sets_completed")) or (len(reps_per_set) if reps_per_set else 1)
+    sets_completed = _sets(form.get("sets_completed")) or (len(reps_per_set) if reps_per_set else 1)
     if weight_kg is None:
         weight_kg = 0.0
 
@@ -354,9 +365,9 @@ async def create_exercise_log(conn, log_id: int, form: dict) -> int:
     # name the row instead of storing a blank one (WEB-L12).
     exercise_name = parse_text(form.get("exercise_name"), EXERCISE_NAME_MAX_CHARS,
                                default="Unnamed exercise")
-    weight_kg = _float(form.get("weight_kg"))
+    weight_kg = _weight(form.get("weight_kg"))
     rpe = _rpe(form.get("rpe"))
-    prescribed_weight = _float(form.get("prescribed_weight_kg"))
+    prescribed_weight = _weight(form.get("prescribed_weight_kg"))
     # a hidden field the client fills — bounded like rpe, or the deviation
     # overflows rpe_deviation NUMERIC(3,1)
     prescribed_rpe = _rpe(form.get("prescribed_rpe"))
@@ -371,7 +382,7 @@ async def create_exercise_log(conn, log_id: int, form: dict) -> int:
     # Both columns are NOT NULL — a blank Sets or Weight field (bodyweight
     # accessory) must default, not 500 on the constraint (WEB-M5). Weight 0 =
     # unloaded; sets default to the number of rep entries when present.
-    sets_completed = _int(form.get("sets_completed")) or (len(reps_per_set) if reps_per_set else 1)
+    sets_completed = _sets(form.get("sets_completed")) or (len(reps_per_set) if reps_per_set else 1)
     if weight_kg is None:
         weight_kg = 0.0
 

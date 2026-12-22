@@ -83,7 +83,11 @@ async def submit_session_log(
 ):
     from web.app import templates
     form = await request.form()
-    session = await _get_owned_session(conn, session_id, athlete_id)
+    session = await q.get_session_with_exercises(conn, session_id)
+    if not session or session["athlete_id"] != athlete_id:
+        logger.warning(f"Log submit: session {session_id} not found or not owned by athlete {athlete_id}")
+        raise HTTPException(status_code=404, detail="Session not found — if it was regenerated, open it again "
+                                                    "from the program page")
 
     # Clamp the log date against the ATHLETE's local today, not the server's —
     # otherwise an athlete east of the server gets valid dates re-dated (WEB-M2).
@@ -95,6 +99,14 @@ async def submit_session_log(
         await q.update_session_log(conn, log_id, text_fields(form), today=local_today)
         logger.info(f"Session {session_id} log updated (log_id={log_id})")
     else:
+        # BUG-42: the regenerate deletes this row when its paid call returns; a
+        # log saved meanwhile makes that delete fail and the result is lost.
+        from web import jobs
+        slot = await jobs.running_regeneration(athlete_id)
+        if slot == {"program_id": session["program_id"], "week": session["week_number"], "day": session["day_number"]}:
+            logger.info(f"Log of session {session_id} refused: it is being regenerated")
+            raise HTTPException(status_code=409, detail="This session is being regenerated — when it finishes, open "
+                                                        "the new version from the program page and log that")
         log_id = await q.create_session_log(conn, athlete_id, session_id, text_fields(form), today=local_today)
         logger.info(f"Session {session_id} logged for athlete {athlete_id} (log_id={log_id})")
 

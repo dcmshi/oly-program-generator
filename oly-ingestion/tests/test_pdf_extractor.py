@@ -679,3 +679,88 @@ def test_gate_views_come_from_the_cache_once_paid_for(tmp_path):
         ext._gate_view(None, cache, 5, 1)
         ext._gate_view(None, cache, 5, 1)
     assert ocr.call_count == 2                                                              # blank: not cached
+
+
+def _vision_doc(n_pages: int):
+    doc = MagicMock()
+    doc.__len__ = lambda self: n_pages
+    fz = MagicMock()
+    fz.open.return_value = doc
+    return patch.dict(sys.modules, {"fitz": fz})
+
+
+def test_a_failed_ocr_group_keeps_the_other_groups_in_flight(tmp_path):
+    """BUG-62: the first failed group raised out of the loop and the text of the
+    groups in flight beside it — paid for — was never cached."""
+    import threading
+
+    from extractors.ocr_cache import OcrCache
+
+    from shared.constants import OCR_CONCURRENCY
+    from shared.llm import FlexUnavailable
+
+    assert OCR_CONCURRENCY >= 2
+    n_groups = OCR_CONCURRENCY + 2                 # some groups are never sent once one has failed
+    for n, error in enumerate((RuntimeError("503"), FlexUnavailable("standard not approved"))):
+        pdf = tmp_path / f"scan{n}.pdf"
+        pdf.write_bytes(b"%PDF-1.4 fake" + bytes([n]))
+        ex = PDFExtractor(anthropic_client=MagicMock(), vision_model="m", split_spreads=False)
+        failed, sent = threading.Event(), []
+
+        def fake_ocr(d, start, end, dpi=150, view=0, images=None, *, failed=failed, sent=sent, error=error):
+            sent.append(start)
+            if start == 0:
+                failed.set()
+                raise error
+            failed.wait(5)                         # the others land after the failure
+            return [f"page {i + 1}" for i in range(start, end)]
+
+        with _vision_doc(5 * n_groups), patch("extractors.ocr_cache.CACHE_DIRNAME", "cache"), \
+             patch.object(ex, "_ocr_batch", side_effect=fake_ocr), pytest.raises(type(error)):
+            ex._extract_with_vision(pdf)
+        cache = OcrCache(pdf, "m", cache_dir=tmp_path / "cache")
+        done = [s for s in sent if s != 0]
+        assert len(done) >= OCR_CONCURRENCY - 1
+        assert all(cache.get(i) == f"page {i + 1}" for s in done for i in range(s, s + 5))
+        assert all(cache.get(i) is None for i in range(5))         # the failed group is asked again
+
+
+def test_pages_of_a_failed_batch_group_are_not_cached_as_blank(tmp_path):
+    """BUG-69: a BatchRequestFailed group's "" pages were cached, so no later
+    run sent the group again."""
+    from types import SimpleNamespace
+
+    from extractors.ocr_cache import OcrCache
+
+    from shared.llm import BatchRequestFailed
+
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(b"%PDF-1.4 fake")
+    ex = PDFExtractor(anthropic_client=MagicMock(), vision_model="m", batch=True, split_spreads=False)
+    ok = SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(
+        type="text", text="".join(f"=== Page {i} ===\n{_LONG_TEXT}\n" for i in range(1, 5)) + "=== Page 5 ===\n")])
+    replies = {"pages-1-5": ok, "pages-6-7": BatchRequestFailed("pages-6-7", "errored")}
+    with _vision_doc(7), patch("extractors.ocr_cache.CACHE_DIRNAME", "cache"), \
+         patch.object(ex, "_ocr_request", return_value={}), patch.object(ex, "_page_has_ink", return_value=False), \
+         patch.object(ex, "_gate_view", return_value=""), \
+         patch("extractors.pdf_extractor.run_message_batch", return_value=replies):
+        ex._extract_with_vision(pdf)
+    cache = OcrCache(pdf, "m", cache_dir=tmp_path / "cache")
+    assert cache.get(4) == ""                                      # really blank: cached as before
+    assert cache.get(5) is None and cache.get(6) is None           # failed: asked again next run
+
+
+def test_postcorrect_goes_through_the_wrapper_and_lets_a_run_stop_out():
+    """REFAC-18: one attempt, filed under its spend role; an ordinary failure
+    keeps the page as it was, a 401 / 402 / declined flex ends the run."""
+    from shared.constants import OCR_POSTCORRECT_MAX_TOKENS
+    from shared.llm import LLMAccountError
+
+    ex = PDFExtractor(anthropic_client=MagicMock(), vision_model="m", ocr_postcorrect=True)
+    target = "extractors.pdf_extractor.create_message_with_retries"
+    with patch(target, side_effect=RuntimeError("503")) as call:
+        assert ex._postcorrect("garbled", 0) is None
+    kw = call.call_args.kwargs
+    assert (kw["spend_role"], kw["max_attempts"], kw["max_tokens"]) == ("ocr_postcorrect", 1, OCR_POSTCORRECT_MAX_TOKENS)
+    with patch(target, side_effect=LLMAccountError("402")), pytest.raises(LLMAccountError):
+        ex._postcorrect("garbled", 0)

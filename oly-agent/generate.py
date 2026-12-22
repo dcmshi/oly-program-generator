@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import time
+from dataclasses import dataclass
 
 from complexes import annotate_complexes
 from dosing import dose_session
@@ -243,6 +244,26 @@ def _repair_suffix(exercises: list[dict], problem: str, errors: list[str], instr
             + f"\n{instruction}")
 
 
+@dataclass
+class _AttemptUsage:
+    """What one attempt used, for its generation_log row and the session's
+    cost. Built fresh per attempt, so a failed call's row never carries the
+    previous attempt's tokens, bill or service tier (BUG-36)."""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read: int = 0
+    cache_creation: int = 0
+    billed: float | None = None
+    tier: str | None = None
+    dosing: list | None = None
+
+    def cost(self, model: str) -> float:
+        """The same inputs `_log_generation` prices the row with (BUG-75)."""
+        return estimate_cost(self.input_tokens, self.output_tokens, model, cache_read_tokens=self.cache_read,
+                             cache_creation_tokens=self.cache_creation, billed_usd=self.billed,
+                             service_tier=self.tier)
+
+
 def generate_session_with_retries(
     prompt: str,
     llm_client,
@@ -269,7 +290,7 @@ def generate_session_with_retries(
     after it — the session ends with what it has (the best storable candidate,
     flagged, else failed) — and near it a call is sent once, timed out when the
     time runs out (``deadline_call_kwargs``). The call's own waits (429, flex
-    retries) and the pauses between attempts stop at it too (BUG-29).
+    retries) and the pause after a failed call stop at it too (BUG-29).
 
     Retry flow:
     1. LLM call -> parse JSON -> validate names -> validate (Step 5)
@@ -290,21 +311,17 @@ def generate_session_with_retries(
     tokens, and carries validate_session's warnings in parsed_response
     (``_log_generation``).
     """
-    # the current attempt's cache tokens and billed cost, for its log row
-    attempt_cache = {"read": 0, "creation": 0, "billed": None, "tier": None}
+    used = _AttemptUsage()                       # the current attempt's usage
 
-    def _log(*args, **kwargs):
-        kwargs.setdefault("dosing_edits", attempt_cache.get("dosing"))
-        _log_generation(*args, retrieval_set=retrieval_set, cache_read_tokens=attempt_cache["read"],
-                        cache_creation_tokens=attempt_cache["creation"], billed_usd=attempt_cache["billed"],
-                        service_tier=attempt_cache["tier"], **kwargs)
-
-    def _attempt(status, raw, exercises=None, tokens=(0, 0), **kwargs):
-        """This attempt's generation_log row: the session, attempt number, model
-        and current prompt are filled in here (CLEAN-4 — they were repeated in
-        six call sites). Reads `attempt` / `current_prompt` at call time."""
-        _log(conn, program_id, week_number, day_number, attempt, settings.generation_model,
-             current_prompt, raw, exercises, tokens[0], tokens[1], status, **kwargs)
+    def _attempt(status, raw, exercises=None, **kwargs):
+        """This attempt's generation_log row: the session, attempt number, model,
+        usage and current prompt are filled in here (CLEAN-4 — they were repeated
+        in six call sites). Reads `attempt` / `current_prompt` / `used` at call time."""
+        _log_generation(conn, program_id, week_number, day_number, attempt, settings.generation_model,
+                        current_prompt, raw, exercises, used.input_tokens, used.output_tokens, status,
+                        retrieval_set=retrieval_set, cache_read_tokens=used.cache_read,
+                        cache_creation_tokens=used.cache_creation, billed_usd=used.billed,
+                        service_tier=used.tier, dosing_edits=used.dosing, **kwargs)
 
     max_attempts = settings.max_generation_retries + settings.max_parse_retries
     current_prompt = prompt
@@ -319,7 +336,7 @@ def generate_session_with_retries(
     total_output_tokens = 0
     total_cache_read = 0
     total_cache_creation = 0
-    total_billed: float | None = 0.0   # None once a paid attempt carries no bill
+    total_cost = 0.0
     max_tokens = settings.generation_max_tokens   # grows on truncation, see below
     # Request shape per model family: Sonnet 5 / Opus 5 reject `temperature`
     # and run adaptive thinking unless told otherwise; 4.x accept the
@@ -343,10 +360,9 @@ def generate_session_with_retries(
             deadline_hit = True
             break
         logger.info(f"  Generating W{week_number}D{day_number} (attempt {attempt}/{max_attempts})")
-        attempt_cache.update(read=0, creation=0, billed=None, dosing=None)
+        used = _AttemptUsage()
 
         # ── LLM call ─────────────────────────────────────────
-        input_tokens = output_tokens = 0
         try:
             response = create_message_with_retries(
                 llm_client,
@@ -362,20 +378,19 @@ def generate_session_with_retries(
             # refused / empty reply, and that attempt is still paid — read
             # after it, its tokens never reached the totals or the cost guard.
             usage = usage_tokens(response.usage)
-            input_tokens = usage["input"]
-            output_tokens = usage["output"]
-            total_input_tokens += input_tokens
-            total_output_tokens += output_tokens
-            total_cache_read += usage["cache_read"]
-            total_cache_creation += usage["cache_creation"]
-            billed = billed_cost(response.usage)
-            attempt_cache.update(read=usage["cache_read"], creation=usage["cache_creation"], billed=billed,
-                                 tier=served_tier(response.usage))
-            total_billed = None if billed is None or total_billed is None else total_billed + billed
+            used = _AttemptUsage(usage["input"], usage["output"], usage["cache_read"], usage["cache_creation"],
+                                 billed=billed_cost(response.usage), tier=served_tier(response.usage))
+            total_input_tokens += used.input_tokens
+            total_output_tokens += used.output_tokens
+            total_cache_read += used.cache_read
+            total_cache_creation += used.cache_creation
+            total_cost += used.cost(settings.generation_model)
             last_raw = message_text(response)  # text blocks only — v5 may lead with thinking
         except Exception as e:
             logger.error(f"  LLM API error (attempt {attempt}): {e}")
-            _attempt("failed", str(e), tokens=(input_tokens, output_tokens), error_message=str(e))
+            _attempt("failed", str(e), error_message=str(e))
+            # The only pause (PERF-9): a reply that parsed or validated badly is
+            # re-asked at once — waiting helps a failing API, not a bad answer.
             _sleep_before_retry(settings.retry_delay_seconds * attempt, deadline)
             continue
 
@@ -388,15 +403,14 @@ def generate_session_with_retries(
             grown = min(max_tokens * 2, LLM_MAX_TOKENS_CEILING)
             error_message = (
                 f"Response truncated at max_tokens={max_tokens} (stop_reason=max_tokens, "
-                f"{output_tokens} output tokens, {len(last_raw)} chars of text)"
+                f"{used.output_tokens} output tokens, {len(last_raw)} chars of text)"
                 + (f" — retrying with max_tokens={grown}" if grown > max_tokens else
                    f" — already at the {LLM_MAX_TOKENS_CEILING} ceiling; set GENERATION_THINKING=disabled "
                    f"or a lower GENERATION_EFFORT for {settings.generation_model}")
             )
             logger.warning(f"  {error_message} (attempt {attempt})")
-            _attempt("parse_error", last_raw, tokens=(input_tokens, output_tokens), error_message=error_message)
+            _attempt("parse_error", last_raw, error_message=error_message)
             max_tokens = grown
-            _sleep_before_retry(settings.retry_delay_seconds, deadline)
             continue
 
         # ── Parse ─────────────────────────────────────────────
@@ -404,12 +418,11 @@ def generate_session_with_retries(
             exercises = parse_llm_response(last_raw)
         except ValueError as e:
             logger.warning(f"  Parse error (attempt {attempt}): {e}")
-            _attempt("parse_error", last_raw, tokens=(input_tokens, output_tokens), error_message=str(e))
+            _attempt("parse_error", last_raw, error_message=str(e))
             current_prompt = prompt + (
                 "\n\nIMPORTANT: Your previous response was not valid JSON. "
                 "Respond with ONLY the JSON object. No markdown, no explanation."
             )
-            _sleep_before_retry(settings.retry_delay_seconds, deadline)
             continue
 
         # ── Validate exercise names ───────────────────────────
@@ -417,12 +430,10 @@ def generate_session_with_retries(
             exercises, list(available_exercise_names) + [c["name"] for c in (available_complexes or [])])
         if name_errors:
             logger.warning(f"  Exercise name errors (attempt {attempt}): {name_errors}")
-            _attempt("validation_error", last_raw, exercises, (input_tokens, output_tokens),
-                     validation_errors=name_errors)
+            _attempt("validation_error", last_raw, exercises, validation_errors=name_errors)
             current_prompt = prompt + _repair_suffix(
                 exercises, "contained invalid exercise names", name_errors,
                 "Replace only those exercises, with names from the Available Exercises list exactly as written.")
-            _sleep_before_retry(settings.retry_delay_seconds, deadline)
             continue
 
         # Complexes carry their definition from here on (PLAN-3a): reps = the
@@ -430,7 +441,7 @@ def generate_session_with_retries(
         # by their competition-lift components.
         exercises = annotate_complexes(exercises, available_complexes)
         exercises, dosing_edits = dose_session(exercises, week_target, session_rep_target)
-        attempt_cache["dosing"] = dosing_edits
+        used.dosing = dosing_edits
         if dosing_edits:
             logger.info(f"  Dosing W{week_number}D{day_number}: {dosing_edits}")
 
@@ -446,7 +457,7 @@ def generate_session_with_retries(
         )
         if not last_validation.is_valid:
             logger.warning(f"  Validation errors (attempt {attempt}): {last_validation.errors}")
-            _attempt("validation_error", last_raw, exercises, (input_tokens, output_tokens),
+            _attempt("validation_error", last_raw, exercises,
                      validation_errors=last_validation.errors, validation_warnings=last_validation.warnings)
             if not storable_errors(exercises, athlete):
                 n = len(last_validation.errors)
@@ -455,15 +466,13 @@ def generate_session_with_retries(
             current_prompt = prompt + _repair_suffix(
                 exercises, "failed validation", last_validation.errors,
                 "Keep every exercise that is not named in an error; change only what the errors require.")
-            _sleep_before_retry(settings.retry_delay_seconds, deadline)
             continue
 
         # ── Success ───────────────────────────────────────────
         if last_validation.warnings:
             logger.info(f"  Validation warnings (non-blocking): {last_validation.warnings}")
 
-        _attempt("success", last_raw, exercises, (input_tokens, output_tokens),
-                 validation_warnings=last_validation.warnings)
+        _attempt("success", last_raw, exercises, validation_warnings=last_validation.warnings)
         return GenerationResult(
             exercises=exercises,
             raw_response=last_raw,
@@ -474,7 +483,7 @@ def generate_session_with_retries(
             attempt_number=attempt,
             cache_read_tokens=total_cache_read,
             cache_creation_tokens=total_cache_creation,
-            billed_cost_usd=total_billed,
+            cost_usd=total_cost,
         )
 
     # All retries exhausted: keep the best storable candidate, flagged, rather
@@ -494,7 +503,7 @@ def generate_session_with_retries(
             attempt_number=max_attempts,
             cache_read_tokens=total_cache_read,
             cache_creation_tokens=total_cache_creation,
-            billed_cost_usd=total_billed,
+            cost_usd=total_cost,
         )
     last_errors = last_validation.errors if last_validation else ["parse failure"]
     logger.error(
@@ -511,7 +520,7 @@ def generate_session_with_retries(
         attempt_number=max_attempts,
         cache_read_tokens=total_cache_read,
         cache_creation_tokens=total_cache_creation,
-        billed_cost_usd=total_billed,
+        cost_usd=total_cost,
     )
 
 
@@ -540,7 +549,7 @@ def deadline_call_kwargs(deadline: float | None) -> dict | None:
 
 
 def _sleep_before_retry(seconds: float, deadline: float | None) -> None:
-    """The pause between two attempts, never past the job deadline (BUG-29):
+    """The pause after a failed call, never past the job deadline (BUG-29):
     under a deadline it is cut to the time left, and skipped once that is gone
     — the loop's next deadline check then ends the session."""
     if deadline is not None:

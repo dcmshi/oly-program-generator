@@ -17,8 +17,8 @@
         <span class="text-ink-muted">{{ tle.reps_per_set | reps_list }}</span>
         <span class="text-ink-sec font-medium">{{ tle.weight_kg | fmt_weight }}</span>
         <span class="text-ink-faint">{{ tle.rpe | fmt_rpe }}</span>
-        {% if tle.make_rate %}
-        <span class="text-xs {% if tle.make_rate < 0.75 %}text-red-500{% else %}text-green-600{% endif %}">
+        {% if tle.make_rate is not none %}
+        <span class="text-xs {% if tle.make_rate < 0.75 %}text-red-700{% else %}text-green-800{% endif %}">
           {{ (tle.make_rate * 100) | round | int }}% makes
         </span>
         {% endif %}
@@ -35,15 +35,15 @@
               hx-swap="outerHTML"
               hx-confirm="Remove {{ tle.exercise_name }} from this session?"
               onclick="event.stopPropagation()"
-              class="icon-btn shrink-0 text-ink-faint hover:text-red-500 hover:bg-red-50 rounded text-xs px-1.5 py-1 transition-colors" title="Remove">✕</button>
+              class="icon-btn shrink-0 text-ink-faint hover:text-red-500 hover:bg-red-50 rounded text-xs px-1.5 py-1 transition-colors" title="Remove" aria-label="Remove {{ tle.exercise_name }}">✕</button>
     </div>
     <!-- Mobile: stats below name -->
     <div class="flex items-center gap-2.5 sm:hidden mt-1 text-xs text-ink-muted">
       <span>{{ tle.reps_per_set | reps_list }}</span>
       <span class="text-ink-sec font-medium">{{ tle.weight_kg | fmt_weight }}</span>
       <span>{{ tle.rpe | fmt_rpe }}</span>
-      {% if tle.make_rate %}
-      <span class="{% if tle.make_rate < 0.75 %}text-red-500{% else %}text-green-600{% endif %}">
+      {% if tle.make_rate is not none %}
+      <span class="{% if tle.make_rate < 0.75 %}text-red-700{% else %}text-green-800{% endif %}">
         {{ (tle.make_rate * 100) | round | int }}%
       </span>
       {% endif %}
@@ -61,7 +61,7 @@
        add-exercise form on the same page reuses these field names. #}
     <div>
       <label for="tle-{{ tle.id }}-sets" class="block text-xs text-ink-muted mb-1">Sets completed</label>
-      <input type="number" name="sets_completed" id="tle-{{ tle.id }}-sets" min="1"
+      <input type="number" name="sets_completed" id="tle-{{ tle.id }}-sets" inputmode="numeric" min="1"
              value="{{ tle.sets_completed or '' }}"
              class="w-full border border-line rounded-lg px-2 py-1.5 text-sm bg-paper">
     </div>
@@ -73,19 +73,19 @@
     </div>
     <div>
       <label for="tle-{{ tle.id }}-weight" class="block text-xs text-ink-muted mb-1">Weight (kg)</label>
-      <input type="number" name="weight_kg" id="tle-{{ tle.id }}-weight" step="0.5"
+      <input type="number" name="weight_kg" id="tle-{{ tle.id }}-weight" inputmode="decimal" step="0.5"
              value="{{ tle.weight_kg or '' }}"
              class="w-full border border-line rounded-lg px-2 py-1.5 text-sm bg-paper">
     </div>
     <div>
       <label for="tle-{{ tle.id }}-rpe" class="block text-xs text-ink-muted mb-1">RPE</label>
-      <input type="number" name="rpe" id="tle-{{ tle.id }}-rpe" min="1" max="10" step="0.5"
+      <input type="number" name="rpe" id="tle-{{ tle.id }}-rpe" inputmode="decimal" min="1" max="10" step="0.5"
              value="{{ tle.rpe or '' }}"
              class="w-full border border-line rounded-lg px-2 py-1.5 text-sm bg-paper">
     </div>
     <div>
       <label for="tle-{{ tle.id }}-make-rate" class="block text-xs text-ink-muted mb-1">Make rate %</label>
-      <input type="number" name="make_rate" id="tle-{{ tle.id }}-make-rate" min="0" max="100"
+      <input type="number" name="make_rate" id="tle-{{ tle.id }}-make-rate" inputmode="numeric" min="0" max="100"
              value="{{ (tle.make_rate * 100) | round | int if tle.make_rate is not none else '' }}"
              class="w-full border border-line rounded-lg px-2 py-1.5 text-sm bg-paper">
     </div>
@@ -96,7 +96,7 @@
              class="w-full border border-line rounded-lg px-2 py-1.5 text-sm bg-paper">
     </div>
 
-    <div class="col-span-2 flex gap-2 mt-1">
+    <div class="sm:col-span-2 flex gap-2 mt-1">
       <button type="submit"
               class="bg-navy text-white px-3 py-1.5 rounded-lg text-xs hover:bg-navy-700">
         Save

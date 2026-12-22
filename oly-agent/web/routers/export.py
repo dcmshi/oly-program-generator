@@ -4,6 +4,7 @@
 import csv
 import io
 import logging
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
@@ -30,6 +31,18 @@ def _csv_safe(value):
     if isinstance(value, str) and value and value[0] in _CSV_FORMULA_TRIGGERS:
         return "'" + value
     return value
+
+
+def _attachment(stem: str) -> str:
+    """Content-Disposition for `<stem>.csv`. A header is Latin-1, so a program
+    named "Программа 强" 500'd the export (BUG-44): `filename` carries the ASCII
+    characters and RFC 5987's `filename*`, which browsers prefer, the whole name."""
+    safe = "".join(c for c in stem if c.isalnum() or c in "-_ ").strip() or "program"
+    if safe.isascii():
+        return f'attachment; filename="{safe}.csv"'
+    ascii_name = " ".join("".join(c for c in safe if c.isascii()).split()) or "program"
+    return f"attachment; filename=\"{ascii_name}.csv\"; filename*=UTF-8''{quote(safe + '.csv', safe='')}"
+
 
 _CSV_HEADERS = [
     "date", "program", "week", "day", "session",
@@ -154,13 +167,10 @@ async def export_program(
             row["notes"] or "",
         ]])
 
-    safe_name = "".join(c if c.isalnum() or c in "-_ " else "" for c in program["name"]).strip()
-    filename = f"{safe_name or 'program'}.csv"
-
     logger.info(f"Program CSV export: athlete={athlete_id}, program_id={program_id}, {len(rows)} exercises")
 
     return StreamingResponse(
         iter([output.getvalue()]),
         media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": _attachment(program["name"] or "")},
     )

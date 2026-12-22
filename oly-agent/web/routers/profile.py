@@ -1,5 +1,6 @@
 # web/routers/profile.py
 """Profile and account settings routes."""
+import asyncio
 import logging
 from typing import Annotated
 
@@ -11,6 +12,7 @@ from web.auth import (
     ACTING_NAME_KEY,
     get_account_id,
     get_current_athlete_id,
+    get_form_athlete_id,
     hash_password,
     password_too_long,
     verify_password,
@@ -33,6 +35,12 @@ from shared.constants import DELOAD_EVERY_WEEKS_OPTIONS, TRAINING_PREFERENCE_DEF
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/profile")
 
+# ?error= codes, never raw query text (like login's). They belong to the
+# Security section, which the template shows under `security_error` (BUG-47).
+_SECURITY_ERROR_MESSAGES = {
+    "own_account": "Switch back to your own account to change login details.",
+}
+
 
 @router.get("", response_class=HTMLResponse)
 async def profile_page(
@@ -43,12 +51,14 @@ async def profile_page(
     from web.app import templates
     athlete = await q.get_athlete(conn, athlete_id)
     goal = await q.get_active_goal(conn, athlete_id)
+    error = _SECURITY_ERROR_MESSAGES.get(request.query_params.get("error") or "")
     return templates.TemplateResponse(request, "profile.html", {
         "request": request,
         "athlete": athlete,
         "goal": goal,
         "success": request.query_params.get("success"),
-        "error": request.query_params.get("error"),
+        "error": error,
+        "security_error": bool(error),
     })
 
 
@@ -57,7 +67,7 @@ async def profile_page(
 async def update_profile(
     request: Request,
     conn=Depends(get_db),
-    athlete_id: int = Depends(get_current_athlete_id),
+    athlete_id: int = Depends(get_form_athlete_id),
     name: Annotated[str, Form(min_length=1, max_length=200)] = "",
     email: Annotated[str, Form(max_length=200)] = "",
     level: Annotated[str, Form()] = "intermediate",
@@ -187,8 +197,7 @@ async def update_password(
     confirm_password: Annotated[str, Form(min_length=1, max_length=200)] = "",
 ):
     if request.session.get(ACTING_ID_KEY):
-        return RedirectResponse("/profile?error=Switch+back+to+your+own+account+to+change+login+details.",
-                                status_code=303)
+        return RedirectResponse("/profile?error=own_account", status_code=303)
     from web.app import templates
 
     athlete = await q.get_athlete(conn, athlete_id)
@@ -204,7 +213,7 @@ async def update_password(
         }, status_code=422)
 
     row = await async_fetch_one(conn, "SELECT password_hash FROM athletes WHERE id = $1", athlete_id)
-    if not row or not verify_password(current_password, row["password_hash"]):
+    if not row or not await asyncio.to_thread(verify_password, current_password, row["password_hash"]):
         return _err("Current password is incorrect.")
 
     if new_password != confirm_password:
@@ -216,7 +225,7 @@ async def update_password(
     if password_too_long(new_password):
         return _err("New password must be at most 72 bytes (bcrypt limit).")
 
-    await q.update_password(conn, athlete_id, hash_password(new_password))
+    await q.update_password(conn, athlete_id, await asyncio.to_thread(hash_password, new_password))
     logger.info(f"Password changed: athlete_id={athlete_id}")
     return RedirectResponse("/profile?success=password", status_code=303)
 
@@ -231,8 +240,7 @@ async def update_username(
     confirm_password_u: Annotated[str, Form(min_length=1, max_length=200)] = "",
 ):
     if request.session.get(ACTING_ID_KEY):
-        return RedirectResponse("/profile?error=Switch+back+to+your+own+account+to+change+login+details.",
-                                status_code=303)
+        return RedirectResponse("/profile?error=own_account", status_code=303)
     from web.app import templates
 
     athlete = await q.get_athlete(conn, athlete_id)
@@ -252,7 +260,7 @@ async def update_username(
         return _err("Username cannot be empty.")
 
     row = await async_fetch_one(conn, "SELECT password_hash FROM athletes WHERE id = $1", athlete_id)
-    if not row or not verify_password(confirm_password_u, row["password_hash"]):
+    if not row or not await asyncio.to_thread(verify_password, confirm_password_u, row["password_hash"]):
         return _err("Password is incorrect.")
 
     try:
@@ -269,7 +277,7 @@ async def update_username(
 async def update_goals(
     request: Request,
     conn=Depends(get_db),
-    athlete_id: int = Depends(get_current_athlete_id),
+    athlete_id: int = Depends(get_form_athlete_id),
     goal: Annotated[str, Form()] = "general_strength",
     competition_date: Annotated[str, Form()] = "",
     competition_name: Annotated[str, Form(max_length=200)] = "",

@@ -7,6 +7,7 @@ that support it, and reembed.py selects/batches rows correctly.
 Run: PYTHONUTF8=1 uv run pytest tests/test_reembed.py -q
 """
 
+import hashlib
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -36,6 +37,7 @@ def _loader(model="text-embedding-3-small", dim=1536):
 def test_insert_records_embedding_model():
     vl, cur = _loader(model="text-embedding-3-large")
     vl._embed_batch = lambda texts: [[0.0] * 3 for _ in texts]
+    cur.fetchall.side_effect = [[], [(1, hashlib.sha256(b"body text").hexdigest())]]   # known hashes, then the new id
     chunk = Chunk(content="[Source: x]\n\nbody text", raw_content="body text")
     vl.load_chunks([chunk], source_id=1)
     insert = next(c for c in cur.execute.call_args_list if "INSERT INTO knowledge_chunks" in c.args[0])
@@ -173,3 +175,74 @@ def test_batches_split_evenly():
     chunks = list(batches(rows, DEFAULT_BATCH_SIZE))
     assert [len(c) for c in chunks] == [100, 100, 50]
     assert sum(chunks, []) == rows
+
+
+# ── REFAC-19: our loop owns every embedding retry ────────────────────────────
+
+def _status_error(cls, status, headers=None):
+    import httpx
+
+    response = httpx.Response(status, headers=headers or {}, request=httpx.Request("POST", "https://x/v1/embeddings"))
+    return cls("nope", response=response, body=None)
+
+
+def _retrying(monkeypatch, outcomes):
+    from loaders import embedders
+
+    waits: list[float] = []
+    monkeypatch.setattr(embedders.time, "sleep", waits.append)
+    client = MagicMock()
+    client.embeddings.create.side_effect = outcomes
+    return embedders._OpenAIStyleEmbedder("text-embedding-3-large", 2, client, send_dimensions=False), client, waits
+
+
+def test_embedding_clients_have_a_timeout_and_no_sdk_retries():
+    from loaders.embedders import OpenAICompatEmbedder, OpenAIEmbedder
+
+    from shared.constants import EMBED_COMPAT_REQUEST_TIMEOUT_S, EMBED_REQUEST_TIMEOUT_S
+
+    openai = OpenAIEmbedder("text-embedding-3-large", 4, api_key="k").client
+    compat = OpenAICompatEmbedder("bge", 4, base_url="http://localhost:11434/v1").client
+    assert (openai.max_retries, openai.timeout) == (0, EMBED_REQUEST_TIMEOUT_S)
+    assert (compat.max_retries, compat.timeout) == (0, EMBED_COMPAT_REQUEST_TIMEOUT_S)
+
+
+def test_embedding_retry_honours_retry_after(monkeypatch):
+    from openai import InternalServerError, RateLimitError
+
+    ok = MagicMock(data=[MagicMock(embedding=[1.0, 0.0])], usage=None)
+    emb, client, waits = _retrying(monkeypatch, [
+        _status_error(RateLimitError, 429, {"retry-after": "20"}),
+        _status_error(InternalServerError, 500),
+        _status_error(RateLimitError, 429, {"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"}), ok])
+    assert emb.embed_documents(["a"]) == [[1.0, 0.0]]
+    assert waits == [20.0, 2.0, 4.0]             # the header when longer, else the backoff
+
+
+def test_embedding_retry_gives_up_on_a_long_retry_after_or_after_the_last_attempt(monkeypatch):
+    import pytest
+    from openai import RateLimitError
+
+    from shared.constants import EMBED_REQUEST_ATTEMPTS, EMBED_RETRY_AFTER_MAX_S
+
+    too_long = _status_error(RateLimitError, 429, {"retry-after": str(EMBED_RETRY_AFTER_MAX_S + 1)})
+    emb, client, waits = _retrying(monkeypatch, [too_long])
+    with pytest.raises(RateLimitError):
+        emb.embed_documents(["a"])
+    assert waits == [] and client.embeddings.create.call_count == 1
+
+    emb, client, waits = _retrying(monkeypatch, [_status_error(RateLimitError, 429)] * EMBED_REQUEST_ATTEMPTS)
+    with pytest.raises(RateLimitError):
+        emb.embed_documents(["a"])
+    assert waits == [1.0, 2.0, 4.0, 8.0] and client.embeddings.create.call_count == EMBED_REQUEST_ATTEMPTS
+
+
+def test_embedding_batches_use_the_shared_batch_size(monkeypatch):
+    from shared.constants import EMBED_BATCH_SIZE
+
+    emb, client, _waits = _retrying(monkeypatch, None)
+    client.embeddings.create.side_effect = lambda model, input: MagicMock(
+        data=[MagicMock(embedding=[1.0, 0.0]) for _ in input], usage=None)
+    assert len(emb.embed_documents(["t"] * (EMBED_BATCH_SIZE + 1))) == EMBED_BATCH_SIZE + 1
+    assert [len(c.kwargs["input"]) for c in client.embeddings.create.call_args_list] == [EMBED_BATCH_SIZE, 1]
+    assert DEFAULT_BATCH_SIZE == EMBED_BATCH_SIZE

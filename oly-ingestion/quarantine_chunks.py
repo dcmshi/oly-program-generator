@@ -80,6 +80,18 @@ def plan(probabilities: dict[int, float], current: dict[int, bool], threshold: f
     return quarantine, release
 
 
+def apply_plan(cur, probabilities: dict[int, float], to_q: list[int], to_r: list[int]) -> None:
+    """Write a `plan`: store the fresh probabilities, quarantine `to_q`, release
+    `to_r`. The caller commits."""
+    if probabilities:
+        cur.executemany("UPDATE knowledge_chunks SET junk_probability = %s WHERE id = %s",
+                        [(p, cid) for cid, p in probabilities.items()])
+    if to_q:
+        cur.execute("UPDATE knowledge_chunks SET quarantined = TRUE, quarantine_reason = %s WHERE id = ANY(%s)", (REASON, to_q))
+    if to_r:
+        cur.execute("UPDATE knowledge_chunks SET quarantined = FALSE, quarantine_reason = NULL WHERE id = ANY(%s)", (to_r,))
+
+
 def quarantine_source(source_id: int, settings: Settings, threshold: float = JUNK_QUARANTINE_THRESHOLD) -> int:
     """Score one source's chunks with Jev and quarantine those at/above the
     threshold — what pipeline.py runs at the end of every ingest. Returns the
@@ -94,12 +106,7 @@ def quarantine_source(source_id: int, settings: Settings, threshold: float = JUN
             return 0
         probabilities = score_chunks({r[0]: r[1] for r in rows})
         to_q, to_r = plan(probabilities, {r[0]: bool(r[2]) for r in rows}, threshold)
-        cur.executemany("UPDATE knowledge_chunks SET junk_probability = %s WHERE id = %s",
-                        [(p, cid) for cid, p in probabilities.items()])
-        if to_q:
-            cur.execute("UPDATE knowledge_chunks SET quarantined = TRUE, quarantine_reason = %s WHERE id = ANY(%s)", (REASON, to_q))
-        if to_r:
-            cur.execute("UPDATE knowledge_chunks SET quarantined = FALSE, quarantine_reason = NULL WHERE id = ANY(%s)", (to_r,))
+        apply_plan(cur, probabilities, to_q, to_r)
         conn.commit()
         logger.info(f"Quarantine pass: source {source_id}: {len(rows)} chunks scored, {len(to_q)} quarantined, {len(to_r)} released")
         return len(to_q)
@@ -164,13 +171,8 @@ def main(argv=None) -> int:
     if args.dry_run:
         return 0
 
-    if not args.rescore_from_db:
-        cur.executemany("UPDATE knowledge_chunks SET junk_probability = %s WHERE id = %s",
-                        [(p, cid) for cid, p in probabilities.items()])
-    if to_q:
-        cur.execute("UPDATE knowledge_chunks SET quarantined = TRUE, quarantine_reason = %s WHERE id = ANY(%s)", (REASON, to_q))
-    if to_r:
-        cur.execute("UPDATE knowledge_chunks SET quarantined = FALSE, quarantine_reason = NULL WHERE id = ANY(%s)", (to_r,))
+    # --rescore-from-db: the probabilities came from the table, nothing to store
+    apply_plan(cur, {} if args.rescore_from_db else probabilities, to_q, to_r)
     conn.commit()
     cur.execute("SELECT count(*) FILTER (WHERE quarantined), count(*) FROM knowledge_chunks")
     q, total = cur.fetchone()

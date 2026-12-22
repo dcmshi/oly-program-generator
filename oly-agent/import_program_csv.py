@@ -235,7 +235,7 @@ def parse_exercise_row(row: list[str], pair_end: int) -> list[Prescription]:
 def _to_int(cell: str) -> int | None:
     try:
         return int(float(cell.strip()))
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, OverflowError):      # OverflowError: "1e999" → inf
         return None
 
 
@@ -328,7 +328,7 @@ def session_label(week: Week, day: Day) -> str:
 def focus_area(day: Day) -> str | None:
     for ex in day.exercises:
         if ex.intensity_reference in COMP_LIFT_REFS:
-            return "snatch" if ex.intensity_reference == "snatch" else "clean"
+            return ex.intensity_reference.split("_")[0]          # clean_and_jerk → clean
     for ex in day.exercises:
         if ex.intensity_reference:
             return ex.intensity_reference.split("_")[0]

@@ -1,6 +1,7 @@
 # web/queries/program.py
 """DB queries for the program view."""
 
+import asyncio
 import sys
 from datetime import date
 from pathlib import Path
@@ -254,7 +255,8 @@ async def get_program_weeks(conn, program_id: int) -> list[dict]:
             row = dict(ex)
             # A snatch-grip push press at 60 % of the snatch is assistance, not a warm-up —
             # the badge needs the exercise to be a competition lift (or its variant) too.
-            row["is_warmup"] = (is_competition_lift(ex["exercise_name"], ex["intensity_reference"])
+            row["is_comp_lift"] = is_competition_lift(ex["exercise_name"], ex["intensity_reference"])
+            row["is_warmup"] = (row["is_comp_lift"]
                                 and is_warmup_set(ex["intensity_reference"], ex["intensity_pct"]))
             exercises_by_session.setdefault(ex["session_id"], []).append(row)
 
@@ -267,13 +269,28 @@ async def get_program_weeks(conn, program_id: int) -> list[dict]:
     return [{"week_number": wn, "sessions": ws} for wn, ws in sorted(weeks.items())]
 
 
+async def get_flagged_sessions(conn, program_id: int) -> set[tuple[int, int]]:
+    """(week, day) of the sessions saved with unresolved validation errors
+    (UX-47). program_sessions has no status: a flagged session is one whose
+    final attempt is generation_log's kept candidate."""
+    from program_audit import final_attempts_sql
+    from web.async_db import async_fetch_all
+    rows = await async_fetch_all(conn, final_attempts_sql("week_number, day_number", "$1"), program_id)
+    return {(r["week_number"], r["day_number"]) for r in rows if r["outcome"] == "flagged"}
+
+
 async def complete_program(conn, program_id: int, athlete_id: int) -> "ProgramOutcome":
     """Compute outcome metrics and mark program as completed.
 
     feedback.py uses psycopg2 internally, so we open a dedicated synchronous
-    connection for that work and leave the asyncpg conn untouched.
+    connection for that work, in a thread so the event loop keeps serving other
+    requests (BUG-52), and leave the asyncpg conn untouched.
     Returns the outcome (also persisted to generated_programs.outcome_summary).
     """
+    return await asyncio.to_thread(_complete_program_sync, program_id, athlete_id)
+
+
+def _complete_program_sync(program_id: int, athlete_id: int) -> "ProgramOutcome":
     from feedback import compute_outcome, save_outcome
     from web.deps import get_settings
 
@@ -291,8 +308,13 @@ async def complete_program(conn, program_id: int, athlete_id: int) -> "ProgramOu
 
 async def advance_macrocycle(program_id: int, outcome) -> dict | None:
     """Re-flow the completed program's macrocycle (PLAN-3e) on a psycopg2
-    connection, like complete_program. Returns macrocycle.reflow_after_completion's
-    dict, or None when the program is not a macrocycle block."""
+    connection in a thread, like complete_program. Returns
+    macrocycle.reflow_after_completion's dict, or None when the program is not
+    a macrocycle block."""
+    return await asyncio.to_thread(_advance_macrocycle_sync, program_id, outcome)
+
+
+def _advance_macrocycle_sync(program_id: int, outcome) -> dict | None:
     from macrocycle import reflow_after_completion
     from web.deps import get_settings
 
@@ -496,9 +518,11 @@ async def activate_program(conn, program_id: int, athlete_id: int, start_date: d
     transition can't flip a non-draft program to active (audit5 web-L1). One
     SQL text with import_program_md.activate (CLEAN-3). `start_date` is the
     athlete's local today: week 1 starts on activation, not on the day the
-    draft was generated (BUG-13)."""
+    draft was generated (BUG-13). The athlete's row is locked first, so two
+    activations at once can't both end up active (BUG-45)."""
     from web.async_db import async_execute
 
-    from shared.program_sql import ACTIVATE_DRAFT, SUPERSEDE_OTHER_ACTIVE
+    from shared.program_sql import ACTIVATE_DRAFT, LOCK_ATHLETE, SUPERSEDE_OTHER_ACTIVE
+    await async_execute(conn, LOCK_ATHLETE, athlete_id)
     await async_execute(conn, SUPERSEDE_OTHER_ACTIVE, athlete_id, program_id)
     await async_execute(conn, ACTIVATE_DRAFT, athlete_id, program_id, start_date)

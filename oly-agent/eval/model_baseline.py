@@ -42,11 +42,6 @@ from typing import Any
 from unittest.mock import patch
 
 _HERE = Path(__file__).resolve().parent
-_AGENT = _HERE.parent
-_REPO = _AGENT.parent
-for p in (str(_REPO), str(_AGENT), str(_REPO / "oly-ingestion")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
 
 from shared.config import Settings
 from shared.db import execute, fetch_all, get_connection
@@ -388,6 +383,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="continue an aborted run: configs already finished (model_baseline.json.partial.jsonl "
                          "in --out-dir) are not regenerated")
     args = ap.parse_args(argv)
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:

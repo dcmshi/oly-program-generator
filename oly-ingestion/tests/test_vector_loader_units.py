@@ -11,9 +11,20 @@ Run: PYTHONUTF8=1 uv run pytest tests/test_vector_loader_units.py
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from loaders.vector_loader import VectorLoader
+
+
+@pytest.fixture(autouse=True)
+def _empty_query_cache():
+    """The query-embedding cache is process-wide (PERF-3): start each test empty."""
+    VectorLoader._query_cache.clear()
+    yield
+    VectorLoader._query_cache.clear()
+
 
 # chunk objects are opaque to the partitioner — plain strings stand in.
 
@@ -198,26 +209,24 @@ def test_failed_search_rolls_back_and_keeps_iterative_scan():
 
 def test_aborted_transaction_does_not_mark_hnsw_settings_unsupported():
     """BUG-2: only "unrecognized configuration parameter" means old pgvector. An
-    InFailedSqlTransaction on SAVEPOINT propagates, is rolled back, and leaves the
-    flag alone."""
+    InFailedSqlTransaction on the settings statement propagates, is rolled back,
+    and leaves the flag alone — on the first probe and once they are known to work."""
     import psycopg2
 
-    vl, cur = _loader_with_mock_cursor()
-    vl._hnsw_settings_supported = True
-
     def _execute(sql, *args, **kwargs):
-        if sql.startswith("SAVEPOINT"):
+        if sql.startswith("SAVEPOINT") or "set_config" in sql:
             raise psycopg2.InternalError("current transaction is aborted, commands ignored "
                                          "until end of transaction block")
-    cur.execute.side_effect = _execute
-    try:
-        vl.similarity_search("q", top_k=5)
-        raise AssertionError("expected the error to propagate")
-    except psycopg2.InternalError:
-        pass
-    assert vl._hnsw_settings_supported is True
-    assert vl.conn.rollback.call_count == 1
-    assert not any("FROM knowledge_chunks" in s for s in _executed_sql(cur))
+
+    for known in (None, True):
+        vl, cur = _loader_with_mock_cursor()
+        vl._hnsw_settings_supported = known
+        cur.execute.side_effect = _execute
+        with pytest.raises(psycopg2.InternalError):
+            vl.similarity_search("q", top_k=5)
+        assert vl._hnsw_settings_supported is known
+        assert vl.conn.rollback.call_count == 1
+        assert not any("FROM knowledge_chunks" in s for s in _executed_sql(cur))
 
 
 def test_missing_guc_detection_by_pgcode_or_message():
@@ -322,6 +331,34 @@ def test_query_embedding_cache_is_bounded(monkeypatch):
     vl._embed("q1")   # evicted (oldest) → refetched
     assert vl.embedder.embed_query.call_count == 4
 
+
+def test_query_embedding_cache_is_shared_by_loaders_and_threads():
+    """PERF-3: a loader is built per run, so the next run's loader must find the
+    last one's vectors; another provider or width is another key; a failed call
+    caches nothing."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    first, second = _embedding_loader(), _embedding_loader()
+    first._embed("snatch session")
+    assert second._embed("snatch session") == [0.1, 0.2]
+    second.embedder.embed_query.assert_not_called()
+    second.embedder.dim = 768
+    second._embed("snatch session")
+    second.embedder.provider = "local"
+    second._embed("snatch session")
+    assert second.embedder.embed_query.call_count == 2
+
+    second.embedder.embed_query.side_effect = RuntimeError("down")
+    with pytest.raises(RuntimeError):
+        second._embed("never cached")
+    second.embedder.embed_query.side_effect = None
+    assert second._embed("never cached") == [0.1, 0.2]
+
+    first._QUERY_CACHE_MAX = 8
+    with ThreadPoolExecutor(8) as pool:
+        assert all(v == [0.1, 0.2] for v in pool.map(lambda i: first._embed(f"q{i % 20}"), range(400)))
+    assert len(VectorLoader._query_cache) <= 8
+
 # ── Dedup provenance (RAG-L5) ────────────────────────────────────────────────
 
 def _loading_loader(existing_rows):
@@ -337,7 +374,17 @@ def _loading_loader(existing_rows):
     vl._embed_batch = lambda texts: [[0.0, 0.0] for _ in texts]
     cur = MagicMock()
     cur.fetchall.return_value = existing_rows
-    cur.fetchone.return_value = (999,)          # id of a newly inserted chunk
+    next_id = 999                               # id of the first newly inserted chunk
+
+    def _execute(sql, params=None):
+        """A chunk INSERT answers RETURNING id, content_hash — in reverse row
+        order, because Postgres promises none."""
+        nonlocal next_id
+        if "INSERT INTO knowledge_chunks" in sql:
+            hashes = params[2::13]
+            cur.fetchall.return_value = [(next_id + n, h) for n, h in enumerate(hashes)][::-1]
+            next_id += len(hashes)
+    cur.execute.side_effect = _execute
     vl.conn = MagicMock()
     vl.conn.cursor.return_value = cur
     return vl, cur, Chunk
@@ -352,16 +399,105 @@ def test_duplicate_chunk_records_provenance_for_the_second_source():
     cur.fetchall.return_value = [(h, 4242)]     # already embedded under another source
     loaded = vl.load_chunks([dup], source_id=77)
     assert loaded == 0 and vl.last_skipped_count == 1
-    prov = [c for c in cur.executemany.call_args_list if "chunk_sources" in c.args[0]]
-    assert prov and prov[0].args[1] == [(4242, 77)]
+    prov = [c for c in cur.execute.call_args_list if "INTO chunk_sources" in c.args[0]]
+    assert len(prov) == 1 and prov[0].args[1] == (4242, 77) and "ON CONFLICT DO NOTHING" in prov[0].args[0]
     assert not any("INSERT INTO knowledge_chunks" in c.args[0] for c in cur.execute.call_args_list)
 
 
 def test_new_chunk_records_its_own_provenance_row():
     vl, cur, Chunk = _loading_loader([])
     vl.load_chunks([Chunk(content="[Source: A]" + chr(10) * 2 + "fresh text", raw_content="fresh text")], source_id=5)
-    prov = [c for c in cur.executemany.call_args_list if "chunk_sources" in c.args[0]]
-    assert prov and prov[-1].args[1] == [(999, 5)]
+    prov = [c for c in cur.execute.call_args_list if "INTO chunk_sources" in c.args[0]]
+    assert len(prov) == 1 and prov[0].args[1] == (999, 5)
+
+
+# ── Batched inserts (PERF-24) ────────────────────────────────────────────────
+
+def _numbered_chunks(Chunk, n):
+    return [Chunk(content=f"[Source: A] text {i}", raw_content=f"text {i}",
+                  metadata={"page_number": i, "section_title": f"S{i}", "chunk_type": "concept"}) for i in range(n)]
+
+
+def test_chunks_insert_one_statement_per_commit_batch():
+    """Five chunks at batch_size 2: three INSERTs, three provenance statements,
+    a commit after each pair and the batch's log rows after its commit. Every id
+    is matched to its chunk by hash, whatever order RETURNING answers in."""
+    import hashlib
+    from unittest.mock import MagicMock, call
+
+    vl, cur, Chunk = _loading_loader([])
+    vl.batch_size = 2
+    order = MagicMock()
+    order.attach_mock(cur.execute, "execute")
+    order.attach_mock(vl.conn.commit, "commit")
+    sl = MagicMock()
+    order.attach_mock(sl.log_chunks, "log")
+    assert vl.load_chunks(_numbered_chunks(Chunk, 5), source_id=7, run_id=3, structured_loader=sl) == 5
+
+    steps = []
+    for name, args, _kw in order.mock_calls:
+        if name == "execute":
+            steps.append("lookup" if "SELECT content_hash" in args[0]
+                         else "chunks" if "INTO knowledge_chunks" in args[0] else "sources")
+        elif name in ("commit", "log"):
+            steps.append(name)
+    assert steps == ["lookup"] + ["chunks", "sources", "commit", "log"] * 3
+
+    inserts = [c.args for c in cur.execute.call_args_list if "INTO knowledge_chunks" in c.args[0]]
+    assert [sql.count("(%s") for sql, _p in inserts] == [2, 2, 1]
+    assert all(sql.count("%s") == len(params) for sql, params in inserts)
+    assert [h for _s, p in inserts for h in p[2::13]] == [hashlib.sha256(f"text {i}".encode()).hexdigest() for i in range(5)]
+    prov = [c.args[1] for c in cur.execute.call_args_list if "INTO chunk_sources" in c.args[0]]
+    assert prov == [(999, 7, 1000, 7), (1001, 7, 1002, 7), (1003, 7)]
+    assert sl.log_chunks.call_args_list == [
+        call(3, [(999, 0, "S0", "concept"), (1000, 1, "S1", "concept")]),
+        call(3, [(1001, 2, "S2", "concept"), (1002, 3, "S3", "concept")]),
+        call(3, [(1003, 4, "S4", "concept")]),
+    ]
+
+
+def test_only_new_chunks_are_embedded_and_duplicates_still_get_provenance():
+    import hashlib
+
+    vl, cur, Chunk = _loading_loader([(hashlib.sha256(b"text 1").hexdigest(), 4242)])
+    embedded = []
+    vl._embed_batch = lambda texts: embedded.extend(texts) or [[0.0, 0.0] for _ in texts]
+    chunks = _numbered_chunks(Chunk, 3)
+    assert vl.load_chunks([*chunks, chunks[0]], source_id=7) == 2      # text 1 stored, text 0 repeated
+    assert vl.last_skipped_count == 2 and embedded == ["[Source: A] text 0", "[Source: A] text 2"]
+    prov = [c.args[1] for c in cur.execute.call_args_list if "INTO chunk_sources" in c.args[0]]
+    assert prov == [(4242, 7), (999, 7, 1000, 7)]
+
+
+def test_a_failed_batch_keeps_the_committed_ones_and_does_not_commit():
+    """The caller rolls the section back (SectionProcessor.rollback): batches
+    already committed stay and are logged, the failed one is neither."""
+    from unittest.mock import MagicMock
+
+    vl, cur, Chunk = _loading_loader([])
+    vl.batch_size = 2
+    answer, inserts = cur.execute.side_effect, []
+
+    def _second_insert_fails(sql, params=None):
+        if "INTO knowledge_chunks" in sql:
+            inserts.append(params)
+            if len(inserts) == 2:
+                raise RuntimeError("value too long")
+        answer(sql, params)
+    cur.execute.side_effect = _second_insert_fails
+    sl = MagicMock()
+    with pytest.raises(RuntimeError, match="value too long"):
+        vl.load_chunks(_numbered_chunks(Chunk, 5), source_id=7, run_id=3, structured_loader=sl)
+    assert vl.conn.commit.call_count == 1 and sl.log_chunks.call_count == 1
+
+
+def test_an_insert_that_returns_too_few_ids_raises():
+    vl, cur, Chunk = _loading_loader([])
+    cur.execute.side_effect = None              # fetchall keeps answering []
+    with pytest.raises(RuntimeError, match="no id for 1 of 1"):
+        vl.load_chunks(_numbered_chunks(Chunk, 1), source_id=7)
+    vl.conn.commit.assert_not_called()
+
 
 # ── Column widths (RAG-L8) ───────────────────────────────────────────────────
 
@@ -412,3 +548,144 @@ def test_lexical_weight_zero_skips_the_lexical_leg():
     vl.similarity_search("snatch pull prilepin", top_k=5, hybrid=True, lexical_weight=0)
     sql = next(c.args[0] for c in cur.execute.call_args_list if "FROM knowledge_chunks" in c.args[0])
     assert "lex AS" not in sql and "tsv" not in sql
+
+
+# ── HNSW settings once known to work (PERF-6), savepoint fallback (TEST-30) ──
+
+def test_known_hnsw_settings_go_in_one_statement_without_a_savepoint():
+    from shared.constants import HNSW_EF_SEARCH, HNSW_ITERATIVE_SCAN
+
+    vl, cur = _loader_with_mock_cursor()
+    vl.similarity_search("q", top_k=5)
+    assert [s for s in _executed_sql(cur) if "SAVEPOINT" in s] == ["SAVEPOINT hnsw_cfg", "RELEASE SAVEPOINT hnsw_cfg"]
+
+    cur.execute.reset_mock()
+    vl.similarity_search("q", top_k=5)
+    settings, select = cur.execute.call_args_list
+    assert "'hnsw.iterative_scan', %s, true" in settings.args[0] and "'hnsw.ef_search', %s, true" in settings.args[0]
+    assert settings.args[1] == (HNSW_ITERATIVE_SCAN, str(HNSW_EF_SEARCH))
+    assert "FROM knowledge_chunks" in select.args[0]
+    assert vl.conn.rollback.call_count == 2
+
+
+def test_missing_guc_after_a_passing_probe_falls_back_and_still_searches():
+    """An old pgvector that isn't loaded in the backend yet lets the first
+    set_config pass; when a later one fails, the aborted transaction is rolled
+    back before the SELECT and the settings aren't tried again."""
+    vl, cur = _loader_with_mock_cursor(fail_on_set=True)
+    vl._hnsw_settings_supported = True
+    fails, rollbacks_at_select = cur.execute.side_effect, []
+
+    def _execute(sql, *args, **kwargs):
+        if "FROM knowledge_chunks" in sql:
+            rollbacks_at_select.append(vl.conn.rollback.call_count)
+        fails(sql, *args, **kwargs)
+    cur.execute.side_effect = _execute
+    assert vl.similarity_search("q", top_k=5) == []
+    assert vl._hnsw_settings_supported is False and rollbacks_at_select == [1]
+    assert vl.conn.rollback.call_count == 2
+
+    cur.execute.reset_mock()
+    vl.similarity_search("q", top_k=5)
+    assert not any("set_config" in s for s in _executed_sql(cur))
+
+
+@pytest.mark.parametrize("pgcode, missing", [("42704", True), ("42602", True), ("57014", False), ("25P02", False)])
+def test_only_the_missing_setting_codes_mark_iterative_scan_unsupported(pgcode, missing):
+    import psycopg2
+
+    class PgError(psycopg2.Error):
+        pass
+    PgError.pgcode = pgcode
+
+    vl, cur = _loader_with_mock_cursor()
+
+    def _execute(sql, *args, **kwargs):
+        if "set_config" in sql:
+            raise PgError("some server message")
+    cur.execute.side_effect = _execute
+    if missing:
+        assert vl.similarity_search("q", top_k=5) == []
+        assert vl._hnsw_settings_supported is False
+        assert "ROLLBACK TO SAVEPOINT hnsw_cfg" in _executed_sql(cur)
+    else:
+        with pytest.raises(PgError):
+            vl.similarity_search("q", top_k=5)
+        assert vl._hnsw_settings_supported is None
+    assert vl.conn.rollback.call_count == 1 and cur.close.call_count == 1
+
+
+def test_a_failed_rollback_does_not_hide_the_results():
+    import psycopg2
+
+    vl, cur = _loader_with_mock_cursor()
+    cur.fetchall.return_value = [(1, "text")]
+    vl.conn.rollback.side_effect = psycopg2.InterfaceError("connection already closed")
+    assert vl.similarity_search("q", top_k=5) == [{"id": 1, "content": "text"}]
+
+
+def test_similarity_floor_and_type_preference_together():
+    """The floor filters the candidate pool on raw similarity; the boost only
+    re-ranks what passed it. Parameters stay in placeholder order."""
+    from shared.constants import CHUNK_TYPE_PREFERENCE_BOOST, VECTOR_SEARCH_MIN_CANDIDATES
+
+    vl, cur = _loader_with_mock_cursor()
+    vl.similarity_search("q", top_k=2, preferred_chunk_types=["periodization"], min_similarity=0.45, topics=["snatch"])
+    sql, params = _search_call(cur)
+    pool, rerank = sql.split("SELECT c.*,")
+    assert "1 - (embedding <=> %s::vector) >= %s" in pool and ">= %s" not in rerank
+    q = [0.0, 0.0, 0.0]
+    assert params == [q, "text-embedding-3-small", ["snatch"], q, 0.45, q, VECTOR_SEARCH_MIN_CANDIDATES,
+                      ["periodization"], CHUNK_TYPE_PREFERENCE_BOOST, [], 0.0, 2]
+    assert sql.count("%s") == len(params)
+
+
+# ── Predicates every ranking query carries (TEST-5) ──────────────────────────
+
+def _search_call(cur):
+    return next(c for c in cur.execute.call_args_list if "FROM knowledge_chunks" in c.args[0]).args
+
+
+@pytest.mark.parametrize("kwargs", [
+    {},
+    {"preferred_chunk_types": ["periodization"], "min_similarity": 0.45},
+    {"athlete_populations": []},
+    {"chunk_types": ["concept"]},
+])
+def test_dense_search_excludes_quarantined_rows_and_other_embedding_models(kwargs):
+    vl, cur = _loader_with_mock_cursor()
+    vl.similarity_search("q", top_k=5, **kwargs)
+    sql, params = _search_call(cur)
+    where = sql.split("WHERE", 1)[1].split("ORDER BY")[0]
+    assert "NOT quarantined" in where and "embedding_model = %s" in where
+    assert params[1] == "text-embedding-3-small"
+
+
+def test_both_hybrid_legs_exclude_quarantined_rows_and_other_embedding_models():
+    sql, params = _hybrid_call(min_similarity=0.45)
+    vec, rest = sql.split("lex AS")
+    lex = rest.split("fused AS")[0]
+    for leg in (vec, lex):
+        where = leg.split("WHERE", 1)[1].split("ORDER BY")[0]
+        assert "NOT quarantined" in where and "embedding_model = %s" in where, leg
+    assert params.count("text-embedding-3-small") == 2
+
+
+def test_vector_distance_queries_live_only_in_the_vector_loader():
+    """Any other query ranking by distance would miss iterative_scan, the
+    quarantine and the embedding_model filter — go through similarity_search."""
+    import os
+    import re
+
+    repo = Path(__file__).parent.parent.parent
+    allowed = {"oly-ingestion/loaders/vector_loader.py"}
+    skip = {".venv", "tests", "__pycache__", "node_modules", "sources", "logs"}
+    found = set()
+    for top in ("oly-ingestion", "oly-agent", "shared"):
+        for folder, dirs, files in os.walk(repo / top):
+            dirs[:] = [d for d in dirs if d not in skip]
+            for name in files:
+                path = Path(folder) / name
+                if name.endswith(".py") and re.search(r"<=>|embedding\s*<[-#+]>", path.read_text(encoding="utf-8")):
+                    found.add(path.relative_to(repo).as_posix())
+    assert found == allowed

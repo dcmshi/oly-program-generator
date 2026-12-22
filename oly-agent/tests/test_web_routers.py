@@ -63,6 +63,9 @@ def _athlete_timezone_utc():
     innermost patch wins."""
     with patch("web.queries.dashboard.get_athlete_timezone", return_value="UTC"), \
          patch("web.queries.share.sources_by_session", return_value={}), \
+         patch("web.queries.program.get_flagged_sessions", return_value=set()), \
+         patch("web.queries.dashboard.get_program_to_replace", return_value=None), \
+         patch("web.queries.dashboard.get_unlogged_sessions", return_value=[]), \
          patch("web.queries.adapt.preview", return_value={"maxes": None, "adapt": None}), \
          patch("web.routers.program._redose_link", return_value=None):  # FEAT-4 / GEN-3
         yield
@@ -230,14 +233,14 @@ def test_dashboard_marks_a_draft_and_keeps_panels_swappable():
     assert "hx-swap-oob" not in r.text                     # only the max routes swap out-of-band
 
 
-def _dashboard(program, sessions=(), next_week=(), session_detail=None, saved=0):
+def _dashboard(program, sessions=(), unlogged=(), session_detail=None, saved=0, prescribed=0):
+    """`unlogged`: (id, week, day) of the program's unlogged sessions, in order."""
     from contextlib import ExitStack
     with ExitStack() as stack:
-        weeks = iter([list(sessions), list(next_week)])
-        stack.enter_context(patch("web.queries.dashboard.get_current_week_sessions",
-                                  side_effect=lambda *a: next(weeks)))
-        for target, value in (("get_active_program", program),
-                              ("get_adherence", {"prescribed": 0, "logged": 0, "pct": 0}), ("get_warnings", []),
+        for target, value in (("get_active_program", program), ("get_current_week_sessions", list(sessions)),
+                              ("get_unlogged_sessions", [{"id": i, "week_number": w, "day_number": d}
+                                                         for i, w, d in unlogged]),
+                              ("get_adherence", {"prescribed": prescribed, "logged": 0, "pct": 0}), ("get_warnings", []),
                               ("get_lift_ratios", {}), ("get_goal_progress", None),
                               ("get_saved_session_count", saved)):
             stack.enter_context(patch(f"web.queries.dashboard.{target}", return_value=value))
@@ -257,7 +260,8 @@ def test_dashboard_puts_the_next_unlogged_session_first_with_its_exercises():
     detail = {"id": 12, "week_number": 1, "day_number": 2, "session_label": "Clean day",
               "exercises": [{"exercise_name": "Clean", "sets": 4, "reps": 2, "absolute_weight_kg": 90.0,
                              "complex_id": None, "notes": None}]}
-    r, fetch = _dashboard(_program(), sessions=[_session(11, 1, logged=True), _session(12, 2)], session_detail=detail)
+    r, fetch = _dashboard(_program(), sessions=[_session(11, 1, logged=True), _session(12, 2)],
+                          unlogged=[(12, 1, 2)], session_detail=detail)
     assert r.status_code == 200 and "Next session · Week 1 · Day 2" in r.text
     assert "Clean day" in r.text and "90 kg" in r.text and 'href="/log/12"' in r.text
     assert fetch.call_args.args[1] == 12
@@ -266,10 +270,38 @@ def test_dashboard_puts_the_next_unlogged_session_first_with_its_exercises():
 def test_dashboard_rolls_the_next_session_into_next_week():
     from datetime import date
     r, fetch = _dashboard(_program(start_date=date.today().isoformat()),          # week 1 of 6
-                          sessions=[_session(11, 1, logged=True)], next_week=[_session(21, 1)],
+                          sessions=[_session(11, 1, logged=True)], unlogged=[(21, 2, 1)],
                           session_detail={"id": 21, "week_number": 2, "day_number": 1,
                                           "session_label": "W2", "exercises": []})
     assert fetch.call_args.args[1] == 21 and "Next session · Week 2 · Day 1" in r.text
+    assert "behind)" not in r.text
+
+
+def test_dashboard_offers_the_skipped_sessions_first():
+    """UX-18: a week behind, the next session is the oldest unlogged one, with the count behind."""
+    from datetime import date, timedelta
+    start = (date.today() - timedelta(days=15)).isoformat()                       # week 3 of 6
+    r, fetch = _dashboard(_program(start_date=start), unlogged=[(12, 2, 3), (13, 2, 4), (21, 3, 1)],
+                          session_detail={"id": 12, "week_number": 2, "day_number": 3, "session_label": "Late one",
+                                          "exercises": []})
+    assert fetch.call_args.args[1] == 12 and "Next session · Week 2 · Day 3" in r.text
+    assert "(2 behind)" in r.text and "Block finished" not in r.text
+
+
+def test_dashboard_prompts_to_complete_a_finished_block():
+    """UX-19: everything logged, or the last week is past — and neither for a program with no sessions."""
+    from datetime import date, timedelta
+    today = date.today().isoformat()
+    r, fetch = _dashboard(_program(start_date=today), prescribed=8)
+    assert "Block finished" in r.text and "Review and complete" in r.text
+    fetch.assert_not_called()
+    r, _ = _dashboard(_program(start_date=today))
+    assert "Review and complete" not in r.text
+    detail = {"id": 9, "week_number": 6, "day_number": 4, "session_label": "Last", "exercises": []}
+    for days, over in ((41, False), (42, True)):                                  # 6 weeks = 42 days
+        start = (date.today() - timedelta(days=days)).isoformat()
+        r, _ = _dashboard(_program(start_date=start), unlogged=[(9, 6, 4)], session_detail=detail, prescribed=24)
+        assert ("6 weeks are over" in r.text and "1 session is still unlogged" in " ".join(r.text.split())) is over
 
 
 def test_dashboard_shows_a_draft_as_a_draft():
@@ -351,8 +383,8 @@ def test_program_detail_opens_the_current_week_of_an_active_program():
              patch("web.queries.dashboard.get_athlete_timezone", return_value="UTC"):
             r = _client.get("/program/1")
         assert r.status_code == 200
-        return re.findall(r"<details[^>]*\bopen\b[^>]*>\s*<summary[^>]*>\s*<div[^>]*>\s*"
-                          r'<span class="font-semibold">Week (\d+)</span>', r.text)
+        return re.findall(r"<details[^>]*\sopen\b[^>]*>\s*<summary[^>]*>\s*<div[^>]*>\s*"
+                          r'<h2 class="text-lg font-semibold">Week (\d+)</h2>', r.text)
 
     assert open_weeks("active") == ["3"]
     assert open_weeks("draft") == ["1"]
@@ -380,6 +412,115 @@ def test_program_detail_shows_the_coach_brief_only_when_present():
                      "Lift emphasis:</span> C&amp;J-biased",                 # form labels, not raw values
                      "Technical faults:</span> Slow turnover"):
         assert fragment in text, fragment
+
+
+def _program_page(program, weeks=None, volume=(), **extra):
+    """GET the program page; `extra` patches the route's other reads by dotted name under web.queries."""
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        for target, value in (("program.get_program", program), ("program.get_program_weeks", weeks or _week_data()),
+                              ("program.get_program_volume_by_week", list(volume)),
+                              *((k.replace("__", "."), v) for k, v in extra.items())):
+            stack.enter_context(patch(f"web.queries.{target}", return_value=value))
+        r = _client.get("/program/1")
+    assert r.status_code == 200, r.text[:300]
+    return " ".join(r.text.split())
+
+
+def test_activating_names_the_program_it_replaces():
+    """UX-29, with the draft's own warning first when it has one."""
+    import html
+    draft = _program(status="draft", rationale="# Review Before Activating\n1 session(s)…")
+    replaces = {"name": 'Base "A"', "unlogged": 3}
+    text = html.unescape(_program_page(draft, dashboard__get_program_to_replace=replaces))
+    assert "Activate anyway? This replaces your active program \"Base \"A\"\", which has 3 unlogged sessions." in text
+    text = html.unescape(_program_page(_program(status="draft"), dashboard__get_program_to_replace={**replaces, "unlogged": 0}))
+    assert 'hx-confirm="This replaces your active program "Base "A"". It will be marked superseded."' in text
+    assert "Activate anyway…" not in text
+    assert "This replaces" not in _program_page(_program(status="draft"))
+
+
+def test_completing_says_how_many_sessions_are_unlogged():
+    """UX-30."""
+    weeks = _week_data()
+    second = {**weeks[0]["sessions"][0], "id": 2, "day_number": 2, "log_id": 7}
+    weeks[0]["sessions"].append(second)
+    assert "1 of 2 sessions logged — complete anyway?" in _program_page(_program(), weeks)
+    assert "Every session is logged" in _program_page(_program(), [{"week_number": 1, "sessions": [second]}])
+    from web.app import templates
+    swapped = templates.get_template("partials/program_actions.html").render(program=_program())
+    assert "Mark this program as complete" in swapped                 # the swap after Activate has no counts
+
+
+def test_program_page_marks_the_next_and_the_flagged_sessions():
+    """UX-25 / UX-47: a flagged session links to Checks; without an audit it is only marked."""
+    weeks = _week_data()
+    weeks[0]["sessions"].insert(0, {**weeks[0]["sessions"][0], "id": 5, "day_number": 0, "log_id": 3})
+    text = _program_page(_program(), weeks)
+    assert text.count('id="next"') == 1 and text.index('id="next"') > text.index("✓ Logged")
+    assert "Needs review" not in text and 'id="next"' not in _program_page(_program(status="draft"), weeks)
+    audit = {"counts": {"error": 1, "warning": 0}, "findings": [
+        {"severity": "error", "check": "slots", "message": "m", "week": 1, "day": 1, "exercise": None}]}
+    flagged = {"program__get_flagged_sessions": {(1, 1)}}
+    text = _program_page(_program(status="draft", generation_params={"audit": audit}), weeks, **flagged)
+    assert text.count("Needs review") == 1 and 'href="#checks"' in text and 'id="checks"' in text
+    text = _program_page(_program(status="draft"), weeks, **flagged)
+    assert text.count("Needs review") == 1 and 'href="#checks"' not in text
+
+
+def test_week_header_shows_the_weeks_comp_lift_range_and_deload():
+    """UX-73: working sets of every session; warm-ups, accessories and complexes left out."""
+    def ex(name, pct, comp=True, warm=False, complex_id=None):
+        return {"exercise_order": 1, "exercise_name": name, "sets": 3, "reps": 2, "intensity_pct": pct,
+                "absolute_weight_kg": 80.0, "rpe_target": 8.0, "rest_seconds": 120, "selection_rationale": None,
+                "is_comp_lift": comp, "is_warmup": warm, "complex_id": complex_id}
+    base = _week_data()[0]["sessions"][0]
+    weeks = [{"week_number": 1, "sessions": [
+        {**base, "id": 1, "exercises": [ex("Snatch", 55, warm=True), ex("Snatch", 70), ex("Snatch Pull", 100, comp=False)]},
+        {**base, "id": 2, "day_number": 2, "exercises": [ex("Clean & Jerk", 85.5), ex("Complex", 90, complex_id=4)]}]},
+             {"week_number": 2, "sessions": [{**base, "id": 3, "week_number": 2, "exercises": [ex("Snatch", 65)]}]}]
+    params = {"resume": {"plan": {"weekly_targets": [{"week_number": 1, "is_deload": False},
+                                                     {"week_number": 2, "is_deload": True}]}}}
+    text = _program_page(_program(generation_params=params), weeks)
+    assert "comp lifts 70–85.5%" in text and "comp lifts 65%" in text
+    assert text.count(">Deload</span>") == 1 and text.index(">Deload</span>") > text.index("Week 2</h2>")
+    assert "comp lifts" not in _program_page(_program())               # rows without the flag
+
+
+def test_program_table_prints_rpe_once_and_keeps_the_gym_data_on_a_phone():
+    """UX-48 / UX-59."""
+    weeks = _week_data()
+    row = weeks[0]["sessions"][0]["exercises"][0]
+    text = _program_page(_program(), weeks)
+    assert "75% · RPE 7.5 · 3 min rest" in text and ">7.5</td>" in text
+    row.update(absolute_weight_kg=None, rpe_target=8, rest_seconds=100, intensity_pct=None)
+    text = _program_page(_program(), weeks)
+    assert "load by feel\">RPE 8.0</span>" in text and "RPE RPE" not in text and "RPE 8 · 100 s rest" in text
+
+
+def test_volume_chart_is_named_and_in_the_viewers_unit():
+    """UX-55 / UX-67."""
+    volume = [{"week": 1, "prescribed": 1000, "actual": None}, {"week": 2, "prescribed": 1200, "actual": 900}]
+    text = _program_page(_program(), volume=volume)
+    assert "Week 1: 1000 kg prescribed. Week 2: 1200 kg prescribed, 900 kg logged." in text
+    assert '"100000 kg".split' in text
+    client = TestClient(app)
+    client.cookies.set("session", _make_session_cookie({"athlete_id": 1, "athlete_name": "Test", "unit": "lb"}))
+    with patch("web.queries.program.get_program", return_value=_program()), \
+         patch("web.queries.program.get_program_weeks", return_value=_week_data()), \
+         patch("web.queries.program.get_program_volume_by_week", return_value=volume):
+        r = client.get("/program/1")
+    assert '"220462 lb".split' in r.text
+
+
+def test_program_page_opens_only_the_content_for_print():
+    """UX-69: the weeks and the rationale carry data-print-open; "Why" and Checks don't."""
+    import re
+    weeks = _week_data()
+    weeks[0]["sessions"][0]["exercises"][0]["selection_rationale"] = "Because."
+    text = _program_page(_program(rationale="# Why\nText"), weeks)
+    assert len(re.findall(r"<details data-print-open", text)) == 2
+    assert text.count("<details") > 2 and "afterprint" in text and "beforeprint" in text
 
 
 def test_program_detail_404_for_missing():
@@ -1295,7 +1436,7 @@ def test_complete_emits_single_oob_status_badge():
     n_badges = body.count('id="status-badge"')
     assert n_badges == 1, f"expected exactly one #status-badge, got {n_badges}"
     assert 'hx-swap-oob="true"' in body, "the badge must be swapped out-of-band into the header"
-    assert "completed" in body
+    assert ">Completed</span>" in body
 
 
 def test_complete_with_no_make_rate_logged_renders_not_logged():
@@ -1374,6 +1515,20 @@ def test_logout_shown_for_a_logged_in_athlete():
     html = _render_base({"athlete_id": 1, "athlete_name": "Test"})
     assert html.count('action="/logout"') == 2, "desktop and mobile nav both have one"
     assert "Test" in html, "the profile link shows the athlete name"
+
+
+def test_nav_marks_the_section_being_viewed():
+    """UX-20: once per nav (desktop, mobile); a sub-page marks its section, not the dashboard."""
+    import re
+    with patch("web.queries.program.get_all_programs", return_value=[]):
+        listing = _client.get("/program").text
+    with patch("web.queries.program.get_program", return_value=_program()), \
+         patch("web.queries.program.get_program_weeks", return_value=_week_data()), \
+         patch("web.queries.program.get_program_volume_by_week", return_value=[]):
+        detail = _client.get("/program/1").text
+    for page in (listing, detail):
+        assert re.findall(r'<a href="([^"]+)" aria-current="page"', page) == ["/program", "/program"]
+        assert 'href="#main"' in page and '<main id="main"' in page
 
 
 def test_nav_links_still_render_for_anonymous():
@@ -1819,7 +1974,7 @@ def test_abandon_response_leaves_no_action_buttons():
     assert "Complete program" not in r.text
     assert '/program/1/abandon"' not in r.text, "the Abandon button must be gone after abandoning"
     assert "Export CSV" in r.text, "exports stay available on an abandoned program"
-    assert "abandoned" in r.text
+    assert ">Abandoned</span>" in r.text
 
 
 def test_abandon_409_when_already_completed():
@@ -1907,7 +2062,7 @@ def test_outcome_card_is_not_duplicated_in_the_templates():
     tpl_dir = Path(__file__).parent.parent / "web" / "templates"
     with_heading = sorted(
         p.name for p in tpl_dir.rglob("*.html")
-        if "Program Outcome</h3>" in p.read_text(encoding="utf-8")
+        if "Program Outcome</h2>" in p.read_text(encoding="utf-8")
     )
     assert with_heading == ["outcome_card.html"], \
         f"the outcome card markup should live in one file, found it in {with_heading}"
@@ -1986,6 +2141,13 @@ def test_share_page_caps_the_number_of_programs():
 
 def test_share_page_needs_at_least_one_id():
     assert _client.get("/program/share.html").status_code == 422
+
+
+def test_share_page_has_no_hardcoded_block_text_and_prints_every_week():
+    """UX-52."""
+    src = (Path(__file__).parent.parent / "web" / "templates" / "share_page.html").read_text(encoding="utf-8")
+    assert "Blocks 2 and 3" not in src and "Math.round(kg)} kg" not in src
+    assert ".ph-general_prep" in src and "@media print" in src and "beforeprint" in src
 
 
 def test_program_actions_link_to_the_share_page():
@@ -2070,6 +2232,9 @@ def test_status_reports_a_clean_program_as_generated():
     done = _program(status="draft", id=42, generation_params=_RESUME_PARAMS, rationale="# Why this block\n…")
     r = _status({"status": "done", "program_id": 42, "error": None, "duration_seconds": 300}, program=done)
     assert "Program generated" in r.text and "Stopped" not in r.text
+    assert "Review &amp; activate" in r.text                            # UX-33
+    r = _status({"status": "done", "program_id": None, "error": None, "duration_seconds": 3})
+    assert "Test run finished" in r.text and "Program generated" not in r.text
 
 
 def test_a_failed_job_links_the_draft_it_left():
@@ -2140,3 +2305,216 @@ def test_exercise_why_reads_label_lists_and_bare_numbers():
     assert out["why"] == "Fixes the pull and the catch." and [s["title"] for s in out["sources"]] == ["A", "B"]
     assert exercise_why({"selection_rationale": None}, srcs) is None
 
+
+
+# ── BUG-42: a session can't be logged while it is being regenerated ──────────
+
+def _submit_log(slot, existing=None):
+    with patch("web.queries.log_session.get_session_with_exercises", return_value=_session_detail()), \
+         patch("web.queries.log_session.get_existing_log", side_effect=[existing, _log()]), \
+         patch("web.queries.log_session.create_session_log", return_value=10) as create, \
+         patch("web.queries.log_session.update_session_log", return_value=None), \
+         patch("web.queries.log_session.get_logged_exercises", return_value=[]), \
+         patch("web.routers.log_session.get_athlete_timezone", return_value="UTC"), \
+         patch("web.jobs.running_regeneration", return_value=slot):
+        return _client.post("/log/1", data={"overall_rpe": "7"}, headers={"HX-Request": "true"}), create
+
+
+def test_logging_a_session_being_regenerated_is_refused():
+    r, create = _submit_log({"program_id": 1, "week": 1, "day": 1})
+    assert r.status_code == 409 and "being regenerated" in r.text and not create.called
+    r, create = _submit_log({"program_id": 1, "week": 2, "day": 1})            # another session's regenerate
+    assert r.status_code == 200 and create.called
+    r, _ = _submit_log({"program_id": 1, "week": 1, "day": 1}, existing=_log())   # editing a saved log
+    assert r.status_code == 200
+
+
+# ── BUG-44: a program name outside Latin-1 still exports ─────────────────────
+
+def test_program_csv_export_with_a_non_latin_name():
+    def disposition(name):
+        with patch("web.routers.export.get_program_for_export", return_value=(_program(name=name), [])):
+            r = _client.get("/export/program/1.csv")
+        assert r.status_code == 200, name
+        return r.headers["content-disposition"]
+    assert disposition("Block 1: Base") == 'attachment; filename="Block 1 Base.csv"'
+    assert disposition("Программа 强 2") == (
+        'attachment; filename="2.csv"; '
+        "filename*=UTF-8''%D0%9F%D1%80%D0%BE%D0%B3%D1%80%D0%B0%D0%BC%D0%BC%D0%B0%20%E5%BC%BA%202.csv")
+    assert disposition("强").startswith('attachment; filename="program.csv"; filename*=')
+    assert disposition("!!!") == 'attachment; filename="program.csv"'
+
+
+# ── BUG-46: a draft still being written can't be activated ───────────────────
+
+def _activate(running, **program):
+    draft = _program(status="draft", **program)
+    with patch("web.queries.program.get_program", side_effect=[draft, _program()]), \
+         patch("web.queries.program.activate_program", return_value=None) as act, \
+         patch("web.jobs.generation_running", return_value=running):
+        return _client.post("/program/1/activate", headers={"HX-Request": "true"}), act
+
+
+def test_activate_409_while_the_draft_is_being_generated():
+    resumed = {"rationale": "# Generation Aborted — Time Limit", "generation_params": {"resume": {"plan": {}}}}
+    for unfinished in ({"rationale": None}, resumed):
+        r, act = _activate(True, **unfinished)
+        assert r.status_code == 409 and "generation is running" in r.text and not act.called
+        r, act = _activate(False, **unfinished)
+        assert r.status_code == 200 and act.called
+    r, act = _activate(True, rationale="# Why this block")         # finished; the job is another draft's
+    assert r.status_code == 200 and act.called
+
+
+# ── BUG-48: the generate page and a session regenerate ───────────────────────
+
+_REGEN = {"program_id": 5, "week": 2, "day": 3}
+
+
+def test_generate_page_shows_a_regenerate_as_one():
+    from contextlib import ExitStack
+    with ExitStack() as stack, \
+         patch("web.queries.program.get_all_programs", return_value=[]), \
+         patch("web.queries.program.get_macrocycle_view", return_value=None), \
+         patch("web.jobs.get_inflight_job_id", return_value="abc123"), \
+         patch("web.jobs.running_regeneration", return_value=_REGEN):
+        _generate_page_patches(stack)
+        r = _client.get("/generate")
+    text = " ".join(r.text.split())
+    assert "Regenerating week 2 day 3 of" in text and 'hx-get="/generate/status/abc123"' in text
+
+
+def test_status_of_a_regenerate_never_claims_a_program():
+    draft = _program(status="draft", id=43, generation_params=_RESUME_PARAMS, rationale=None)
+    done = _status({"status": "done", "program_id": 5, "error": None, "regen": {**_REGEN, "ok": True}})
+    assert "Regenerated" in done.text and "Program generated" not in done.text and "hx-get" not in done.text
+    failed = _status({"status": "failed", "program_id": 5, "error": "No new version", "regen": _REGEN}, draft=draft)
+    assert "No new version" in failed.text and "The session was not changed" in failed.text
+    assert "/program/43" not in failed.text                                    # an unrelated stopped draft
+
+
+# ── BUG-50 / BUG-51 / SEC-2: setup ───────────────────────────────────────────
+
+def test_setup_rejects_an_implausible_max_and_a_long_email():
+    for fields, message in (({"max_snatch": "1050"}, "Snatch max"), ({"max_snatch": "-80"}, "Snatch max"),
+                            ({"max_clean_and_jerk": "nan"}, "Clean &amp; Jerk max"),
+                            ({"email": "a" * 300 + "@x.org"}, "Email must be")):
+        with patch("web.queries.setup.username_taken", return_value=False), \
+             patch("web.queries.setup.create_athlete", return_value=1) as create:
+            r = _client.post("/setup", data=_setup_form(**fields))
+        assert r.status_code == 422 and message in r.text and not create.called, fields
+
+
+def test_setup_username_race_is_a_form_error():
+    import asyncpg
+    with patch("web.queries.setup.username_taken", return_value=False), \
+         patch("web.queries.setup.create_athlete", side_effect=asyncpg.UniqueViolationError("dup")), \
+         patch("web.queries.setup.create_maxes", return_value=None) as maxes:
+        r = _client.post("/setup", data=_setup_form(max_snatch="100"))
+    assert r.status_code == 422 and "is already taken" in r.text and not maxes.called
+
+
+def _setup_requests(login_exists, session=None):
+    client = TestClient(app, follow_redirects=False)
+    if session:
+        client.cookies.set("session", _make_session_cookie(session))
+    with patch.object(get_settings(), "allow_signup", False), \
+         patch("web.queries.setup.any_login_exists", return_value=login_exists), \
+         patch("web.queries.setup.username_taken", return_value=False), \
+         patch("web.queries.setup.create_athlete", return_value=42) as create, \
+         patch("web.queries.setup.create_maxes", return_value=None):
+        return client.get("/setup"), client.post("/setup", data=_setup_form()), create
+
+
+def test_closed_signup_blocks_visitors_only():
+    page, post, create = _setup_requests(login_exists=True)
+    assert page.status_code == post.status_code == 303 and not create.called
+    assert page.headers["location"] == post.headers["location"] == "/login?error=signup_closed"
+    assert "New accounts are closed" in _unauthed.get("/login?error=signup_closed").text
+    # a plain logged-in athlete is no exception
+    assert not _setup_requests(login_exists=True, session={"athlete_id": 1})[2].called
+
+
+def test_closed_signup_keeps_first_run_and_admin_setup_open():
+    for login_exists, session in ((False, None), (True, {"athlete_id": 1, "is_admin": True})):
+        page, post, create = _setup_requests(login_exists, session)
+        assert page.status_code == 200 and post.headers["location"] == "/" and create.called
+
+
+# ── PERF-10 / PERF-16 / SEC-5 ────────────────────────────────────────────────
+
+def test_the_dummy_hash_costs_what_a_real_one_does():
+    import bcrypt
+    from web.routers.auth import _TIMING_DUMMY_HASH
+    assert _TIMING_DUMMY_HASH.split("$")[:3] == bcrypt.gensalt().decode().split("$")[:3]
+    assert bcrypt.checkpw(b"timing-equalizer-dummy", _TIMING_DUMMY_HASH.encode())
+
+
+def test_login_checks_the_password_off_the_event_loop():
+    import asyncio
+    seen = []
+
+    def verify(plain, hashed):
+        try:
+            asyncio.get_running_loop()
+            seen.append("loop")
+        except RuntimeError:
+            seen.append("thread")
+        return False
+    with patch("web.routers.auth.async_fetch_one", return_value=None), \
+         patch("web.routers.auth.verify_password", side_effect=verify):
+        _unauthed.post("/login", data={"username": "ghost", "password": "x" * 10})
+    assert seen == ["thread"]
+
+
+def test_pages_and_assets_are_compressed():
+    for path in ("/login", "/static/tailwind.css"):
+        r = _unauthed.get(path, headers={"Accept-Encoding": "gzip"})
+        assert r.status_code == 200 and r.headers.get("content-encoding") == "gzip", path
+        assert "Accept-Encoding" in r.headers.get("vary", ""), path
+    assert "content-encoding" not in _unauthed.get("/login", headers={"Accept-Encoding": "identity"}).headers
+
+
+def test_the_csp_allows_only_what_the_templates_use():
+    import re
+    csp = _unauthed.get("/login").headers["content-security-policy"]
+    for directive in ("default-src 'self'", "object-src 'none'", "base-uri 'self'", "frame-ancestors 'none'"):
+        assert directive in csp
+    assert "unsafe-eval" not in csp
+    # what would need 'unsafe-eval': hx-on, js: values, an hx-trigger filter
+    needs_eval = re.compile("hx-on|hx-va(ls|rs)=.js:|hx-trigger=.[^>]*[[]")
+    templates = Path(__file__).parent.parent / "web" / "templates"
+    assert not [p.name for p in templates.rglob("*.html") if needs_eval.search(p.read_text(encoding="utf-8"))]
+
+
+def test_allow_signup_setting_defaults_to_open():
+    from shared.config import Settings
+    for value, expected in ((None, True), ("", True), ("true", True), ("false", False), ("0", False), ("No", False)):
+        with patch.dict(os.environ, {} if value is None else {"ALLOW_SIGNUP": value}):
+            if value is None:
+                os.environ.pop("ALLOW_SIGNUP", None)
+            assert Settings().allow_signup is expected, value
+
+
+def test_login_offers_signup_only_when_it_is_open():
+    link = 'href="/setup"'
+    assert link in _unauthed.get("/login").text
+    with patch.object(get_settings(), "allow_signup", False):
+        with patch("web.routers.auth.get_async_pool", return_value=MagicMock()):
+            for exists in (True, False):                             # False: a new install's first account
+                with patch("web.routers.auth.any_login_exists", return_value=exists):
+                    assert (link in _unauthed.get("/login").text) is not exists
+        with patch("web.routers.auth.get_async_pool", side_effect=RuntimeError("no pool")):
+            r = _unauthed.get("/login")
+            assert r.status_code == 200 and link not in r.text
+
+
+def test_a_log_whose_program_was_deleted_has_no_session_form():
+    def remove(session):
+        with patch("web.queries.log_session.get_log_by_id", return_value={**_log(), "session_id": None}), \
+             patch("web.queries.log_session.delete_exercise_log", return_value=None), \
+             patch("web.queries.log_session.get_session_with_exercises", return_value=session), \
+             patch("web.queries.log_session.get_logged_exercises", return_value=[_tle()]):
+            return _client.delete("/log/10/exercise/5").text
+    assert 'hx-post="/log/"' not in remove(None) and 'hx-post="/log/10/exercise"' in remove(None)
+    assert 'hx-post="/log/1"' in remove(_session_detail())

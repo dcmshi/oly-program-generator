@@ -1348,6 +1348,33 @@ def test_themed_pairs_clear_aa():
     assert not failures, "accent pairs below 4.5:1: " + "; ".join(failures)
 
 
+def test_small_accent_text_clears_aa():
+    """UX-53: the pairs build_palette audits all pass, its palette is the one in
+    the config, and no template prints text in a shade that fails on every surface."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("build_palette", _WEB / "tailwind" / "build_palette.py")
+    bp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bp)
+    failures = [f"text-{fg} on {bg} = {ratio:.2f}:1" for fg, bg, ratio in bp.audit() if ratio < bp.AA_TEXT]
+    assert not failures, "; ".join(failures)
+    p = _palette()
+    for token, value in bp.SURFACES.items():
+        assert p[token].lower() == value.lower(), f"{token} drifted from tailwind.config.js"
+    weak = re.compile(r"(?<![:\w-])text-(?:amber-[456]00|red-[45]00|green-[456]00|blue-[45]00|yellow-600)\b")
+    found = {f"{t.name}: {m}" for t in (_WEB / "templates").rglob("*.html") for m in weak.findall(t.read_text(encoding="utf-8"))}
+    assert not found, f"accent text below AA: {sorted(found)}"
+
+
+def test_date_and_phase_filters():
+    """UX-64 / UX-65."""
+    from datetime import date, datetime
+
+    from web.app import _fmt_date, _phase_label
+    assert _fmt_date(date(2026, 1, 5)) == _fmt_date(datetime(2026, 1, 5, 9)) == _fmt_date("2026-01-05") == "5 Jan 2026"
+    assert _fmt_date(None) == "—" and _fmt_date("soon") == "soon"
+    assert _phase_label("general_prep") == "General prep" and _phase_label(None) == "—"
+
+
 # ── FE-L2: one compiled stylesheet, no overrides, no inline handlers ──────────
 
 def test_no_important_overrides_anywhere():
@@ -1470,8 +1497,8 @@ def test_toggle_edit_syncs_aria_expanded():
 
 def test_program_delete_button_visible_without_hover():
     tpl = (Path(__file__).parent.parent / "web" / "templates" / "program_list.html").read_text(encoding="utf-8")
-    assert "opacity-60 focus:opacity-100 sm:opacity-0" in tpl, \
-        "the ✕ must be visible below sm — touch devices have no hover"
+    assert "opacity-60" not in tpl and "sm:opacity-0" in tpl, \
+        "the ✕ must be at full strength below sm — touch devices have no hover, and dimming it fails 3:1 (UX-53)"
     assert "sm:group-hover:opacity-100" in tpl, "keep the hover reveal on pointer widths"
     assert "sm:focus:opacity-100" in tpl, \
         "sm:opacity-0 outranks an unprefixed focus: variant, so focus needs the prefix too"
@@ -1480,13 +1507,13 @@ def test_program_delete_button_visible_without_hover():
 # ── FE-M4: the exit link must not claim to save ──────────────────────────────
 
 def test_done_link_is_not_labelled_as_a_save():
-    """It is an <a href> to the program page — everything was already persisted
+    """It is an <a href> to the dashboard (UX-24) — everything was already persisted
     over HTMX — but the label read "Save Session ✓", which implies unsaved work
     and trains users to fear leaving the page."""
     tpl = (Path(__file__).parent.parent / "web" / "templates" / "partials"
            / "exercise_log_section.html").read_text(encoding="utf-8")
     assert "Save Session" not in tpl
-    assert "Done — back to program" in tpl
+    assert "Done — back to dashboard" in tpl
 
 
 # ── FE-M3: every HTMX action shows an in-flight state ────────────────────────
@@ -1626,6 +1653,21 @@ def test_share_sources_resolve_citation_labels_to_titles():
     assert "DISTINCT ON" in calls[0] and "_kept" in calls[0] and "program_id = $1" in calls[0]
 
 
+def test_flagged_sessions_are_the_kept_final_attempts():
+    """UX-47: read through the shared final-attempt query (REFAC-3)."""
+    from web.queries.program import get_flagged_sessions
+    seen = []
+
+    async def fake_all(conn, sql, *params):
+        seen.append((sql, params))
+        return [{"week_number": 1, "day_number": 2, "outcome": "flagged"},
+                {"week_number": 1, "day_number": 3, "outcome": "success"},
+                {"week_number": 2, "day_number": 1, "outcome": "failed"}]
+    with patch("web.async_db.async_fetch_all", fake_all):
+        assert asyncio.run(get_flagged_sessions(MagicMock(), 40)) == {(1, 2)}
+    assert "_kept" in seen[0][0] and "_superseded" in seen[0][0] and seen[0][1] == (40,)
+
+
 def test_share_data_refuses_programs_of_another_athlete():
     from web.queries import share as qs
 
@@ -1661,3 +1703,100 @@ def test_history_summary_reports_the_make_rate_over_logged_entries():
     assert (out["make_rate_pct"], out["make_rate_n"]) == (75, 2)
     assert compute_history_summary([{"weight_kg": None, "make_rate": None}])["make_rate_pct"] is None
 
+
+
+# ── BUG-42 / BUG-48: telling a session regenerate from a generation ──────────
+
+def _regen_job(status, result=None, function="run_session_regeneration"):
+    job = _fake_job(args=(7, 5, 2, 3), status=status)
+    job.info.return_value.function = function
+    job.result = AsyncMock(side_effect=result) if isinstance(result, Exception) else AsyncMock(return_value=result)
+    return job
+
+
+def _guarded(job, call):
+    pool = MagicMock(get=AsyncMock(return_value=b"jid"), delete=AsyncMock())
+    with patch.object(jobs, "_arq_pool", pool), patch("arq.jobs.Job", return_value=job):
+        return asyncio.run(call())
+
+
+def test_running_regeneration_names_the_slot():
+    from arq.jobs import JobStatus
+    slot = {"program_id": 5, "week": 2, "day": 3}
+    for status in (JobStatus.queued, JobStatus.in_progress):
+        assert _guarded(_regen_job(status), lambda: jobs.running_regeneration(7)) == slot
+    assert _guarded(_regen_job(JobStatus.complete), lambda: jobs.running_regeneration(7)) is None
+    generation = _regen_job(JobStatus.in_progress, function="run_generation")
+    assert _guarded(generation, lambda: jobs.running_regeneration(7)) is None
+    with patch.object(jobs, "_arq_pool", None):
+        assert asyncio.run(jobs.running_regeneration(7)) is None
+
+
+def test_a_regenerate_job_is_marked_in_every_state():
+    from arq.jobs import JobStatus
+    slot = {"program_id": 5, "week": 2, "day": 3}
+
+    def status(job):
+        return _guarded(job, lambda: jobs.get_job_status("jid", 7))
+    assert status(_regen_job(JobStatus.in_progress))["regen"] == slot
+    done = status(_regen_job(JobStatus.complete, {"program_id": 5, "regen": {"ok": True, "status": "success"}}))
+    assert done["status"] == "done" and done["regen"] == {**slot, "ok": True, "status": "success"}
+    crashed = status(_regen_job(JobStatus.complete, RuntimeError("timeout")))
+    assert crashed["status"] == "failed" and crashed["regen"] == slot and "regenerate" in crashed["error"]
+    assert "regen" not in status(_regen_job(JobStatus.in_progress, function="run_generation"))
+
+
+# ── BUG-50: the log form's lower bounds hold on the server ───────────────────
+
+def test_negative_sets_and_loads_are_not_stored():
+    from web.queries import log_session as qls
+    captured = []
+
+    async def fake(conn, query, *args):
+        captured.append(args)
+        return 1
+    form = {"exercise_name": "Snatch", "sets_completed": "-4", "reps_per_set": "2,2", "weight_kg": "-80",
+            "prescribed_weight_kg": "-70"}
+    with patch("web.async_db.async_execute_returning", fake), patch("web.async_db.async_execute", fake), \
+         patch("web.async_db.async_fetch_one", new=AsyncMock(return_value=None)):
+        asyncio.run(qls.create_exercise_log(MagicMock(), 1, form))
+        asyncio.run(qls.update_exercise_log(MagicMock(), 5, form, 1))
+    created, updated = captured
+    assert created[3] == 2 and created[5] == 0.0 and created[9] is None     # sets from the reps list; no load
+    assert updated[0] == 2 and updated[2] == 0.0
+    assert qls._sets("5000") is None and qls._weight("620") == 620.0
+
+
+# ── BUG-51: losing the race for a username is a form error ───────────────────
+
+def test_update_username_race_is_a_value_error():
+    import asyncpg
+    import pytest
+    from web.queries import profile as qp
+    with patch("web.async_db.async_fetch_one", new=AsyncMock(return_value=None)), \
+         patch("web.async_db.async_execute", new=AsyncMock(side_effect=asyncpg.UniqueViolationError("dup"))), \
+         pytest.raises(ValueError, match="already taken"):
+        asyncio.run(qp.update_username(MagicMock(), 1, "paul"))
+
+
+# ── BUG-52: the psycopg2 completion work runs off the event loop ─────────────
+
+def test_completion_and_reflow_run_in_a_thread():
+    import threading
+
+    from web.queries import program as pq
+    threads = []
+
+    def work(value):
+        def run(*a, **k):
+            threads.append(threading.current_thread())
+            return value
+        return run
+    conn = MagicMock()
+    with patch("shared.db.get_connection", return_value=conn), \
+         patch("feedback.compute_outcome", work("outcome")), patch("feedback.save_outcome", work(None)), \
+         patch("macrocycle.reflow_after_completion", work({"finished": True})):
+        assert asyncio.run(pq.complete_program(MagicMock(), 1, 1)) == "outcome"
+        assert asyncio.run(pq.advance_macrocycle(1, "outcome")) == {"finished": True}
+    assert len(threads) == 3 and threading.main_thread() not in threads
+    assert conn.commit.call_count == 2 and conn.close.call_count == 2

@@ -84,6 +84,8 @@ logger = logging.getLogger(__name__)
 
 BASE_URL = "https://www.catalystathletics.com"
 PROGRESS_FILE = Path(__file__).parent / "sources" / "catalyst_progress.json"
+# --new-only: articles found but not ingested yet (BUG-61), same format
+CATALYST_PENDING_FILE = Path(__file__).parent / "sources" / "catalyst_pending.json"
 _CATALYST_PAGE_SIZE = 10  # Catalyst article listings paginate by 10 (?start=)
 
 # Categories selected for relevance — skipping Editorial, Mental/Emotional,
@@ -258,12 +260,24 @@ def catalyst_page_category(html: str) -> str | None:
     return cat.group(1).strip() if cat else None
 
 
-def collect_new_catalyst_urls(known_urls: set[str], category_names: set[str]) -> list[tuple[str, str]]:
+def collect_new_catalyst_urls(known_urls: set[str], category_names: set[str],
+                              pending_file: Path | None = None) -> list[tuple[str, str]]:
     """(url, category) for index articles newer than every known one, in a
-    crawled section or not yet filed."""
-    newest = max((catalyst_article_id(u) or 0 for u in known_urls), default=0)
+    crawled section or not yet filed.
+
+    `pending_file` remembers the articles an earlier run found but did not
+    ingest: once a newer one succeeded, "newer than every known one" never
+    offered them again (BUG-61). They are candidates until they are in
+    `known_urls`, whatever the index shows."""
+    known_ids = {aid for u in known_urls if (aid := catalyst_article_id(u)) is not None}
+    newest = max(known_ids, default=0)
     logger.info(f"Newest ingested Catalyst article: #{newest}")
-    candidates: dict[int, str] = {}
+    candidates: dict[int, str] = {
+        aid: u for u in (load_progress(pending_file) if pending_file else ())
+        if (aid := catalyst_article_id(u)) is not None and aid not in known_ids
+    }
+    if candidates:
+        logger.info(f"Left over from earlier runs: {', '.join(f'#{aid}' for aid in sorted(candidates))}")
     previous: list[str] = []
     for page in range(NEW_ONLY_MAX_INDEX_PAGES):
         resp, _ = _get_with_retry(f"{CATALYST_INDEX_URL}?start={page * _CATALYST_PAGE_SIZE}", timeout=15)
@@ -285,13 +299,22 @@ def collect_new_catalyst_urls(known_urls: set[str], category_names: set[str]) ->
         previous = links
 
     selected = []
+    still_pending: set[str] = set()
+    crawled = {c["name"] for c in CATALYST_CATEGORIES.values()}
     for aid in sorted(candidates):
         url = candidates[aid]
-        resp, _ = _get_with_retry(url, timeout=15, cache=True)
+        resp, permanent = _get_with_retry(url, timeout=15, cache=True)
         if resp is None:
-            logger.warning(f"#{aid} unavailable this run — left for the next one ({url})")
+            if permanent:
+                logger.warning(f"#{aid} is gone ({url})")
+            else:
+                logger.warning(f"#{aid} unavailable this run — left for the next one ({url})")
+                still_pending.add(url)
             continue
         category = catalyst_page_category(resp.text)
+        # ours, even when this run's --categories leaves it out
+        if category == "" or category in category_names or category in crawled:
+            still_pending.add(url)
         if category == "":
             logger.info(f"#{aid} is not filed under a section yet — taking it ({url})")
             selected.append((url, "Uncategorised"))
@@ -299,6 +322,8 @@ def collect_new_catalyst_urls(known_urls: set[str], category_names: set[str]) ->
             selected.append((url, category))
         else:
             logger.info(f"#{aid} skipped: category {category!r} is not crawled ({url})")
+    if pending_file:
+        save_progress(still_pending, pending_file)
     return selected
 
 
@@ -881,14 +906,13 @@ def _ingest_article(article: dict, pipeline_components: dict, run_stats: dict,
 # ── Progress tracking ──────────────────────────────────────────
 
 def load_progress(path: Path = PROGRESS_FILE) -> set[str]:
-    if path.exists():
-        return set(json.loads(path.read_text()))
-    return set()
+    from shared.jsonio import read_json
+    return set(read_json(path, default=[]))
 
 
 def save_progress(ingested_urls: set[str], path: Path = PROGRESS_FILE):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(sorted(ingested_urls), indent=2))
+    from shared.jsonio import write_json_atomic
+    write_json_atomic(path, sorted(ingested_urls), indent=2)     # a torn file made every later run fail (UTIL-2)
 
 
 # ── Main ───────────────────────────────────────────────────────
@@ -949,7 +973,8 @@ def main():
     elif args.new_only:
         progress_file = PROGRESS_FILE
         all_urls = collect_new_catalyst_urls(
-            load_progress(progress_file), {CATALYST_CATEGORIES[k]["name"] for k in args.categories})
+            load_progress(progress_file), {CATALYST_CATEGORIES[k]["name"] for k in args.categories},
+            pending_file=CATALYST_PENDING_FILE)
         if not all_urls:
             logger.info("No new Catalyst articles.")
             return

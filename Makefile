@@ -127,7 +127,16 @@ AGENT_TESTS := \
 	tests/test_complexes.py \
 	tests/test_strength_curve.py \
 	tests/test_volume_tables.py \
-	tests/test_macrocycle.py
+	tests/test_macrocycle.py \
+	tests/test_macrocycle_properties.py \
+	tests/test_dosing_properties.py \
+	tests/test_units_properties.py \
+	tests/test_prompt_structure.py \
+	tests/test_concurrency.py \
+	tests/test_web_wiring.py \
+	tests/test_invariants_static.py \
+	tests/test_tasks.py \
+	tests/test_doctor.py
 
 INGESTION_TESTS := \
 	tests/test_chunker.py \
@@ -166,7 +175,8 @@ INGESTION_TESTS := \
 	tests/test_schema_enums.py \
 	tests/test_quarantine_chunks.py \
 	tests/test_dedupe_principles.py \
-	tests/test_ingestion_scripts.py
+	tests/test_ingestion_scripts.py \
+	tests/test_jsonio.py
 
 test: test-agent test-ingestion
 

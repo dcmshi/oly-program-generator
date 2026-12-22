@@ -182,16 +182,25 @@ async def update_password(conn, athlete_id: int, new_hash: str):
 
 
 async def update_username(conn, athlete_id: int, new_username: str):
+    """ValueError when the name is taken — found by the check, or by the UNIQUE
+    constraint when another request took it in between (BUG-51). The caller
+    must not query again after the latter: the transaction is aborted, and the
+    COMMIT that ends it rolls it back."""
+    from asyncpg import UniqueViolationError
     from web.async_db import async_execute, async_fetch_one
+    taken = f"Username '{new_username}' is already taken."
     existing = await async_fetch_one(
         conn,
         "SELECT id FROM athletes WHERE username = $1 AND id != $2",
         new_username, athlete_id,
     )
     if existing:
-        raise ValueError(f"Username '{new_username}' is already taken.")
-    await async_execute(
-        conn,
-        "UPDATE athletes SET username = $1, updated_at = NOW() WHERE id = $2",
-        new_username, athlete_id,
-    )
+        raise ValueError(taken)
+    try:
+        await async_execute(
+            conn,
+            "UPDATE athletes SET username = $1, updated_at = NOW() WHERE id = $2",
+            new_username, athlete_id,
+        )
+    except UniqueViolationError as e:
+        raise ValueError(taken) from e

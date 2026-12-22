@@ -302,6 +302,9 @@ def test_assess_attaches_previous_program_structure():
     assert structure["cycles"] == [{"label": "Deficit Cycle", "weeks": (1, 3)}, {"label": "General Cycle", "weeks": (8, 11)}]
     assert structure["most_used"] == most_used and structure["last_week_top_sets"] == top
     assert all(p[0] == 6 for sql, p in calls if "program_id = %s" in sql), "structure queries scoped to program 6"
+    # a jerk loaded off the jerk max is a top set too (BUG-31)
+    refs = next(p for sql, p in calls if "max(se.intensity_pct)" in sql)[2]
+    assert set(refs) == {"snatch", "clean", "clean_and_jerk", "jerk", "back_squat", "front_squat"}
 
 
 def test_assess_without_previous_program_makes_no_structure_queries():

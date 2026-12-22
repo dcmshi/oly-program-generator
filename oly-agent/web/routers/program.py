@@ -9,7 +9,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from max_test import MAX_TEST_LABEL
-from web.auth import get_current_athlete_id
+from web.auth import get_current_athlete_id, get_form_athlete_id
 from web.deps import get_db, limiter
 from web.options import MAX_KG
 from web.queries import program as q
@@ -112,12 +112,20 @@ async def program_detail(
     # FEAT-4 / GEN-3: loads behind the current maxes, or logs calling for a cut
     from web.queries.adapt import preview
     redose = await preview(conn, program)
+    editable = program["status"] in ("draft", "active")
+    # UX-47: the sessions saved with unresolved validation errors
+    flagged = await q.get_flagged_sessions(conn, program_id) if editable and weeks else set()
+    # UX-29: what activating this draft would supersede
+    replaces = None
+    if program["status"] == "draft":
+        from web.queries.dashboard import get_program_to_replace
+        replaces = await get_program_to_replace(conn, athlete_id, program_id)
     logger.info(f"Program {program_id} detail: {len(weeks)} weeks, status={program['status']}")
     return templates.TemplateResponse(request, "program.html", {
         "request": request, "program": program, "weeks": weeks, "volume_data": volume_data,
         "macro": macro, "current_week": current_week, "sources": sources, "redose": redose,
         # FEAT-1: swap / regenerate controls on a draft or the active program
-        "editable": program["status"] in ("draft", "active"),
+        "editable": editable, "flagged_sessions": flagged, "replaces": replaces,
         "can_regenerate": bool((program.get("generation_params") or {}).get("resume")),
         "max_test_label": MAX_TEST_LABEL,
     })
@@ -139,6 +147,15 @@ async def activate(
     # back to active carries stale outcome_summary/end_date (audit5 web-L1)
     if program["status"] != "draft":
         raise HTTPException(status_code=409, detail="Only a draft program can be activated")
+    # BUG-46: a draft the worker is writing (or resuming) has no finished
+    # rationale; activated, it could no longer be resumed if the run stopped.
+    # A finished draft can be activated while another job runs.
+    from web import jobs
+    unfinished = not (program.get("rationale") or "").strip() or q.is_resumable(program)
+    if unfinished and await jobs.generation_running(athlete_id):
+        logger.info(f"Activation of draft {program_id} refused: a generation is running for athlete {athlete_id}")
+        raise HTTPException(status_code=409,
+                            detail="A program generation is running — activate this draft when it finishes")
     from web.queries import dashboard as dq
 
     from shared.timeutil import today_in_tz
@@ -336,7 +353,7 @@ async def delete_max(
     request: Request,
     exercise_name: Annotated[str, Form(min_length=1, max_length=200)],
     conn=Depends(get_db),
-    athlete_id: int = Depends(get_current_athlete_id),
+    athlete_id: int = Depends(get_form_athlete_id),
 ):
     try:
         await q.delete_athlete_max(conn, athlete_id, exercise_name)
@@ -387,7 +404,7 @@ async def update_max(
     weight_kg: Annotated[float, Form(gt=0, le=MAX_KG / LB_TO_KG)],
     unit: Annotated[str, Form(pattern="^(kg|lb)$")] = "kg",
     conn=Depends(get_db),
-    athlete_id: int = Depends(get_current_athlete_id),
+    athlete_id: int = Depends(get_form_athlete_id),
 ):
     from web.queries import dashboard as dq
 

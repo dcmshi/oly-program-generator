@@ -95,16 +95,48 @@ def test_placeholder_secret_key_rejected():
     assert s.secret_key, "a random key should replace the rejected placeholder"
 
 
+# Suites that need Postgres or API keys, so they are in no Makefile list. The
+# ingestion conftest skips them on a bare `pytest` unless INTEGRATION_TESTS=1.
+_LIVE_SUITES = {
+    "oly-agent": set(),
+    "oly-ingestion": {"test_pipeline.py", "test_principle_extractor.py", "test_structured_loader.py",
+                      "test_vector_loader.py"},
+}
+
+
+def _makefile_suites(text: str, variable: str) -> list[str]:
+    import re
+
+    m = re.search(rf"^{variable} := \\\n((?:\t.*\n?)+)", text, re.M)
+    assert m, f"{variable} not found in the Makefile"
+    return re.findall(r"tests/(test_\w+\.py)", m.group(1))
+
+
 def test_makefile_runs_all_no_key_suites():
-    """INF-M2/M6: every no-key regression suite must be in the Makefile lists
-    (CI runs make test-agent / test-ingestion), and reset must wait for health."""
-    mk = (Path(__file__).parent.parent.parent / "Makefile").read_text(encoding="utf-8")
-    for suite in ("test_config", "test_formulas", "test_phase_progression",
-                  "test_log", "test_web_queries"):
-        assert f"tests/{suite}.py" in mk, f"agent suite {suite} missing from Makefile (INF-M2)"
-    for suite in ("test_ingest_web", "test_llm_helpers", "test_vector_loader_units"):
-        assert f"tests/{suite}.py" in mk, f"ingestion suite {suite} missing from Makefile (INF-M2)"
+    """INF-M2/M6, TEST-3: every tests/test_*.py is in its Makefile list (CI runs
+    those) or is a declared live suite, so a new file can't be orphaned; and
+    reset must wait for health."""
+    root = Path(__file__).parent.parent.parent
+    mk = (root / "Makefile").read_text(encoding="utf-8")
+    for subsystem, variable in (("oly-agent", "AGENT_TESTS"), ("oly-ingestion", "INGESTION_TESTS")):
+        listed, live = _makefile_suites(mk, variable), _LIVE_SUITES[subsystem]
+        on_disk = {p.name for p in (root / subsystem / "tests").glob("test_*.py")}
+        assert len(listed) == len(set(listed)), f"{variable} lists a suite twice"
+        assert not set(listed) & live, f"{variable} lists a suite that needs a DB or keys"
+        orphans = on_disk - set(listed) - live
+        assert not orphans, f"add to {variable} (or _LIVE_SUITES if it needs a DB / keys): {sorted(orphans)}"
+        gone = (set(listed) | live) - on_disk
+        assert not gone, f"{variable} / _LIVE_SUITES name missing files: {sorted(gone)}"
     assert "up -d --wait" in mk, "make reset must wait for container health (INF-M6)"
+
+
+def test_live_suites_are_guarded_on_a_bare_pytest_run():
+    """TEST-24: the conftest guard covers exactly the suites no list runs."""
+    import re
+
+    conftest = (Path(__file__).parent.parent.parent / "oly-ingestion" / "tests" / "conftest.py").read_text(encoding="utf-8")
+    guard = conftest[conftest.index("_LIVE_SUITES"):]
+    assert set(re.findall(r'"(test_\w+\.py)"', guard)) == _LIVE_SUITES["oly-ingestion"]
 
 
 def test_compose_pins_pgvector_image_version():
@@ -234,13 +266,13 @@ def test_openrouter_provider_rewrites_model_ids_and_picks_the_key():
         assert s.llm_model == "moonshotai/kimi-k3" and s.template_model == "anthropic/claude-sonnet-5"
         os.environ.pop("TEMPLATE_MODEL")
         os.environ.pop("LLM_MODEL")
-        with patch("shared.llm.Anthropic") as client_cls:
+        with patch("anthropic.Anthropic") as client_cls:
             create_llm_client(s)
         assert client_cls.call_args.kwargs == {"api_key": "sk-or-test", "base_url": OPENROUTER_BASE_URL,
                                            "timeout": 300.0, "max_retries": 0}   # our wrapper owns retries
 
         os.environ["LLM_BASE_URL"] = "https://proxy.example/api"
-        with patch("shared.llm.Anthropic") as client_cls:
+        with patch("anthropic.Anthropic") as client_cls:
             create_llm_client(Settings())
         assert client_cls.call_args.kwargs["base_url"] == "https://proxy.example/api"
 
@@ -282,7 +314,7 @@ def test_openrouter_provider_sort_routes_every_call():
     except ValueError:
         pass
 
-    with patch("shared.llm.Anthropic"):
+    with patch("anthropic.Anthropic"):
         client = create_llm_client(Settings(llm_provider="openrouter", openrouter_api_key="k",
                                             openrouter_provider_sort="throughput"))
     assert request_extras(client) == {"extra_body": {"provider": {"sort": "throughput", "require_parameters": True,
@@ -293,7 +325,7 @@ def test_openrouter_provider_sort_routes_every_call():
     saved = os.environ.get("OPENROUTER_PROVIDER_SORT")
     os.environ["OPENROUTER_PROVIDER_SORT"] = "none"
     try:
-        with patch("shared.llm.Anthropic"):
+        with patch("anthropic.Anthropic"):
             client = create_llm_client(Settings(llm_provider="openrouter", openrouter_api_key="k"))
         # no sort, but the ignore list still applies
         assert request_extras(client) == {"extra_body": {"provider": {"ignore": ["inference-net"]}}}
@@ -302,7 +334,7 @@ def test_openrouter_provider_sort_routes_every_call():
         if saved is not None:
             os.environ["OPENROUTER_PROVIDER_SORT"] = saved
 
-    with patch("shared.llm.Anthropic"):
+    with patch("anthropic.Anthropic"):
         client = create_llm_client(Settings(llm_provider="anthropic", anthropic_api_key="k"))
     create_message_with_retries(client, model="m", max_tokens=1, messages=[])
     assert "extra_body" not in client.messages.create.call_args.kwargs
@@ -342,6 +374,35 @@ def test_reasoning_defaults_follow_the_default_model_only():
     assert (s.generation_thinking, s.generation_effort) == ("adaptive", "high")
     s = Settings(llm_provider="anthropic", anthropic_api_key="k")
     assert s.generation_model == "claude-sonnet-5" and s.generation_thinking == "disabled"
+
+
+def test_blank_env_vars_fall_back_to_the_defaults():
+    """BUG-65: a `LLM_MODEL=` line resolved to "" and the model id became "anthropic/"."""
+    import os
+    from unittest.mock import patch
+
+    names = ("EMBEDDING_PROVIDER", "EMBEDDING_MODEL", "LLM_PROVIDER", "LLM_MODEL", "LIGHT_MODEL", "JUDGE_MODEL",
+             "TEMPLATE_MODEL", "VISION_MODEL", "GENERATION_MODEL", "EXPLANATION_MODEL", "GENERATION_THINKING",
+             "GENERATION_EFFORT", "EXPLANATION_THINKING", "OPENROUTER_PROVIDER_SORT", "OPENROUTER_PROVIDER_IGNORE",
+             "FLEX_FALLBACK", "LOG_FORMAT", "LOG_LEVEL")
+    with patch.dict(os.environ):
+        for name in names:
+            os.environ.pop(name, None)
+        unset = Settings(secret_key="k")
+        for blank in ("", "  "):
+            os.environ.update(dict.fromkeys(names, blank))
+            assert Settings(secret_key="k") == unset
+    assert unset.llm_model == "moonshotai/kimi-k3" and unset.embedding_model == "text-embedding-3-large"
+
+
+def test_importing_the_llm_helpers_does_not_load_the_sdk():
+    """PERF-23: Settings pulls shared.llm into the web process, which never calls an LLM."""
+    import subprocess
+    import sys
+
+    code = "import sys, shared.config, shared.llm; shared.config.Settings(); print('anthropic' in sys.modules)"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "False"
 
 
 def test_flex_fallback_policy_resolves_and_validates():

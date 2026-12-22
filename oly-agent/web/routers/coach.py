@@ -16,7 +16,14 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
-from web.auth import ACTING_ID_KEY, ACTING_NAME_KEY, get_account_id, stop_acting
+from web.auth import (
+    ACTING_ID_KEY,
+    ACTING_NAME_KEY,
+    CoachAccessEnded,
+    FormForAnotherAthlete,
+    get_account_id,
+    stop_acting,
+)
 from web.deps import get_db, limiter
 from web.formparse import parse_float, parse_int
 from web.options import FIELD_BOUNDS, SEX_OPTIONS, VALID_SEXES
@@ -28,10 +35,30 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/coach")
 
 
-def _back(msg: str = "", error: str = "") -> RedirectResponse:
-    from urllib.parse import urlencode
-    params = urlencode({k: v for k, v in (("msg", msg), ("error", error)) if v})
-    return RedirectResponse("/coach" + (f"?{params}" if params else ""), status_code=303)
+# The page shows a message by its ?msg= / ?error= code, never the query text
+# itself: a link could otherwise put any words in the styled box (SEC-4).
+_MESSAGES = {
+    "added": "Athlete added. Switch to them to add maxes, faults and goals.",
+    "granted": "Your coach now has access to your account.",
+    "already_granted": "That coach already has access to your account.",
+    "revoked": "Access removed.",
+    "deleted": "Athlete deleted.",
+    "unlinked": "Athlete removed from your list.",
+}
+_ERRORS = {
+    "name_required": "Give the athlete a name.",
+    "unknown_level": "Unknown level.",
+    "not_linked": "You don't coach that athlete.",
+    "no_account": "No account with that username.",
+    "own_account": "That's your own account.",
+    CoachAccessEnded.code: CoachAccessEnded.message,
+    FormForAnotherAthlete.code: FormForAnotherAthlete.message,
+}
+
+
+def _back(*, msg: str = "", error: str = "") -> RedirectResponse:
+    """Back to /coach with a message code: a key of _MESSAGES or _ERRORS."""
+    return RedirectResponse(f"/coach?msg={msg}" if msg else f"/coach?error={error}", status_code=303)
 
 
 @router.get("", response_class=HTMLResponse)
@@ -45,8 +72,8 @@ async def coach_page(request: Request, conn=Depends(get_db), account_id: int = D
         "levels": ATHLETE_LEVELS,
         "sex_options": SEX_OPTIONS,
         "spw_bounds": FIELD_BOUNDS["sessions_per_week"],
-        "msg": request.query_params.get("msg"),
-        "error": request.query_params.get("error"),
+        "msg": _MESSAGES.get(request.query_params.get("msg") or ""),
+        "error": _ERRORS.get(request.query_params.get("error") or ""),
     })
 
 
@@ -64,9 +91,9 @@ async def add_athlete(
 ):
     name = name.strip()
     if not name:
-        return _back(error="Give the athlete a name.")
+        return _back(error="name_required")
     if level not in ATHLETE_LEVELS:
-        return _back(error="Unknown level.")
+        return _back(error="unknown_level")
     bounds = FIELD_BOUNDS["sessions_per_week"]
     spw = parse_int(sessions_per_week, lo=bounds["min"], hi=bounds["max"]) or 4
     bw = parse_float(bodyweight_kg)
@@ -77,7 +104,7 @@ async def add_athlete(
     athlete_id = await q.create_managed_athlete(conn, account_id, name=name, level=level, sessions_per_week=spw,
                                                 bodyweight_kg=bw, biological_sex=sex)
     logger.info(f"Coach {account_id} added athlete {athlete_id} ({name})")
-    return _back(msg=f"Added {name}. Switch to them to add maxes, faults and goals.")
+    return _back(msg="added")
 
 
 @router.post("/switch", response_class=HTMLResponse)
@@ -93,7 +120,7 @@ async def switch(
         stop_acting(request.session)
         return RedirectResponse("/", status_code=303)
     if not await q.is_linked(conn, account_id, athlete_id):
-        return _back(error="You don't coach that athlete.")
+        return _back(error="not_linked")
     athlete = next((a for a in await q.list_coached_athletes(conn, account_id) if a["id"] == athlete_id), None)
     request.session[ACTING_ID_KEY] = athlete_id
     request.session[ACTING_NAME_KEY] = athlete["name"] if athlete else f"athlete {athlete_id}"
@@ -112,12 +139,12 @@ async def grant_access(
     """The logged-in athlete gives a coach (by username) access to their account."""
     coach = await q.find_account_by_username(conn, coach_username.strip())
     if coach is None:
-        return _back(error="No account with that username.")
+        return _back(error="no_account")
     if coach["id"] == account_id:
-        return _back(error="That's your own account.")
+        return _back(error="own_account")
     added = await q.grant(conn, account_id, coach["id"])
     logger.info(f"Athlete {account_id} granted coach access to {coach['id']}")
-    return _back(msg=f"{coach['name']} can now coach you." if added else f"{coach['name']} already coaches you.")
+    return _back(msg="granted" if added else "already_granted")
 
 
 @router.post("/revoke", response_class=HTMLResponse)
@@ -131,7 +158,7 @@ async def revoke_access(
     """The logged-in athlete removes a coach's access."""
     await q.revoke(conn, coach_id, account_id)
     logger.info(f"Athlete {account_id} revoked coach {coach_id}")
-    return _back(msg="Access removed.")
+    return _back(msg="revoked")
 
 
 @router.post("/remove", response_class=HTMLResponse)
@@ -146,8 +173,8 @@ async def remove_athlete(
     their data; one who granted access is only unlinked."""
     result = await q.remove_athlete(conn, account_id, athlete_id)
     if result is None:
-        return _back(error="You don't coach that athlete.")
+        return _back(error="not_linked")
     if request.session.get(ACTING_ID_KEY) == athlete_id:
         stop_acting(request.session)
     logger.info(f"Coach {account_id} removed athlete {athlete_id}: {result}")
-    return _back(msg="Athlete deleted." if result == "deleted" else "Athlete removed from your list.")
+    return _back(msg=result)

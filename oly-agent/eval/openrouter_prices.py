@@ -12,6 +12,13 @@ supports structured outputs — `require_parameters` excludes the rest).
     PYTHONUTF8=1 uv run python -m eval.openrouter_prices                 # the configured roles
     PYTHONUTF8=1 uv run python -m eval.openrouter_prices --model openai/gpt-6.1-sol --model moonshotai/kimi-k3
     PYTHONUTF8=1 uv run python -m eval.openrouter_prices --mix 4250,800,750 --json prices.json
+    PYTHONUTF8=1 uv run python -m eval.openrouter_prices --check          # is MODEL_PRICING_PER_MTOK still right?
+
+`--check` (UTIL-17) compares every row of `MODEL_PRICING_PER_MTOK` with the
+endpoint price sorting should land on and exits 1 when a rate is off by more
+than `--tolerance` or OpenRouter no longer serves the model, 2 when a price
+couldn't be read. The table holds one estimate per model, so a drifted row is a
+prompt to look, not proof of a wrong bill.
 
 Public endpoint, no API key, no cost. The default mix is one session-generation
 call from `archive/model_baseline_20260920T190526Z.json` (Kimi K3: 38,245 input + 7,409
@@ -29,11 +36,13 @@ from pathlib import Path
 
 import httpx
 
-from shared.config import Settings  # noqa: E402
+from shared.config import Settings
+from shared.llm import MODEL_PRICING_PER_MTOK, openrouter_model_id
 
 ENDPOINTS_URL = "https://openrouter.ai/api/v1/models/{model}/endpoints"
 DEFAULT_MIX = (4250, 800, 750)    # uncached input, cache-read input, output tokens per call
 REQUIRED_PARAMETER = "structured_outputs"
+DEFAULT_TOLERANCE = 0.10          # relative difference on either rate that counts as drift
 
 
 @dataclass
@@ -95,6 +104,63 @@ def configured_models(settings: Settings) -> list[str]:
     return list(dict.fromkeys(m for m in roles if m))
 
 
+@dataclass
+class PriceCheck:
+    model: str                                   # the table's key
+    status: str                                  # ok | drift | gone | error
+    table: tuple[float, float]                   # input, output $/Mtok
+    live: tuple[float, float] | None = None
+    note: str = ""
+
+
+def _off_by(table: float, live: float) -> float:
+    if table == live:
+        return 0.0
+    return abs(live - table) / table if table else float("inf")
+
+
+def compare_price(model: str, table: tuple[float, float], rows: list[Endpoint],
+                  tolerance: float = DEFAULT_TOLERANCE) -> PriceCheck:
+    """One table row against its endpoints: the `pick`, else the cheapest healthy one."""
+    live = next((r for r in rows if r.pick), None) or next((r for r in rows if r.healthy), None)
+    if live is None:
+        return PriceCheck(model, "gone", table, note="no healthy endpoint on OpenRouter")
+    rates = (live.input_per_mtok, live.output_per_mtok)
+    worst = max(_off_by(t, r) for t, r in zip(table, rates, strict=True))
+    return PriceCheck(model, "drift" if worst > tolerance else "ok", table, rates, live.tag or live.provider)
+
+
+def check_prices(client: httpx.Client, table: dict[str, tuple[float, float]],
+                 tolerance: float = DEFAULT_TOLERANCE,
+                 mix: tuple[int, int, int] = DEFAULT_MIX) -> list[PriceCheck]:
+    checks = []
+    for model, rates in table.items():
+        slug = openrouter_model_id(model)
+        try:
+            checks.append(compare_price(model, rates, parse_endpoints(slug, fetch(slug, client), mix), tolerance))
+        except httpx.HTTPStatusError as e:
+            gone = e.response.status_code == 404
+            checks.append(PriceCheck(model, "gone" if gone else "error", rates,
+                                     note=f"HTTP {e.response.status_code} for {slug}"))
+        except (httpx.HTTPError, ValueError) as e:
+            checks.append(PriceCheck(model, "error", rates, note=f"{type(e).__name__}: {e}"))
+    return checks
+
+
+def render_checks(checks: list[PriceCheck], tolerance: float) -> str:
+    lines = [f"MODEL_PRICING_PER_MTOK vs live, tolerance {tolerance:.0%}", "",
+             f"  {'':5} {'model':<32} {'table in/out':>15} {'live in/out':>15}  endpoint"]
+    for c in checks:
+        live = f"{c.live[0]:.3f}/{c.live[1]:.3f}" if c.live else "-"
+        lines.append(f"  {c.status:<5} {c.model:<32} {f'{c.table[0]:.3f}/{c.table[1]:.3f}':>15} {live:>15}  {c.note}")
+    return "\n".join(lines)
+
+
+def check_exit_code(checks: list[PriceCheck]) -> int:
+    statuses = {c.status for c in checks}
+    return 1 if statuses & {"drift", "gone"} else 2 if "error" in statuses else 0
+
+
 def render(rows: list[Endpoint], mix: tuple[int, int, int]) -> str:
     lines = [f"Cost per call at {mix[0]:,} input + {mix[1]:,} cache-read + {mix[2]:,} output tokens. "
              "* = where sort=price + require_parameters should route.", ""]
@@ -120,10 +186,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mix", default=",".join(map(str, DEFAULT_MIX)),
                     help="uncached,cache_read,output tokens per call (default: one session-generation call)")
     ap.add_argument("--json", type=Path, help="also write the rows as JSON")
+    ap.add_argument("--check", action="store_true",
+                    help="compare MODEL_PRICING_PER_MTOK with the live prices; exit 1 on drift (--model limits the rows)")
+    ap.add_argument("--tolerance", type=float, default=DEFAULT_TOLERANCE,
+                    help="with --check: relative difference that counts as drift (default %(default)s)")
     args = ap.parse_args(argv)
     mix = tuple(int(x) for x in args.mix.split(","))
     if len(mix) != 3:
         ap.error("--mix takes three integers: uncached,cache_read,output")
+    if args.check:
+        unknown = [m for m in args.model or [] if m not in MODEL_PRICING_PER_MTOK]
+        if unknown:
+            ap.error(f"not in MODEL_PRICING_PER_MTOK: {', '.join(unknown)}")
+        table = {m: MODEL_PRICING_PER_MTOK[m] for m in args.model or MODEL_PRICING_PER_MTOK}
+        with httpx.Client() as client:
+            checks = check_prices(client, table, args.tolerance, mix)
+        print(render_checks(checks, args.tolerance))
+        if args.json:
+            args.json.write_text(json.dumps([asdict(c) for c in checks], indent=1), encoding="utf-8")
+        return check_exit_code(checks)
     models = args.model or configured_models(Settings(llm_provider="openrouter"))
     rows: list[Endpoint] = []
     with httpx.Client() as client:

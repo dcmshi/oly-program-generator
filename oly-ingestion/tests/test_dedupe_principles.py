@@ -21,6 +21,39 @@ def test_candidate_pairs_same_category_above_cosine():
     assert pairs[0][2] > 0.98
 
 
+def _all_pairs_matrix(rows, vectors, min_cosine):
+    """candidate_pairs as it was before PERF-26: one n x n matrix, then drop the
+    cross-category pairs."""
+    import numpy as np
+
+    sims = vectors @ vectors.T
+    out = []
+    for i in range(len(rows)):
+        for j in np.nonzero(sims[i, i + 1:] >= min_cosine)[0] + i + 1:
+            if rows[i]["category"] == rows[j]["category"]:
+                out.append((i, int(j), float(sims[i, j])))
+    return out
+
+
+def test_candidate_pairs_by_category_match_the_all_pairs_matrix():
+    """PERF-26: same pairs in the same order (the judged states, and so the score
+    cache keys, are built from them), cosines equal to float32 rounding."""
+    import numpy as np
+
+    rng = np.random.default_rng(7)
+    rows = [{"category": c} for c in rng.choice(["deload", "volume", "technique", None], size=300, p=[.5, .3, .15, .05])]
+    rows.append({"category": "only one"})
+    centres = rng.normal(size=(12, 64))
+    v = (centres[rng.integers(0, 12, size=301)] + rng.normal(scale=0.45, size=(301, 64))).astype(np.float32)
+    v /= np.linalg.norm(v, axis=1, keepdims=True)
+    old, new = _all_pairs_matrix(rows, v, 0.80), candidate_pairs(rows, v, 0.80)
+    assert len(old) > 100
+    assert [p[:2] for p in new] == [p[:2] for p in old]
+    assert np.allclose([p[2] for p in new], [p[2] for p in old], atol=1e-6)
+    assert all(type(i) is int and type(j) is int for i, j, _c in new)
+    assert candidate_pairs([], np.empty((0, 64), dtype=np.float32), 0.8) == []
+
+
 def test_canonical_map_collapses_chains_to_lowest_id():
     mapping = canonical_map([10, 11, 12, 13, 20], [(11, 12), (12, 13), (20, 10)])
     assert mapping == {12: 11, 13: 11, 20: 10}       # two groups; canonical = lowest id in each

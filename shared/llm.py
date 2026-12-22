@@ -9,8 +9,12 @@ import re
 import sys
 import threading
 import time
+from typing import TYPE_CHECKING
 
-from anthropic import Anthropic
+if TYPE_CHECKING:   # the SDK costs ~0.4 s to import and the web process never calls it (PERF-23)
+    from anthropic import Anthropic
+
+    from shared.config import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -29,13 +33,14 @@ def parse_llm_json(raw_text: str):
     return json.loads(text.strip())
 
 # ── Model capabilities & pricing ──────────────────────────────────────────
-# USD per million tokens (input, output), list price as of 2026-09. Keys are
+# USD per million tokens (input, output), every row checked against OpenRouter on
+# 2026-12-22 (`python -m eval.openrouter_prices --check`, MODEL-6). Keys are
 # id prefixes so dated snapshots (claude-haiku-4-5-20251001) resolve by
 # longest-prefix match. Unknown ids fall back to DEFAULT_PRICING_PER_MTOK with
 # a single warning — cost tracking must never crash a run.
 MODEL_PRICING_PER_MTOK: dict[str, tuple[float, float]] = {
     "claude-haiku-4-5": (1.0, 5.0),
-    "claude-sonnet-4-5": (3.0, 15.0),
+    "claude-sonnet-4-5": (3.0, 15.0),   # retired 2026-11-30; kept to price old logs
     "claude-sonnet-4-6": (3.0, 15.0),
     "claude-sonnet-5": (2.0, 10.0),
     "claude-sonnet-5-5": (2.0, 10.0),
@@ -50,14 +55,14 @@ MODEL_PRICING_PER_MTOK: dict[str, tuple[float, float]] = {
     "claude-fable-5": (10.0, 50.0),
     "claude-fable-5-1": (10.0, 50.0),
     "claude-fable-5-2": (8.0, 40.0),
-    # Open models via OpenRouter (cheapest backend, 2026-09-20; MODEL-2 candidates)
-    "z-ai/glm-5.3-flash": (0.09, 0.30),
-    "deepseek/deepseek-v4.1-flash": (0.15, 0.60),
-    "qwen/qwen3.8-flash": (0.15, 0.47),
-    # Kimi K3 / K3.1 Pro: OpenRouter list price, 2026-12-08 (BUG-5). The K3 entry
-    # was 0.80 / 13.50, the cheapest-input providers on 2026-10-11.
-    "moonshotai/kimi-k3": (0.19, 15.90),
-    "moonshotai/kimi-k3.1-pro": (0.25, 8.10),
+    # Open models via OpenRouter: the endpoint eval.openrouter_prices picks (the
+    # cheapest healthy one with structured outputs at its default call mix),
+    # 2026-12-22. These move often; the bill is what counts.
+    "z-ai/glm-5.3-flash": (0.0375, 0.125),          # fireworks/spot/flex
+    "deepseek/deepseek-v4.1-flash": (0.03, 0.30),   # relace/prime
+    "qwen/qwen3.8-flash": (0.15, 0.47),             # alibaba
+    "moonshotai/kimi-k3": (0.3064, 10.656),         # wafer/us
+    "moonshotai/kimi-k3.1-pro": (0.30, 8.00),       # kt/mxfp4
     # OpenAI via OpenRouter, flex tier (MODEL-3, 2026-10-11; standard is 2 / 10 —
     # FLEX_STANDARD_MULTIPLIER, applied by estimate_cost(service_tier="standard"))
     "openai/gpt-6.1-sol": (1.00, 5.00),
@@ -76,6 +81,23 @@ DEFAULT_PRICING_PER_MTOK = MODEL_PRICING_PER_MTOK["claude-sonnet-4-6"]
 # Prompt-cache multipliers on the input rate (5-minute ephemeral cache).
 CACHE_READ_MULTIPLIER = 0.1
 CACHE_WRITE_MULTIPLIER = 1.25
+# Models whose cache reads aren't priced at CACHE_READ_MULTIPLIER (MODEL-7), from
+# OpenRouter's `input_cache_read` on 2026-12-22 — for the open models, that of the
+# endpoint their MODEL_PRICING_PER_MTOK row comes from, so change the two together.
+# Keys are id prefixes in the same form. (Claude Fable 5 itself is at the usual 0.1.)
+CACHE_READ_MULTIPLIER_BY_MODEL: dict[str, float] = {
+    "claude-sonnet-5-5": 0.05,
+    "claude-opus-5-5": 0.05,
+    "claude-fable-5-1": 0.025,
+    "claude-fable-5-2": 0.025,
+    "openai/gpt-6.1-sol": 0.05,
+    "openai/gpt-6.2-sol": 0.05,
+    "openai/gpt-6.1-terra": 0.05,
+    "z-ai/glm-5.3-flash": 0.2,               # 0.0075 / 0.0375
+    "deepseek/deepseek-v4.1-flash": 0.95,    # 0.0285 / 0.03
+    "moonshotai/kimi-k3": 0.471,             # 0.1443 / 0.3064
+    "moonshotai/kimi-k3.1-pro": 0.5,         # 0.15 / 0.30
+}
 
 # Families that reject non-default `temperature` / `top_p` / `top_k` with a 400:
 # Opus 4.7+, Opus 5 / 5.5, Sonnet 5 / 5.5, Haiku 5.5 and the Fable/Mythos tier.
@@ -113,7 +135,12 @@ _EFFORT_CAPPED_PREFIXES = ("openai/gpt-", "google/gemini-")   # Gemini 3.8 Flash
 _EFFORT_CAP = "low"
 # Models with no reasoning parameter at all: with `require_parameters` any
 # `thinking` field leaves no endpoint (404 "No endpoints found", 2026-10-12).
-_NO_REASONING_PARAM_PREFIXES = ("mistralai/mistral-", "mistralai/ministral-")
+# The older Mistrals only: mistral-5-*, large-4, medium-3-5 and small-2603 list
+# `reasoning` in OpenRouter's supported_parameters (2026-12-22, MODEL-12).
+_NO_REASONING_PARAM_PREFIXES = (
+    "mistralai/ministral-", "mistralai/mistral-large-2", "mistralai/mistral-medium-3.1",
+    "mistralai/mistral-nemo", "mistralai/mistral-small-24b", "mistralai/mistral-small-3.",
+)
 # Sonnet 5.5 400s on `disabled` the same way ("Reasoning is mandatory for this
 # endpoint and cannot be disabled", 2026-10-12) — the same adaptive + low cap.
 # Opus 5.5 400s on `disabled` at every effort level (BUG-5); its prefix would
@@ -274,6 +301,14 @@ class LLMDeadlineExceeded(TimeoutError):
 ACCOUNT_ERROR_STATUS_CODES = frozenset({401, 402})
 
 
+def _is_account_error_code(code) -> bool:
+    """A 200-body error's `code` may arrive as an int or a string ("402", BUG-35)."""
+    try:
+        return int(code) in ACCOUNT_ERROR_STATUS_CODES
+    except (TypeError, ValueError):
+        return False
+
+
 # One decision per process: once the operator chose standard or abort, every
 # later flex failure (any thread) follows it without asking again.
 _flex_lock = threading.Lock()
@@ -340,9 +375,9 @@ def billed_cost(usage) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def supports_batches(settings) -> bool:
+def supports_batches(settings: "Settings") -> bool:
     """Message Batches exist on the first-party API only."""
-    return getattr(settings, "llm_provider", "anthropic") in ("", "anthropic")
+    return settings.llm_provider in ("", "anthropic")
 
 
 def _has_prefix(model: str | None, prefixes: tuple[str, ...]) -> bool:
@@ -354,11 +389,21 @@ def _is_open_model(model: str | None) -> bool:
     return bool(model) and "/" in model and not model.startswith(_OPENROUTER_VENDOR)
 
 
+def _longest_prefix_key(model: str, table: dict) -> str | None:
+    canon = model if _is_open_model(model) else canonical_model(model)
+    return max((k for k in table if canon.startswith(k)), key=len, default=None)
+
+
+def cache_read_multiplier(model: str | None) -> float:
+    """A cached input token's price as a fraction of the model's input rate."""
+    key = _longest_prefix_key(model, CACHE_READ_MULTIPLIER_BY_MODEL) if model else None
+    return CACHE_READ_MULTIPLIER_BY_MODEL[key] if key else CACHE_READ_MULTIPLIER
+
+
 def pricing_for(model: str | None) -> tuple[float, float]:
     """(input, output) USD per million tokens for a model id (longest-prefix match)."""
     if model:
-        canon = model if _is_open_model(model) else canonical_model(model)
-        key = max((k for k in MODEL_PRICING_PER_MTOK if canon.startswith(k)), key=len, default=None)
+        key = _longest_prefix_key(model, MODEL_PRICING_PER_MTOK)
         if key:
             return MODEL_PRICING_PER_MTOK[key]
         if model not in _warned_unknown_pricing:
@@ -417,12 +462,10 @@ def thinking_kwargs(model: str | None, mode: str = "", effort: str = "") -> dict
             # output tokens on thinking with no text on the real session prompt;
             # a fixed budget returned the answer with ~30 chars of thinking.
             kwargs["thinking"] = {"type": "enabled", "budget_tokens": OPEN_MODEL_THINKING_BUDGET_TOKENS}
-            if effort:
-                kwargs["output_config"] = {"effort": effort}
         elif mode:
             kwargs["thinking"] = {"type": mode}
-            if effort:
-                kwargs["output_config"] = {"effort": effort}
+        if effort:      # with mode "" too: the model's default thinking at this effort (BUG-37)
+            kwargs["output_config"] = {"effort": effort}
         return kwargs
     if not _has_prefix(model, _ADAPTIVE_THINKING_PREFIXES):
         return kwargs
@@ -498,6 +541,10 @@ def schema_from_model(model) -> dict:
     return convert(raw)
 
 
+# Keywords whose value maps names to schemas — the names are data, not keywords.
+_SCHEMA_MAP_KEYS = frozenset({"properties", "$defs", "definitions"})
+
+
 def all_required_schema(schema):
     """`schema` in OpenAI's strict dialect: every property listed in `required`,
     the ones that were optional made nullable (`anyOf [..., null]`)."""
@@ -505,7 +552,9 @@ def all_required_schema(schema):
         return [all_required_schema(x) for x in schema]
     if not isinstance(schema, dict):
         return schema
-    out = {k: all_required_schema(v) for k, v in schema.items()}
+    out = {k: {name: all_required_schema(sub) for name, sub in v.items()}
+           if k in _SCHEMA_MAP_KEYS and isinstance(v, dict) else all_required_schema(v)
+           for k, v in schema.items()}
     props = out.get("properties")
     if isinstance(props, dict):
         required = set(schema.get("required") or [])
@@ -536,6 +585,44 @@ def strip_optional_nulls(value, schema):
             if not (v is None and k in props and k not in required)}
 
 
+def _schema_branches(schema: dict) -> list[dict]:
+    """`schema` and every schema reachable through its `anyOf`s."""
+    out = [schema]
+    for branch in schema.get("anyOf") or []:
+        if isinstance(branch, dict):
+            out.extend(_schema_branches(branch))
+    return out
+
+
+def restore_enum_case(value, schema):
+    """`value` with every enum string that matches `schema` only when case is
+    ignored replaced by the schema's own spelling (MODEL-17). Structured outputs
+    don't guarantee an enum's casing, and the parsers compare exactly."""
+    if not isinstance(schema, dict):
+        return value
+    branches = _schema_branches(schema)
+    if isinstance(value, str):
+        allowed = [e for b in branches for e in [*(b.get("enum") or []), b.get("const")] if isinstance(e, str)]
+        free_text = any(b.get("type") == "string" and "enum" not in b and "const" not in b for b in branches)
+        if value in allowed or free_text:
+            return value
+        return next((e for e in allowed if e.casefold() == value.casefold()), value)
+    if isinstance(value, list):
+        items = next((b["items"] for b in branches if isinstance(b.get("items"), dict)), None)
+        return [restore_enum_case(v, items) for v in value] if items else value
+    if isinstance(value, dict):
+        # the anyOf branch that declares the most of this object's keys
+        props = max((b["properties"] for b in branches if isinstance(b.get("properties"), dict)),
+                    key=lambda p: len(p.keys() & value.keys()), default=None)
+        return {k: restore_enum_case(v, props.get(k)) for k, v in value.items()} if props else value
+    return value
+
+
+def _request_schema(kwargs: dict) -> dict | None:
+    schema = ((kwargs.get("output_config") or {}).get("format") or {}).get("schema")
+    return schema if isinstance(schema, dict) else None
+
+
 def _adapt_schema_request(kwargs: dict) -> dict | None:
     """For an all-required-dialect model, rewrite the request's schema in place
     (on a copy) and return the original schema, else None."""
@@ -548,13 +635,18 @@ def _adapt_schema_request(kwargs: dict) -> dict | None:
     return original
 
 
-def _restore_optional_shape(response, schema: dict):
+def _normalize_schema_reply(response, schema: dict, *, strip_nulls: bool = False):
+    """Rewrite a reply's JSON text to the shape and enum spelling of `schema`;
+    text that already conforms is left byte for byte."""
     for block in getattr(response, "content", None) or []:
         text = getattr(block, "text", None)
         if getattr(block, "type", "text") != "text" or not isinstance(text, str):
             continue
         try:
-            block.text = json.dumps(strip_optional_nulls(json.loads(text), schema), ensure_ascii=False)
+            parsed = json.loads(text)
+            fixed = restore_enum_case(strip_optional_nulls(parsed, schema) if strip_nulls else parsed, schema)
+            if fixed != parsed:
+                block.text = json.dumps(fixed, ensure_ascii=False)
         except (ValueError, TypeError, AttributeError):
             pass      # not JSON (truncated reply) — the caller's parser reports it
     return response
@@ -742,10 +834,12 @@ def create_message_with_retries(client, *, max_attempts: int = 3, base_delay: fl
             if error is not None:
                 raise LLMErrorResponse(error)
             record_spend(spend_role, request.get("model"), response)
-            return _restore_optional_shape(response, original_schema) if original_schema else response
+            schema = original_schema or _request_schema(request)
+            return (_normalize_schema_reply(response, schema, strip_nulls=original_schema is not None)
+                    if schema else response)
         except LLMErrorResponse as e:
             last_exc = e
-            if e.error.get("code") in ACCOUNT_ERROR_STATUS_CODES:
+            if _is_account_error_code(e.error.get("code")):
                 raise LLMAccountError(f"{e.error.get('code')}: {e.error.get('message', '')}") from e
             if flex and _is_flex_unavailable(e) and request.get("extra_body", {}).get("service_tier") == "flex":
                 attempt -= 1
@@ -899,7 +993,9 @@ def run_message_batch(client, requests: dict[str, dict], *, label: str = "batch"
                 result = item.result
                 kind = getattr(result, "type", "errored")
                 if kind == "succeeded":
-                    results[item.custom_id] = result.message
+                    schema = _request_schema(pending.get(item.custom_id, {}))
+                    results[item.custom_id] = (_normalize_schema_reply(result.message, schema)
+                                               if schema else result.message)
                     record_spend(spend_role, pending.get(item.custom_id, {}).get("model"), result.message, batch=True)
                 else:
                     results[item.custom_id] = BatchRequestFailed(
@@ -947,27 +1043,29 @@ def _wait_for_batch(client, batch, label: str, poll_interval: float, timeout: fl
     return batch
 
 
-def create_llm_client(settings) -> Anthropic:
+def create_llm_client(settings: "Settings") -> "Anthropic":
     """The one place an Anthropic-SDK client is built (agent, ingestion, eval).
 
     `settings.llm_provider` picks the endpoint: the first-party API with
     ANTHROPIC_API_KEY, or OpenRouter's Anthropic-compatible endpoint with
     OPENROUTER_API_KEY (Settings has already rewritten the model ids).
     """
+    from anthropic import Anthropic
+
     from shared.constants import LLM_REQUEST_TIMEOUT_S
 
-    provider = getattr(settings, "llm_provider", "") or "anthropic"
+    provider = settings.llm_provider or "anthropic"
     if provider == "openrouter":
-        if not getattr(settings, "openrouter_api_key", ""):
+        if not settings.openrouter_api_key:
             raise ValueError("OPENROUTER_API_KEY is required when LLM_PROVIDER=openrouter. Set it in .env.")
         client = Anthropic(
             api_key=settings.openrouter_api_key,
-            base_url=getattr(settings, "llm_base_url", "") or OPENROUTER_BASE_URL,
+            base_url=settings.llm_base_url or OPENROUTER_BASE_URL,
             timeout=LLM_REQUEST_TIMEOUT_S, max_retries=0,   # our wrapper retries, with logging
         )
-        client.openrouter_routing = openrouter_routing(getattr(settings, "openrouter_provider_sort", ""),
-                                                       getattr(settings, "openrouter_provider_ignore", ""))
-        client.flex_fallback = getattr(settings, "flex_fallback", "") or "ask"
+        client.openrouter_routing = openrouter_routing(settings.openrouter_provider_sort,
+                                                       settings.openrouter_provider_ignore)
+        client.flex_fallback = settings.flex_fallback or "ask"
         return client
     if provider != "anthropic":
         raise ValueError(f"LLM_PROVIDER must be one of {PROVIDERS}, got {provider!r}")
@@ -1008,7 +1106,7 @@ def estimate_cost(
         in_rate, out_rate = in_rate * FLEX_STANDARD_MULTIPLIER, out_rate * FLEX_STANDARD_MULTIPLIER
     return (
         input_tokens * in_rate
-        + cache_read_tokens * in_rate * CACHE_READ_MULTIPLIER
+        + cache_read_tokens * in_rate * cache_read_multiplier(model)
         + cache_creation_tokens * in_rate * CACHE_WRITE_MULTIPLIER
         + output_tokens * out_rate
     ) / 1_000_000

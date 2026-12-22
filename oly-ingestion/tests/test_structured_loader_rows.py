@@ -276,3 +276,43 @@ def test_checkpoint_counters_are_stored_and_read_back():
     assert ld.run_counters(50) == {"chunks_loaded": 40, "principles": 7}
     assert "COALESCE(checkpoint_data->'counters', error_details->'result')" in cur.calls[-1][0]
     assert ld.run_counters(50) == {} and ld.run_counters(50) == {}             # NULL, and no such run
+
+
+def test_log_chunks_is_one_statement_and_one_commit():
+    cur = Cursor()
+    ld = loader_with(cur)
+    ld.log_chunks(50, [(9, 1, "Chapter 1", "prose"), (10, None, None, "concept")])
+    (sql, params), = cur.sql("INSERT INTO ingestion_chunk_log")
+    assert sql.endswith("VALUES (%s, %s, %s, %s, %s), (%s, %s, %s, %s, %s)")
+    assert params == (50, 9, 1, "Chapter 1", "prose", 50, 10, None, None, "concept")
+    ld.conn.commit.assert_called_once()
+    ld.log_chunks(50, [])
+    assert len(cur.calls) == 1
+
+
+def test_a_failed_statement_still_closes_its_cursor():
+    """REFAC-23: a raise used to leak the cursor."""
+    calls = [
+        lambda ld: ld.create_run(3, "f.pdf", "abc"),
+        lambda ld: ld.update_run_status(1, "started"),
+        lambda ld: ld.update_run_progress(1, 2, 2),
+        lambda ld: ld.complete_run(1, {}),
+        lambda ld: ld.fail_run(1, "boom"),
+        lambda ld: ld.run_counters(1),
+        lambda ld: ld.latest_unfinished_run("abc", 30),
+        lambda ld: ld.log_chunk(1, 2, None, None, None),
+        lambda ld: ld.upsert_source("T", "A", "book"),
+    ]
+    for run in calls:
+        cur = MagicMock()
+        cur.execute.side_effect = RuntimeError("connection lost")
+        try:
+            run(loader_with(cur))
+            raise AssertionError("expected the error to propagate")
+        except RuntimeError:
+            pass
+        cur.close.assert_called_once()
+
+
+def test_upsert_source_docstring_is_a_docstring():
+    assert (StructuredLoader.upsert_source.__doc__ or "").startswith("Insert or retrieve a source record")

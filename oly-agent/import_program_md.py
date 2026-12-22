@@ -63,7 +63,7 @@ from shared.exercise_aliases import MD_ABBREVIATIONS as _ABBREVIATIONS
 from shared.exercise_aliases import MD_ALIASES as _MD_ALIASES
 from shared.exercise_aliases import MD_OF_REFS as _OF_REFS
 from shared.exercise_aliases import catalogue_name_for, hang_variant_for, intensity_reference_for
-from shared.program_sql import ACTIVATE_DRAFT, SUPERSEDE_OTHER_ACTIVE, psycopg, psycopg_params
+from shared.program_sql import ACTIVATE_DRAFT, LOCK_ATHLETE, SUPERSEDE_OTHER_ACTIVE, psycopg, psycopg_params
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +255,7 @@ def activate(conn, program_id: int, athlete_id: int, start_date: date) -> list[i
     """The program page's Activate: supersede the active program, activate this
     one. `start_date` is the import's own first-session date, which the shared
     statement writes again (BUG-13: the web app passes the athlete's today)."""
+    execute(conn, psycopg(LOCK_ATHLETE), psycopg_params(athlete_id))      # BUG-45: before reading who is active
     superseded = [r["id"] for r in fetch_all(
         conn, "SELECT id FROM generated_programs WHERE athlete_id = %s AND status = 'active' AND id != %s",
         (athlete_id, program_id))]

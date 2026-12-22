@@ -237,6 +237,22 @@ def test_citation_context_reads_flagged_sessions_through_the_shared_query():
     assert "_kept" in seen[0] and "status IN" not in seen[0]
 
 
+def test_plan_is_read_back_from_the_sessions_final_attempt():
+    """REFAC-48: ordering by attempt_number alone left a tie between the attempt 1
+    rows of a resumed / regenerated session, and could read a superseded prompt."""
+    from program_audit import final_attempts_sql, session_plans_from_log
+    seen = []
+
+    def fake_fetch(conn, sql, params):
+        seen.append((sql, params))
+        return [{"week_number": 1, "day_number": 2, "outcome": "success",
+                 "prompt_text": "Intensity range: 70% – 80%\nDeload week: No\n"}]
+
+    plans = session_plans_from_log(None, 5, fetch=fake_fetch)
+    assert [(p.week, p.day, p.floor, p.ceiling) for p in plans] == [(1, 2, 70.0, 80.0)]
+    assert seen == [(final_attempts_sql("week_number, day_number, prompt_text"), (5,))]
+
+
 def test_audit_summary_lists_errors_first_and_caps_the_list():
     sessions = _clean_program()
     sessions[0]["exercises"][1]["intensity_pct"] = 85

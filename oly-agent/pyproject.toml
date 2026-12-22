@@ -61,19 +61,7 @@ markers = [
     "integration: requires INTEGRATION_TESTS=1",
 ]
 
-[tool.coverage.run]
-source = ["."]
-omit = ["tests/*", "web/*", ".venv/*", "*/site-packages/*"]
-
-[tool.coverage.report]
-show_missing = true
-skip_empty = true
-exclude_lines = [
-    "pragma: no cover",
-    "if __name__ == .__main__.:",
-    "raise NotImplementedError",
-    "\\.\\.\\.",
-]
+# coverage is configured in .coveragerc (it wins over a [tool.coverage] table here)
 
 [tool.ty.environment]
 python-version = "3.11"

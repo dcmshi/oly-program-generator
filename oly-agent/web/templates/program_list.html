@@ -2,6 +2,7 @@
 {% block title %}Programs — Oly Agent{% endblock %}
 
 {% block content %}
+{% import "partials/badges.html" as badges %}
 <div class="flex items-center justify-between mb-6">
   <h1 class="text-2xl font-bold">Programs</h1>
   <div class="flex items-center gap-3">
@@ -45,30 +46,30 @@
             <p class="text-sm text-ink-muted mt-0.5">
               <span class="whitespace-nowrap">{{ p.duration_weeks }} wks</span> ·
               <span class="whitespace-nowrap">{{ p.sessions_per_week }} days/wk</span> ·
-              <span class="whitespace-nowrap">{{ p.start_date }}</span>
+              <span class="whitespace-nowrap">{{ p.start_date | fmt_date }}</span>
             </p>
             {% if p.outcome_summary %}
             {% set o = p.outcome_summary %}
             <div class="flex flex-wrap items-center gap-x-3 gap-y-1 mt-2 text-xs">
-              <span class="font-medium {{ 'text-green-600' if o.adherence_pct >= 80 else 'text-amber-600' }}">
+              <span class="font-medium {{ 'text-green-700' if o.adherence_pct >= 80 else 'text-amber-700' }}">
                 {{ o.adherence_pct | fmt_pct }} adherence
               </span>
               {% if o.make_rate_by_lift %}
-              {% set lift_labels = {"snatch": "SN", "clean_and_jerk": "C&J", "clean": "Clean"} %}
+              {% set lift_labels = {"snatch": "SN", "clean_and_jerk": "C&J", "clean": "Clean", "jerk": "Jerk"} %}
               {% for ref, rate in o.make_rate_by_lift.items() %}
-              <span class="font-medium {{ 'text-green-600' if rate >= 0.75 else 'text-red-500' }}">
+              <span class="font-medium {{ 'text-green-700' if rate >= 0.75 else 'text-red-700' }}">
                 {{ lift_labels.get(ref, ref) }} {{ (rate * 100) | round | int }}%
               </span>
               {% endfor %}
               {% elif o.avg_make_rate is none %}
               <span class="text-ink-faint">makes not logged</span>
               {% else %}
-              <span class="font-medium {{ 'text-green-600' if o.avg_make_rate >= 0.75 else 'text-red-500' }}">
+              <span class="font-medium {{ 'text-green-700' if o.avg_make_rate >= 0.75 else 'text-red-700' }}">
                 {{ (o.avg_make_rate * 100) | round | int }}% makes
               </span>
               {% endif %}
               {% set dev = o.avg_rpe_deviation %}
-              <span class="{{ 'text-amber-500' if dev | abs > 1.0 else 'text-ink-faint' }}">
+              <span class="{{ 'text-amber-700' if dev | abs > 1.0 else 'text-ink-faint' }}">
                 {# avg actual RPE minus target — 0.0 means on target, not an RPE of zero (QA-1) #}
                 <span title="Average RPE vs target">RPE vs target {{ '+' if dev > 0 else '' }}{{ '%.1f' | format(dev) }}</span>
               </span>
@@ -76,19 +77,15 @@
               {% set ns = namespace(gains=0) %}
               {% for v in o.maxes_delta.values() %}{% if v > 0 %}{% set ns.gains = ns.gains + 1 %}{% endif %}{% endfor %}
               {% if ns.gains > 0 %}
-              <span class="text-green-600">↑ {{ ns.gains }} max{{ 'es' if ns.gains > 1 else '' }}</span>
+              <span class="text-green-700">↑ {{ ns.gains }} max{{ 'es' if ns.gains > 1 else '' }}</span>
               {% endif %}
               {% endif %}
             </div>
             {% endif %}
           </div>
           <div class="flex flex-col sm:flex-row items-end sm:items-center gap-1.5 shrink-0 pr-7">
-            <span class="text-xs px-2 py-0.5 rounded-full font-medium {{ p.phase | phase_color }}">
-              {{ p.phase | upper }}
-            </span>
-            <span class="text-xs px-2 py-0.5 rounded-full font-medium {{ p.status | status_color }}">
-              {{ p.status }}
-            </span>
+            {{ badges.phase_badge(p.phase) }}
+            {{ badges.status_badge(p.status) }}
           </div>
         </div>
       </a>
@@ -100,8 +97,8 @@
         {# Visible by default: touch devices have no hover, so opacity-0 left the
            only way to delete a program on mobile an invisible target.
            UX-12: a 40 px target on a phone, the old 24 px from sm up. #}
-        class="icon-btn absolute top-0 right-0 w-10 h-10 sm:top-2 sm:right-2 sm:w-6 sm:h-6 flex items-center justify-center rounded-full text-ink-ghost hover:text-white hover:bg-red-500 transition-colors opacity-60 focus:opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus:opacity-100 text-xs font-bold leading-none"
-        title="Delete program"
+        class="icon-btn absolute top-0 right-0 w-10 h-10 sm:top-2 sm:right-2 sm:w-6 sm:h-6 flex items-center justify-center rounded-full text-ink-ghost hover:text-white hover:bg-red-500 transition-colors sm:opacity-0 sm:group-hover:opacity-100 sm:focus:opacity-100 text-xs font-bold leading-none"
+        title="Delete program" aria-label="Delete {{ p.name }}"
       >✕</button>
     </div>
     {% endfor %}

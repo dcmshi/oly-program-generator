@@ -121,7 +121,6 @@ def new_section_stats() -> dict:
     return {
         "prose_chunks": 0,
         "prose_chunks_valid": 0,
-        "prose_chunks_quarantined": 0,
         "chunks_loaded": 0,
         "chunks_skipped_dedup": 0,
         "principles": 0,
@@ -210,27 +209,24 @@ class SectionProcessor:
             if len(fresh) < len(chunks):
                 logger.info(f"  Contextualize: {len(chunks) - len(fresh)} chunk(s) already stored — no context call")
 
-        valid_chunks = []
-        for chunk in chunks:
-            if self.settings.validate_chunks:
+        # Validation only reports: no check is grounds for dropping a chunk (BUG-68;
+        # non-content is found by the Jev quarantine pass after the ingest).
+        if self.settings.validate_chunks:
+            for chunk in chunks:
                 result = validate_chunk(chunk)
                 if not result.is_valid:
                     logger.warning(
                         f"Chunk validation issues (index={result.chunk_index}): "
                         f"{'; '.join(result.issues)}"
                     )
-                    if self.settings.quarantine_invalid_chunks and result.severity == "error":
-                        stats["prose_chunks_quarantined"] = stats.get("prose_chunks_quarantined", 0) + 1
-                        continue
-            valid_chunks.append(chunk)
 
         loaded = self.vector_loader.load_chunks(
-            valid_chunks, target.source_id,
+            chunks, target.source_id,
             run_id=target.run_id,
             structured_loader=self.structured_loader,
         )
         stats["prose_chunks"] = stats.get("prose_chunks", 0) + len(chunks)
-        stats["prose_chunks_valid"] = stats.get("prose_chunks_valid", 0) + len(valid_chunks)
+        stats["prose_chunks_valid"] = stats.get("prose_chunks_valid", 0) + len(chunks)
         stats["chunks_loaded"] = stats.get("chunks_loaded", 0) + loaded
         stats["chunks_skipped_dedup"] = (
             stats.get("chunks_skipped_dedup", 0) + self.vector_loader.last_skipped_count

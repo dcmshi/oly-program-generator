@@ -28,7 +28,6 @@ resumable (RESUME-1).
 """
 
 import argparse
-import hashlib
 import json
 import logging
 import random
@@ -36,15 +35,12 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-_HERE = Path(__file__).resolve().parent
-_AGENT = _HERE.parent
-_REPO = _AGENT.parent
-for p in (str(_REPO), str(_AGENT), str(_REPO / "oly-ingestion")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+from shared.hashing import short_hash
 
-from eval.judge_v2 import JUDGE_V2_PROMPT, JudgeCost, derived_grade, grade_candidates_v2  # noqa: E402
-from eval.judge_v2_check import (  # noqa: E402
+_HERE = Path(__file__).resolve().parent
+
+from eval.judge_v2 import JUDGE_V2_PROMPT, JudgeCost, derived_grade, grade_candidates_v2
+from eval.judge_v2_check import (
     ADJUDICATION,
     ADJUDICATION_EXTRA,
     ARCHIVE,
@@ -155,7 +151,7 @@ def build(args, settings, client) -> int:
                           per_query=args.per_query, seed=args.seed)
     query_text = {q["id"]: q["query"] for q in golden["queries"]}
     stored = {q["id"]: q["grades"] for q in golden["queries"]}
-    prompt_sha = hashlib.sha256(JUDGE_V2_PROMPT.encode()).hexdigest()[:12]
+    prompt_sha = short_hash(JUDGE_V2_PROMPT)
     print(f"hold-out: {sum(map(len, picked.values()))} pairs over {len(picked)} queries "
           f"({', '.join(sorted({family(q) for q in picked}))}); adjudicator {args.adjudicator}, rubric {prompt_sha}")
     checkpoint = Checkpoint(args.out, resume=args.resume, signature={
@@ -197,7 +193,7 @@ def check(args, settings, client) -> int:
     model = args.model or settings.judge_model or light_model_for(settings, None)
     pairs = holdout["pairs"]
     text = _chunk_text(settings, sorted({int(c) for cs in pairs.values() for c in cs}))
-    prompt_sha = hashlib.sha256(JUDGE_V2_PROMPT.encode()).hexdigest()[:12]
+    prompt_sha = short_hash(JUDGE_V2_PROMPT)
     checkpoint = Checkpoint(args.out, resume=args.resume, signature={"model": model, "prompt": prompt_sha})
     cost = JudgeCost()
     graded: dict[str, dict] = {}
@@ -248,6 +244,8 @@ def main(argv=None) -> int:
     c.add_argument("--out", type=Path, default=HOLDOUT_CHECK)
     c.add_argument("--resume", action="store_true")
     args = ap.parse_args(argv)
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     for noisy in ("httpx", "httpx2", "anthropic"):
         logging.getLogger(noisy).setLevel(logging.WARNING)

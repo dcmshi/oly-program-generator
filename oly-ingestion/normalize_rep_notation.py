@@ -106,4 +106,7 @@ def run(apply: bool) -> int:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Rewrite fraction notation in stored chunks (DOG-2r)")
     parser.add_argument("--apply", action="store_true", help="Write the rewrite (default: dry run)")
-    run(parser.parse_args().apply)
+    args = parser.parse_args()
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
+    run(args.apply)

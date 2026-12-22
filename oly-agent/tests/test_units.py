@@ -68,4 +68,6 @@ def test_a_pound_session_renders_pounds_and_plates():
         r = client.get("/competition")
     assert r.status_code == 200
     assert "220 lb" in r.text and "100 kg" not in r.text
+    # UX-67: the last-jump limits too (a literal under the filter is folded at compile time)
+    assert "at most 11 lb in the snatch and 17 lb in" in r.text
     assert display_unit_var.get() == "kg"                       # reset after the request

@@ -37,6 +37,42 @@ async def get_active_program(conn, athlete_id: int) -> dict | None:
     )
 
 
+async def get_program_to_replace(conn, athlete_id: int, program_id: int) -> dict | None:
+    """{"name", "unlogged"} of the active program that activating `program_id`
+    would supersede, for the confirm (UX-29); None when there is none."""
+    from web.async_db import async_fetch_one
+    return await async_fetch_one(
+        conn,
+        """
+        SELECT gp.name,
+               (SELECT COUNT(*) FROM program_sessions ps
+                 WHERE ps.program_id = gp.id
+                   AND NOT EXISTS (SELECT 1 FROM training_logs tl WHERE tl.session_id = ps.id)) AS unlogged
+        FROM generated_programs gp
+        WHERE gp.athlete_id = $1 AND gp.status = 'active' AND gp.id <> $2
+        ORDER BY gp.created_at DESC
+        LIMIT 1
+        """,
+        athlete_id, program_id,
+    )
+
+
+async def get_unlogged_sessions(conn, program_id: int) -> list[dict]:
+    """The program's sessions with no training log, in program order (UX-18)."""
+    from web.async_db import async_fetch_all
+    return await async_fetch_all(
+        conn,
+        """
+        SELECT ps.id, ps.week_number, ps.day_number
+        FROM program_sessions ps
+        WHERE ps.program_id = $1
+          AND NOT EXISTS (SELECT 1 FROM training_logs tl WHERE tl.session_id = ps.id)
+        ORDER BY ps.week_number, ps.day_number
+        """,
+        program_id,
+    )
+
+
 async def get_saved_session_count(conn, program_id: int) -> int:
     """Sessions stored with at least one exercise — a draft's progress (UX-15)."""
     from web.async_db import async_fetch_one

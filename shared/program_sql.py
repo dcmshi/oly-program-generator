@@ -14,7 +14,8 @@ Deleting:  UNLINK_LOG_EXERCISES, UNLINK_LOGS, DELETE_PROGRAMS — in that order,
            NULL). With an athlete id every statement is scoped to that
            athlete's programs, so a caller can never detach another athlete's
            logs even if the router's ownership check is bypassed.
-Activating: SUPERSEDE_OTHER_ACTIVE then ACTIVATE_DRAFT. Params: ($1 athlete
+Activating: LOCK_ATHLETE ($1 athlete id), SUPERSEDE_OTHER_ACTIVE, then
+           ACTIVATE_DRAFT, in one transaction. The last two take ($1 athlete
            id, $2 program id) and, for ACTIVATE_DRAFT, ($3 start date): the
            athlete's local today, or an importer's own first-session date.
            Only a draft becomes active (audit5 web-L1). The program's week
@@ -48,6 +49,14 @@ DELETE_PROGRAMS = """
     WHERE id = ANY($1::int[]) AND ($2::int IS NULL OR athlete_id = $2::int)"""
 
 DELETE_STATEMENTS: tuple[str, ...] = (UNLINK_LOG_EXERCISES, UNLINK_LOGS, DELETE_PROGRAMS)
+
+# BUG-45: `idx_programs_active` isn't unique, and under READ COMMITTED two
+# concurrent activations each miss the other's uncommitted row, leaving two
+# active programs. The second one waits here, then sees the first's. NO KEY
+# UPDATE, not UPDATE: it doesn't block the foreign-key checks of a generation
+# or a training log being saved for the athlete meanwhile.
+LOCK_ATHLETE = """
+    SELECT id FROM athletes WHERE id = $1 FOR NO KEY UPDATE"""
 
 SUPERSEDE_OTHER_ACTIVE = """
     UPDATE generated_programs SET status = 'superseded', updated_at = NOW()

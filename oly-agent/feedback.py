@@ -200,6 +200,11 @@ def compute_outcome(program_id: int, athlete_id: int, conn) -> ProgramOutcome:
         (program_id,),
     )
     prev_phase = phase_row["phase"] if phase_row else None
+    # Round first (BUG-74): plan reads the stored, rounded summary, so a verdict
+    # on the raw values could disagree with it at a threshold (69.96 % adherence).
+    adherence_pct = round(adherence_pct, 1)
+    avg_rpe_deviation = round(avg_rpe_deviation, 2)
+    avg_make_rate = round(avg_make_rate, 2) if avg_make_rate is not None else None
     phase_verdict = _compute_phase_verdict(
         prev_phase, adherence_pct, avg_make_rate, avg_rpe_deviation
     )
@@ -210,9 +215,9 @@ def compute_outcome(program_id: int, athlete_id: int, conn) -> ProgramOutcome:
         maxes_delta=maxes_delta,
         sessions_prescribed=sessions_prescribed,
         sessions_completed=sessions_completed,
-        adherence_pct=round(adherence_pct, 1),
-        avg_rpe_deviation=round(avg_rpe_deviation, 2),
-        avg_make_rate=round(avg_make_rate, 2) if avg_make_rate is not None else None,
+        adherence_pct=adherence_pct,
+        avg_rpe_deviation=avg_rpe_deviation,
+        avg_make_rate=avg_make_rate,
         make_rate_by_lift=make_rate_by_lift,
         phase_verdict=phase_verdict,
         avg_weekly_reps=round(avg_weekly_reps, 1),

@@ -1,11 +1,13 @@
 # web/routers/setup.py
+import asyncio
 import logging
 from typing import Any
 
+from asyncpg import UniqueViolationError
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from web.auth import hash_password, password_too_long
-from web.deps import get_db, limiter
+from web.deps import get_db, get_settings, limiter
 from web.formparse import text_fields
 from web.queries import setup as q
 
@@ -17,7 +19,9 @@ router = APIRouter()
 from web.options import (  # noqa: F401  (re-export)
     EQUIPMENT_OPTIONS,
     FAULT_OPTIONS,
+    MAX_EMAIL_CHARS,
     MAX_EXERCISES,
+    MAX_KG,
     STRENGTH_LIMITER_OPTIONS,
     VALID_GOALS,
     VALID_SEXES,
@@ -39,9 +43,28 @@ def _template_ctx(request, errors=None, form=None):
     }
 
 
+async def _signup_closed(request: Request, conn) -> bool:
+    """SEC-2: True when ALLOW_SIGNUP=false keeps this request out of /setup.
+    Two ways stay open whatever the setting: the first account on a new
+    install, and an admin adding one while logged in."""
+    if get_settings().allow_signup or request.session.get("is_admin"):
+        return False
+    return await q.any_login_exists(conn)
+
+
+def _closed_response() -> RedirectResponse:
+    return RedirectResponse("/login?error=signup_closed", status_code=303)
+
+
+def _max_field(exercise_name: str) -> str:
+    return f"max_{exercise_name.lower().replace(' ', '_').replace('&', 'and')}"
+
+
 @router.get("/setup", response_class=HTMLResponse)
-async def setup_page(request: Request):
+async def setup_page(request: Request, conn=Depends(get_db)):
     from web.app import templates
+    if await _signup_closed(request, conn):
+        return _closed_response()
     return templates.TemplateResponse(request, "setup.html", _template_ctx(request))
 
 
@@ -49,6 +72,9 @@ async def setup_page(request: Request):
 @limiter.limit("10/minute")
 async def setup_submit(request: Request, conn=Depends(get_db)):
     from web.app import templates
+    from web.formparse import parse_float
+    if await _signup_closed(request, conn):
+        return _closed_response()
     raw_form = await request.form()
     form = text_fields(raw_form)
 
@@ -84,6 +110,9 @@ async def setup_submit(request: Request, conn=Depends(get_db)):
     elif len(name) > 200:
         errors.append("Name must be 200 characters or fewer.")
 
+    if len(form.get("email", "").strip()) > MAX_EMAIL_CHARS:      # VARCHAR(300), a 500 past it (BUG-50)
+        errors.append(f"Email must be {MAX_EMAIL_CHARS} characters or fewer.")
+
     if level not in ("beginner", "intermediate", "advanced", "elite"):
         errors.append("Please select a training level.")
 
@@ -107,7 +136,17 @@ async def setup_submit(request: Request, conn=Depends(get_db)):
     # lift emphasis, competition experience, weight class, training age (BUG-22)
     errors.extend(athlete_field_errors(form))
 
-    if errors:
+    # The maxes form's own limit: every program's kg loads come from these (BUG-50)
+    maxes: list[tuple[str, float]] = []
+    for exercise_name in MAX_EXERCISES:
+        raw_max = form.get(_max_field(exercise_name), "").strip()
+        weight = parse_float(raw_max)              # finite + bounded (WEB-L4)
+        if weight and 0 < weight <= MAX_KG:
+            maxes.append((exercise_name, weight))
+        elif weight or (raw_max and weight is None):
+            errors.append(f"{exercise_name} max must be a weight up to {MAX_KG} kg.")
+
+    def _rerender():
         # Multi-select fields collapse to their last value in text_fields();
         # the template needs the full list to re-check every selected box, and
         # calling .getlist on the plain dict crashed the re-render (WEB-H2).
@@ -119,6 +158,9 @@ async def setup_submit(request: Request, conn=Depends(get_db)):
         return templates.TemplateResponse(request,
             "setup.html", _template_ctx(request, errors, rerender), status_code=422
         )
+
+    if errors:
+        return _rerender()
 
     # ── Collect equipment + faults ────────────────────────────
     # Multi-value fields, matching profile (FE-M7). Still filtered against the
@@ -152,16 +194,16 @@ async def setup_submit(request: Request, conn=Depends(get_db)):
         "timezone": timezone,
     }
 
-    athlete_id = await q.create_athlete(conn, athlete_data, hash_password(password))
+    password_hash = await asyncio.to_thread(hash_password, password)     # ~160 ms of bcrypt (PERF-10)
+    try:
+        athlete_id = await q.create_athlete(conn, athlete_data, password_hash)
+    except UniqueViolationError:
+        # Taken between the check above and this INSERT (BUG-51). `username` is the
+        # table's only UNIQUE column. The transaction is aborted; nothing below runs.
+        errors.append(f"Username '{username}' is already taken.")
+        return _rerender()
 
     # ── Maxes ─────────────────────────────────────────────────
-    from web.formparse import parse_float
-    maxes = []
-    for exercise_name in MAX_EXERCISES:
-        field = f"max_{exercise_name.lower().replace(' ', '_').replace('&', 'and')}"
-        weight = parse_float(form.get(field, "").strip())  # finite + bounded (WEB-L4)
-        if weight and weight > 0:
-            maxes.append((exercise_name, weight))
     from shared.timeutil import today_in_tz
     await q.create_maxes(conn, athlete_id, maxes, today=today_in_tz(timezone))
 

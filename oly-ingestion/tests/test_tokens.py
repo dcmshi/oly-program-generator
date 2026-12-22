@@ -6,6 +6,7 @@ oversized-paragraph split in the chunker, and the token-based embedding cap.
 Run: PYTHONUTF8=1 uv run pytest tests/test_tokens.py -q
 """
 
+import hashlib
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -83,8 +84,7 @@ def test_embedding_input_capped_by_tokens_not_chars():
     vl.batch_size = 50
     vl.last_skipped_count = 0
     cur = MagicMock()
-    cur.fetchall.return_value = []
-    cur.fetchone.return_value = (1,)
+    cur.fetchall.side_effect = [[], [(1, hashlib.sha256(b"x").hexdigest())]]   # known hashes, then the new id
     vl.conn = MagicMock()
     vl.conn.cursor.return_value = cur
     sent_texts: list[str] = []

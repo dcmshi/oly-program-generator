@@ -98,7 +98,8 @@ def test_relabel_batch_mode_submits_one_message_batch(monkeypatch):
     conn.cursor.return_value = cur
     monkeypatch.setattr(mod.psycopg2, "connect", lambda *_a, **_k: conn)
     monkeypatch.setattr(mod, "Settings", lambda: SimpleNamespace(
-        anthropic_api_key="k", database_url="db", light_model="claude-haiku-4-5", llm_model="m"))
+        anthropic_api_key="k", database_url="db", light_model="claude-haiku-4-5", llm_model="m",
+        llm_provider="anthropic"))
     # `import anthropic` inside relabel() builds a real client from the fake key — no network needed
 
     captured = {}

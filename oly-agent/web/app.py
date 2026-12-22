@@ -5,6 +5,7 @@ import logging
 import sys
 import uuid
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -21,9 +22,11 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.responses import Response as StarletteResponse
 from web.async_db import close_async_pool, init_async_pool
+from web.auth import WrongAthlete
 from web.deps import get_settings, limiter
 from web.jobs import close_arq_pool, init_arq_pool
 from web.logging_config import configure_logging, request_id_var
@@ -64,6 +67,12 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Oly Agent", lifespan=lifespan)
+
+# ── Compression (PERF-16) ──────────────────────────────────────
+# Added first, so it runs innermost: it sees the finished body of a page or a
+# static file, and every middleware below still wraps it in the documented order.
+# Level 6: within ~1 % of level 9's size for a fraction of the event-loop time.
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
 
 # ── Rate limiting ──────────────────────────────────────────────
 app.state.limiter = limiter
@@ -191,11 +200,29 @@ app.add_middleware(OriginCheckMiddleware)
 
 
 # ── Security headers ───────────────────────────────────────────
+# SEC-5. Every asset is self-hosted, so only same-origin loads are allowed.
+# 'unsafe-inline' stays for scripts and styles: the templates use inline
+# <script> blocks, onclick / onsubmit handlers and style attributes, and htmx
+# injects a <style>. No 'unsafe-eval': htmx needs it only for hx-on, js: values
+# and hx-trigger filters ("click[...]"), none of which the templates use.
+_CONTENT_SECURITY_POLICY = "; ".join((
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+))
+
+
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Content-Security-Policy"] = _CONTENT_SECURITY_POLICY
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         if get_settings().https_only:
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
@@ -275,6 +302,21 @@ def _fmt_pct(v) -> str:
         return "—"
     return f"{float(v):g}%"
 
+def _fmt_date(v) -> str:
+    """The UI's one date format, "5 Jan 2026", from a date, datetime or ISO string (UX-64)."""
+    if not v:
+        return "—"
+    if isinstance(v, str):
+        try:
+            v = date.fromisoformat(v[:10])
+        except ValueError:
+            return v
+    return f"{v.day} {v:%b %Y}"
+
+def _phase_label(phase) -> str:
+    """"general_prep" → "General prep" (UX-65)."""
+    return str(phase or "—").replace("_", " ").capitalize()
+
 def _reps_list(arr) -> str:
     if not arr:
         return "—"
@@ -322,6 +364,8 @@ templates.env.filters["fmt_weight_delta"] = fmt_weight_delta
 templates.env.filters["plates"]           = fmt_plates         # UX-5: per-side plates once a bar is chosen
 templates.env.filters["fmt_rpe"]          = _fmt_rpe
 templates.env.filters["fmt_pct"]          = _fmt_pct
+templates.env.filters["fmt_date"]         = _fmt_date
+templates.env.filters["phase_label"]      = _phase_label
 templates.env.filters["reps_list"]        = _reps_list
 templates.env.filters["status_color"]     = _status_color
 templates.env.filters["phase_color"]      = _phase_color
@@ -374,9 +418,10 @@ _ERROR_MESSAGES = {
 
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(request: Request, exc: StarletteHTTPException):
-    if exc.status_code in _ERROR_MESSAGES:
+    # WrongAthlete can come from a plain form post, so it gets the page too (BUG-41)
+    if exc.status_code in _ERROR_MESSAGES or isinstance(exc, WrongAthlete):
         if request.headers.get("HX-Request"):
-            return HTMLResponse(exc.detail or "Error", status_code=exc.status_code)
+            return HTMLResponse(exc.detail or "Error", status_code=exc.status_code, headers=exc.headers)
         return templates.TemplateResponse(request, "error.html", {
             "request": request,
             "status_code": exc.status_code,

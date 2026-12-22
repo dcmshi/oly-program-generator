@@ -106,6 +106,10 @@ MAX_KG = 500
 # NUMERIC(3,2)) into a 500 or a make rate of 1.5–9.99 inflate avg_make_rate.
 LOG_RPE_RANGE = (1.0, 10.0)
 LOG_MAKE_RATE_PCT_RANGE = (0.0, 100.0)
+MAX_LOG_SETS = 999     # like the per-set reps bound; a negative count made negative tonnage (BUG-50)
+
+# The profile form's email maxlength, held at setup too (the column is VARCHAR(300))
+MAX_EMAIL_CHARS = 200
 
 VALID_WEIGHT_CLASSES = {wc for classes in WEIGHT_CLASSES.values() for wc in classes}
 

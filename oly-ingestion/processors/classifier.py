@@ -212,8 +212,12 @@ class ContentClassifier:
         current_chapter = ""
         current_title = ""
 
-        for part in parts:
-            if header_pattern.match(part.strip()):
+        # One capture group: odd parts are the headings, even ones the text between
+        # them. Matching each part against the pattern again took a text part whose
+        # first line is an indented heading look-alike ("  1.2 Loading Parameters")
+        # for a heading and dropped its whole body (BUG-63).
+        for i, part in enumerate(parts):
+            if i % 2:
                 if "chapter" in part.lower():
                     current_chapter = part.strip()
                 current_title = part.strip()
@@ -350,7 +354,8 @@ Respond with JSON only, no other text:
                 **json_schema_kwargs(self._CLASSIFY_SCHEMA, thinking_kwargs(model, "disabled")),
             )
             parsed = parse_llm_json(message_text(message))
-            content_type = type_map.get(parsed["content_type"], ContentType.PROSE)
+            # enum casing isn't guaranteed by structured outputs (MODEL-17)
+            content_type = type_map.get(str(parsed["content_type"]).strip().lower(), ContentType.PROSE)
             confidence = float(parsed.get("confidence", 0.65))
             logger.debug(
                 f"LLM classified '{source_title}' section as {content_type.value} "

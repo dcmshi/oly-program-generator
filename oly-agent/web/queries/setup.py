@@ -27,6 +27,13 @@ async def username_taken(conn, username: str) -> bool:
     return row is not None
 
 
+async def any_login_exists(conn) -> bool:
+    """Whether anyone can log in yet — a new install can't be locked out (SEC-2)."""
+    from web.async_db import async_fetch_one
+    row = await async_fetch_one(conn, "SELECT 1 FROM athletes WHERE password_hash IS NOT NULL LIMIT 1")
+    return row is not None
+
+
 async def create_athlete(conn, data: dict, password_hash: str) -> int:
     """Insert a new athlete row (with credentials) and return the new athlete_id."""
     from web.async_db import async_execute_returning

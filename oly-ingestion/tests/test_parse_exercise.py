@@ -25,7 +25,6 @@ class _FakeSettings:
     llm_model = "claude-sonnet-4-6"
     batch_size = 10
     validate_chunks = False
-    quarantine_invalid_chunks = False
     database_url = ""
 
 class _FakeLoader:

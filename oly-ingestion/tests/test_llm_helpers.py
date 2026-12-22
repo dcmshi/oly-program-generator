@@ -148,8 +148,8 @@ def test_open_models_via_openrouter_get_thinking_and_pricing():
     assert thinking_kwargs("moonshotai/kimi-k3", "disabled") == {"thinking": {"type": "disabled"}}
     assert thinking_kwargs("z-ai/glm-5.3-flash") == {}                  # model default
     assert sampling_kwargs("z-ai/glm-5.3-flash", 0.3) == {"temperature": 0.3}
-    assert pricing_for("z-ai/glm-5.3-flash") == (0.09, 0.30)
-    assert pricing_for("deepseek/deepseek-v4.1-flash") == (0.15, 0.60)
+    assert pricing_for("z-ai/glm-5.3-flash") == (0.0375, 0.125)
+    assert pricing_for("deepseek/deepseek-v4.1-flash") == (0.03, 0.30)
 
 
 def test_gpt_sol_caps_reasoning_drops_temperature_and_asks_for_flex():
@@ -589,6 +589,10 @@ def test_thinking_kwargs_per_model_family():
         "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}          # reasoning mandatory
     assert thinking_kwargs("mistralai/mistral-medium-3.1", "disabled") == {}           # no reasoning param
     assert thinking_kwargs("mistralai/ministral-8b-2512", "adaptive", "high") == {}
+    for mistral in ("mistralai/mistral-5-flash", "mistralai/mistral-large-4-0"):       # these list `reasoning` (MODEL-12)
+        assert thinking_kwargs(mistral, "adaptive", "low") == {
+            "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}
+    assert thinking_kwargs("mistralai/mistral-large-2512", "adaptive", "low") == {}
     assert thinking_kwargs("claude-sonnet-5-5", "adaptive", "medium") == {
         "thinking": {"type": "adaptive"}, "output_config": {"effort": "medium"}}
     for bad in (("claude-sonnet-5", "budget", ""), ("claude-sonnet-5", "", "ultra"),
@@ -629,7 +633,7 @@ def test_current_claude_and_openrouter_ids_have_prices_and_family_rules():
         ("claude-opus-5", (5.0, 25.0)),
         ("claude-fable-5-2", (8.0, 40.0)), ("claude-fable-5-1", (10.0, 50.0)),
         ("openai/gpt-6.2-sol", (2.00, 10.00)), ("openai/gpt-6.1-terra", (0.50, 2.50)),
-        ("moonshotai/kimi-k3", (0.19, 15.90)), ("moonshotai/kimi-k3.1-pro", (0.25, 8.10)),
+        ("moonshotai/kimi-k3", (0.3064, 10.656)), ("moonshotai/kimi-k3.1-pro", (0.30, 8.00)),
     ):
         assert pricing_for(model) == price, model
     # Sol 6.2's entry is its standard rate (no flex endpoint): a standard-tier call
@@ -928,6 +932,110 @@ def test_extract_batch_windows_per_key_and_reports_a_failed_window():
     assert captured["s1-w0"]["thinking"] == {"type": "disabled"}
     assert [p.principle_name for p in out["s1"]] == ["Deload every 4th week", "Other"]
     assert out["s2"] == []
+
+
+def test_account_error_in_a_200_body_stops_the_run_whatever_the_code_type():
+    """BUG-35: the code can be the string "402"; a non-numeric code is an ordinary retryable error."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import pytest
+
+    from shared.llm import LLMAccountError, LLMErrorResponse, create_message_with_retries
+
+    for code, expected, calls in (("402", LLMAccountError, 1), (401, LLMAccountError, 1),
+                                  ("server_error", LLMErrorResponse, 2), (None, LLMErrorResponse, 2)):
+        client = MagicMock(spec=["messages"])
+        client.messages.create.return_value = SimpleNamespace(type="error", content=None,
+                                                              error={"code": code, "message": "no"})
+        with pytest.raises(expected):
+            create_message_with_retries(client, model="m", max_tokens=1, messages=[], max_attempts=2, base_delay=0)
+        assert client.messages.create.call_count == calls, code
+
+
+def test_effort_is_kept_for_an_open_model_at_its_default_thinking():
+    """BUG-37: mode "" dropped a configured effort on every non-Claude model."""
+    from shared.llm import thinking_kwargs
+
+    for model in ("moonshotai/kimi-k3", "z-ai/glm-5.3-flash", "openai/gpt-6.1-sol"):
+        assert thinking_kwargs(model, "", "high") == {"output_config": {"effort": "high"}}
+        assert thinking_kwargs(model) == {}
+
+
+def test_all_required_schema_handles_properties_named_like_keywords():
+    """BUG-67: a property called `properties` / `required` was read as a schema keyword."""
+    from shared.llm import all_required_schema
+
+    schema = {"type": "object", "additionalProperties": False, "required": ["required"], "properties": {
+        "properties": {"type": "object", "additionalProperties": False, "properties": {"kg": {"type": "number"}}},
+        "required": {"type": "boolean"}}}
+    out = all_required_schema(schema)
+    assert out["required"] == ["properties", "required"]
+    assert set(out["properties"]) == {"properties", "required"}
+    assert out["properties"]["required"] == {"type": "boolean"}
+    nested = out["properties"]["properties"]["anyOf"][0]
+    assert nested["required"] == ["kg"] and nested["properties"]["kg"]["anyOf"][0] == {"type": "number"}
+
+
+def test_enum_casing_in_a_structured_reply_is_restored():
+    """MODEL-17: enum casing isn't guaranteed; the parsers compare exactly."""
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from shared.llm import create_message_with_retries, json_schema_kwargs, restore_enum_case
+
+    phase = {"type": "string", "enum": ["accumulation", "general_prep"]}
+    row = {"type": "object", "additionalProperties": False, "required": ["phase"], "properties": {
+        "phase": phase, "name": {"type": "string"}, "alt": {"anyOf": [phase, {"type": "null"}]}}}
+    schema = {"type": "object", "additionalProperties": False, "required": ["rows"],
+              "properties": {"rows": {"type": "array", "items": row}}}
+
+    def send(text, model):
+        client = MagicMock(spec=["messages"])
+        client.messages.create.return_value = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=text)], stop_reason="end_turn")
+        return create_message_with_retries(client, model=model, max_tokens=1, messages=[],
+                                           **json_schema_kwargs(schema)).content[0].text
+
+    reply = json.dumps({"rows": [{"phase": "Accumulation", "name": "Accumulation", "alt": "GENERAL_PREP"}]})
+    for model in ("claude-sonnet-5", "openai/gpt-6.1-sol"):
+        assert json.loads(send(reply, model)) == {
+            "rows": [{"phase": "accumulation", "name": "Accumulation", "alt": "general_prep"}]}
+    conforming = '{"rows":[{"phase":"accumulation"}]}'
+    assert send(conforming, "claude-sonnet-5") == conforming          # untouched, spacing included
+    assert send('{"rows": [', "claude-sonnet-5") == '{"rows": ['      # truncated: left for the parser
+    assert restore_enum_case("peaking", phase) == "peaking"           # not in the enum: left for the parser
+
+
+def test_batch_replies_get_the_enum_spelling_too():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from shared.llm import json_schema_kwargs, run_message_batch
+
+    schema = {"type": "object", "additionalProperties": False, "required": ["t"],
+              "properties": {"t": {"type": "string", "enum": ["prose"]}}}
+    message = SimpleNamespace(content=[SimpleNamespace(type="text", text='{"t": "Prose"}')], stop_reason="end_turn")
+    client = MagicMock()
+    client.messages.batches.create.return_value = SimpleNamespace(id="b", processing_status="ended")
+    client.messages.batches.results.return_value = [
+        SimpleNamespace(custom_id="a", result=SimpleNamespace(type="succeeded", message=message))]
+    out = run_message_batch(client, {"a": {"model": "claude-sonnet-5", "max_tokens": 5, **json_schema_kwargs(schema)}})
+    assert out["a"].content[0].text == '{"t": "prose"}'
+
+
+def test_cache_reads_are_priced_per_model():
+    """MODEL-7."""
+    import pytest
+
+    from shared.llm import estimate_cost
+
+    for model, usd in (("claude-sonnet-5", 0.20), ("claude-sonnet-5-5", 0.10), ("anthropic/claude-opus-5.5", 0.20),
+                       ("claude-opus-5", 0.50), ("claude-fable-5", 1.00), ("claude-fable-5-1", 0.25),
+                       ("claude-fable-5-2", 0.20), ("openai/gpt-6.1-sol", 0.05), ("openai/gpt-6.2-sol", 0.10),
+                       ("deepseek/deepseek-v4.1-flash", 0.0285), (None, 0.30)):
+        assert estimate_cost(0, 0, model, cache_read_tokens=1_000_000) == pytest.approx(usd), model
 
 
 def test_is_refusal_needs_a_decline_about_copying():

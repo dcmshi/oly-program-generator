@@ -36,11 +36,6 @@ import sys
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
-_AGENT = _HERE.parent
-_REPO = _AGENT.parent
-for p in (str(_REPO), str(_AGENT), str(_REPO / "oly-ingestion")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
 
 from eval.metrics import score_query, summarize
 
@@ -258,6 +253,8 @@ def main(argv=None) -> int:
     parser.add_argument("--composed", action="store_true",
                         help="EVAL-1: score session queries as composed for the prompt (report only, no gate)")
     args = parser.parse_args(argv)
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
 
     if not args.golden.exists():
         from eval.queries import all_queries

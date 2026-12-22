@@ -65,7 +65,8 @@ Supporting work: squat
 Target competition lift reps this session: 6
 
 ## Prilepin's Chart Reference
-  (standard Prilepin guidelines apply)
+  Zone 70-80%: optimal 18 reps/session (range 12-24), 3-6 reps/set
+  Zone 80-90%: optimal 15 reps/session (range 10-20), 2-4 reps/set
 
 ## Already Prescribed This Week
   (first session of the week)

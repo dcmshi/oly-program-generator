@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from shared.program_sql import (
     ACTIVATE_DRAFT,
     DELETE_STATEMENTS,
+    LOCK_ATHLETE,
     SUPERSEDE_OTHER_ACTIVE,
     psycopg,
     psycopg_params,
@@ -50,7 +51,8 @@ def test_web_delete_and_activate_run_the_shared_text():
     assert [sql for sql, _ in deleted] == list(DELETE_STATEMENTS)
     assert all(params == ([7], 3) for _, params in deleted)
     activated = _captured_async(pq.activate_program, 7, 3, date(2026, 12, 8))
-    assert activated == [(SUPERSEDE_OTHER_ACTIVE, (3, 7)), (ACTIVATE_DRAFT, (3, 7, date(2026, 12, 8)))]
+    # BUG-45: the athlete row is locked before anything is read or superseded
+    assert activated == [(LOCK_ATHLETE, (3,)), (SUPERSEDE_OTHER_ACTIVE, (3, 7)), (ACTIVATE_DRAFT, (3, 7, date(2026, 12, 8)))]
 
 
 def test_activation_restarts_the_program_on_the_given_date():
@@ -74,8 +76,12 @@ def test_cli_delete_and_activate_run_the_same_text_converted():
     assert [c.args[1] for c in ex.call_args_list] == [psycopg(s) for s in DELETE_STATEMENTS]
     assert ex.call_args.args[2] == {"p1": [7, 8], "p2": None}
 
-    with patch("import_program_md.fetch_all", return_value=[]), \
+    order = MagicMock()
+    with patch("import_program_md.fetch_all", side_effect=lambda *a: order.read() and []), \
          patch("import_program_md.execute") as ex:
+        order.attach_mock(ex, "execute")
         import_program_md.activate(MagicMock(), 7, 3, date(2026, 1, 5))
-    assert [c.args[1] for c in ex.call_args_list] == [psycopg(SUPERSEDE_OTHER_ACTIVE), psycopg(ACTIVATE_DRAFT)]
+    assert [c.args[1] for c in ex.call_args_list] == [
+        psycopg(LOCK_ATHLETE), psycopg(SUPERSEDE_OTHER_ACTIVE), psycopg(ACTIVATE_DRAFT)]
+    assert [c[0] for c in order.mock_calls][:2] == ["execute", "read"]          # locked before reading who is active
     assert ex.call_args.args[2] == {"p1": 3, "p2": 7, "p3": date(2026, 1, 5)}

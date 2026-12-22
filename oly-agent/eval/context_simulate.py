@@ -30,15 +30,7 @@ query once (fractions of a cent). No LLM calls unless --rerank.
 import argparse
 import json
 import sys
-from pathlib import Path
 from typing import Any
-
-_HERE = Path(__file__).resolve().parent
-_AGENT = _HERE.parent
-_REPO = _AGENT.parent
-for p in (str(_REPO), str(_AGENT), str(_REPO / "oly-ingestion")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
 
 from eval.context_diversity import diversity_report, format_report
 

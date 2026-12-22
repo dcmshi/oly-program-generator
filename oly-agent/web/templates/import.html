@@ -17,6 +17,7 @@
   {% if not preview %}
   <form method="post" action="/import/preview" enctype="multipart/form-data"
         class="bg-paper rounded-xl border border-line shadow-sm p-6 space-y-4">
+    {% include "partials/athlete_field.html" %}
     <div>
       <label for="file" class="block text-sm font-medium text-ink mb-1">Program file</label>
       <input id="file" name="file" type="file" accept=".csv,.md,.markdown,.txt" required
@@ -32,6 +33,7 @@
   {% else %}
   {# multipart, not urlencoded: the file's text rides back in the hidden field, and urlencoding can triple it (BUG-40) #}
   <form method="post" action="/import" enctype="multipart/form-data" class="bg-paper rounded-xl border border-line shadow-sm p-6 space-y-4">
+    {% include "partials/athlete_field.html" %}
     <div>
       <h2 class="font-semibold text-ink">{{ filename }}</h2>
       <p class="text-sm text-ink-sec mt-1">{{ preview.weeks }} week{{ 's' if preview.weeks != 1 }},

@@ -597,10 +597,9 @@ def load_citation_context(conn, program_id: int, fetch=None
 
 
 def session_plans_from_log(conn, program_id: int, fetch=None) -> list[SessionPlan]:
-    """The plan read back from each session's first logged prompt."""
-    fetch_all = _fetch(fetch)
-    rows = fetch_all(conn, """
-        SELECT DISTINCT ON (week_number, day_number) week_number, day_number, prompt_text
-        FROM generation_log WHERE program_id = %s AND week_number IS NOT NULL
-        ORDER BY week_number, day_number, attempt_number""", (program_id,))
+    """The plan read back from the prompt of each session's final attempt (a
+    retry only appends to the prompt, so the plan lines are the same in every
+    attempt of a run). Not the lowest attempt_number: a resumed or regenerated
+    session has several attempt 1 rows, and Postgres picked any of them."""
+    rows = load_final_attempts(conn, program_id, "week_number, day_number, prompt_text", fetch=fetch)
     return [session_plan_from_prompt(r["week_number"], r["day_number"], r["prompt_text"]) for r in rows]

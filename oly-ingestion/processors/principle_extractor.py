@@ -11,7 +11,13 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from shared.constants import PRINCIPLE_EMPTY_RETRIES, PRINCIPLE_EMPTY_RETRY_MIN_CHARS
+from processors.windows import overlapping_windows
+from shared.constants import (
+    PRINCIPLE_EMPTY_RETRIES,
+    PRINCIPLE_EMPTY_RETRY_MIN_CHARS,
+    PRINCIPLE_WINDOW_CHARS,
+    PRINCIPLE_WINDOW_OVERLAP_CHARS,
+)
 from shared.llm import (
     BatchRequestFailed,
     create_llm_client,
@@ -34,8 +40,8 @@ logger = logging.getLogger(__name__)
 
 # Large sections are scanned in overlapping windows so principles past the first
 # window aren't silently dropped (I-M8). EPUB chapters routinely reach 50k+ chars.
-_PRINCIPLE_WINDOW = 8000
-_PRINCIPLE_OVERLAP = 500
+_PRINCIPLE_WINDOW = PRINCIPLE_WINDOW_CHARS
+_PRINCIPLE_OVERLAP = PRINCIPLE_WINDOW_OVERLAP_CHARS
 
 
 @dataclass
@@ -194,6 +200,25 @@ PRINCIPLE_SCHEMA: dict = {
 assert set(PRINCIPLE_SCHEMA["properties"]["principles"]["items"]["properties"]["condition"]["properties"]) == CONDITION_KEYS
 
 
+# The condition keys whose values are enum members (or lists of them).
+_CONDITION_ENUMS: dict[str, tuple[str, ...]] = {
+    "phase": TRAINING_PHASES, "athlete_level": ATHLETE_LEVELS, "movement_family": MOVEMENT_FAMILIES,
+}
+
+
+def canonical_enum(value, allowed: tuple[str, ...]):
+    """`value` in the enum's own spelling when it differs only in case or outer
+    whitespace, a list element by element; anything else unchanged. Structured
+    outputs don't guarantee enum casing (MODEL-17), and the principle matcher
+    and the DB enums compare exactly."""
+    if isinstance(value, list):
+        return [canonical_enum(v, allowed) for v in value]
+    if isinstance(value, str):
+        folded = value.strip().casefold()
+        return next((a for a in allowed if a.casefold() == folded), value)
+    return value
+
+
 def normalize_comparisons(condition: dict) -> dict:
     """`{"op": "lte", "values": [2]}` → `{"lte": 2}`, `{"op": "between",
     "values": [3, 5]}` → `{"between": [3, 5]}` — the form principle_matcher
@@ -202,7 +227,7 @@ def normalize_comparisons(condition: dict) -> dict:
     out = {}
     for key, value in condition.items():
         if key in _COMPARISON_KEYS and isinstance(value, dict) and "op" in value:
-            op, values = value.get("op"), value.get("values")
+            op, values = canonical_enum(value.get("op"), COMPARISON_OPS), value.get("values")
             if not isinstance(values, list) or op not in COMPARISON_OPS:
                 logger.warning(f"Dropping malformed comparison {key}={value!r}")
                 continue
@@ -221,14 +246,15 @@ def normalize_comparisons(condition: dict) -> dict:
 
 
 def sanitize_condition(condition) -> dict:
-    """Keep only schema condition keys and normalise comparisons; None /
-    non-dict → {} (unconditional)."""
+    """Keep only schema condition keys, put enum values in their canonical
+    casing and normalise comparisons; None / non-dict → {} (unconditional)."""
     if not isinstance(condition, dict):
         return {}
     dropped = sorted(set(condition) - CONDITION_KEYS)
     if dropped:
         logger.warning(f"Dropping unknown principle condition key(s): {dropped}")
-    return normalize_comparisons({k: v for k, v in condition.items() if k in CONDITION_KEYS})
+    return normalize_comparisons({k: canonical_enum(v, _CONDITION_ENUMS.get(k, ()))
+                                  for k, v in condition.items() if k in CONDITION_KEYS})
 
 
 class PrincipleExtractionError(RuntimeError):
@@ -249,19 +275,8 @@ class PrincipleExtractor:
 
     @staticmethod
     def _windows(text: str) -> list[str]:
-        """Split text into overlapping windows so nothing past the first window
-        is silently dropped (I-M8). Stops at the first window that reaches the
-        end: one more would sit inside it and pay a call for a few characters
-        (BUG-21 — 15,001 chars gave windows of 8,000 / 7,501 / 1)."""
-        if len(text) <= _PRINCIPLE_WINDOW:
-            return [text]
-        step = _PRINCIPLE_WINDOW - _PRINCIPLE_OVERLAP
-        windows = []
-        for i in range(0, len(text), step):
-            windows.append(text[i:i + _PRINCIPLE_WINDOW])
-            if i + _PRINCIPLE_WINDOW >= len(text):
-                break
-        return windows
+        """The section's extraction windows (processors.windows)."""
+        return overlapping_windows(text, _PRINCIPLE_WINDOW, _PRINCIPLE_OVERLAP)
 
     def extract(self, text: str, source_title: str, source_id: int) -> list[ExtractedPrinciple]:
         """Extract structured principles from prose text using LLM.
@@ -410,7 +425,8 @@ class PrincipleExtractor:
                     # on Bompa, 2026-09-20); the DB enum would reject the row.
                     for field, allowed, fallback in (("category", PRINCIPLE_CATEGORIES, "periodization"),
                                                      ("rule_type", RULE_TYPES, RULE_TYPES[0])):
-                        if item.get(field) not in allowed:
+                        item[field] = canonical_enum(item.get(field), allowed)
+                        if item[field] not in allowed:
                             logger.warning(f"Principle {item.get('principle_name')!r}: {field}={item.get(field)!r} "
                                            f"is not in the enum — using {fallback!r}")
                             item[field] = fallback

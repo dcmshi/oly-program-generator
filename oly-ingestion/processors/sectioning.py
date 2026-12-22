@@ -34,9 +34,14 @@ Section = tuple[str, str, dict]
 # as markdown-looking headings. A heading regex that admits them makes every
 # session its own section (MEDVEDEV). Negative lookahead for the classifier's
 # and the chunker's `#{1,3}\s+` heading patterns: a number followed by a month,
-# another number, or a parenthesis is a label, not a heading.
+# a parenthesis, or another number set off by a space or a dash is a label, not
+# a heading. The number is taken whole and a bare dot doesn't set off the next
+# one (BUG-64): `# 12-Week Program`, `## 2019 Results` and the numbered
+# `### 2.1. Participants` of the JATS papers are headings.
 _MONTHS = "January|February|March|April|May|June|July|August|September|October|November|December"
-OCR_LABEL_LOOKAHEAD = rf"(?!\d+\.?\s*[-–]?\s*(?:{_MONTHS}|\d|\())"
+OCR_LABEL_LOOKAHEAD = (
+    rf"(?!\d+(?!\d)\.?(?:\s*[-–]?\s*(?:{_MONTHS}|\()|(?:\s+[-–]?|[-–])\s*\d))"
+)
 MARKDOWN_HEADING_RE_SRC = rf"#{{1,3}}\s+{OCR_LABEL_LOOKAHEAD}.+"
 
 WEAK_HEADING_RE = re.compile(r"^(?:\d+\.\d+\s|(?:Week|Phase|Block|Cycle)\s+\d+)", re.IGNORECASE)

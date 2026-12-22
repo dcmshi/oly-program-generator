@@ -16,11 +16,8 @@ Read-only; needs the DB.
 """
 
 import argparse
-import sys
 from collections import defaultdict
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from shared.constants import WARMUP_VOLUME_EXCLUSION_PCT
 

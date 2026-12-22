@@ -35,14 +35,7 @@ the production session search does. Queries without it search unpenalised,
 as their production twins do.
 """
 
-import sys
-from pathlib import Path
 
-_AGENT = Path(__file__).resolve().parent.parent
-_REPO = _AGENT.parent
-for p in (str(_REPO), str(_AGENT), str(_REPO / "oly-ingestion")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
 
 from demographics import athlete_populations
 from models import AthleteContext, ProgramPlan, SessionTemplate, WeekTarget

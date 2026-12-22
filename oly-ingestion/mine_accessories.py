@@ -61,6 +61,7 @@ $1 on deepseek/deepseek-v4.1-flash.
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import re
@@ -307,13 +308,13 @@ def parse_reply(raw: dict | list | None, passages: list[tuple[int, str]]) -> dic
             if not isinstance(ex, dict):
                 continue
             name = " ".join(str(ex.get("name") or "").split())
-            family = ex.get("movement_family")
+            family = str(ex.get("movement_family") or "").strip().lower()    # enum casing isn't guaranteed (MODEL-17)
             if (not name or family not in MINE_FAMILIES or len(name) > _MAX_NAME_CHARS
                     or len(name.split()) > _MAX_NAME_WORDS or normalize_name(name) in _GENERIC_NAMES
                     or not named_in_text(name, texts[idx])):
                 continue
             purpose = " ".join(str(ex.get("purpose") or "").split())
-            mention = {"name": name, "movement_family": family,
+            mention: dict[str, Any] = {"name": name, "movement_family": family,
                        "purpose": None if not purpose or _EMPTY_PURPOSE_RE.match(purpose) else purpose}
             for lo_key, hi_key, bounds in (("sets_low", "sets_high", _SETS_RANGE),
                                            ("reps_low", "reps_high", _REPS_RANGE)):
@@ -572,6 +573,15 @@ def _apply(conn, candidates: list[dict], min_sources: int, library_checked: bool
     return inserted
 
 
+def batch_key(batch: list[tuple]) -> str:
+    """Checkpoint key of one call: its size and a hash of its chunk ids. The
+    first and last id alone also matched a batch with other members once the
+    quarantine state changed between a run and its --resume, and those chunks
+    were never mined (BUG-71)."""
+    ids = ",".join(str(cid) for cid, _text, _sources in batch)
+    return f"{len(batch)}-{hashlib.sha256(ids.encode()).hexdigest()[:16]}"
+
+
 def mine(*, out: Path, model: str | None, source_id: int | None, limit: int, resume: bool,
          concurrency: int, apply: bool, min_sources: int, catalyst: bool = False) -> dict:
     import psycopg2
@@ -592,8 +602,8 @@ def mine(*, out: Path, model: str | None, source_id: int | None, limit: int, res
         })
         batches = [chunks[i:i + ACCESSORY_MINE_PASSAGES_PER_CALL]
                    for i in range(0, len(chunks), ACCESSORY_MINE_PASSAGES_PER_CALL)]
-        todo = [(f"{b[0][0]}-{b[-1][0]}", b) for b in batches]
-        todo = [(k, b) for k, b in todo if k not in checkpoint]
+        keys = [batch_key(b) for b in batches]
+        todo = [(k, b) for k, b in zip(keys, batches, strict=True) if k not in checkpoint]
         logger.info(f"{len(batches)} calls, {len(batches) - len(todo)} already done")
 
         client = create_llm_client(settings) if todo else None
@@ -614,7 +624,7 @@ def mine(*, out: Path, model: str | None, source_id: int | None, limit: int, res
 
         mentions_by_chunk: dict[int, list[dict]] = {}
         cost = 0.0
-        for k, _b in [(f"{b[0][0]}-{b[-1][0]}", b) for b in batches]:
+        for k in keys:
             value = checkpoint.get(k)
             if value is None:
                 continue

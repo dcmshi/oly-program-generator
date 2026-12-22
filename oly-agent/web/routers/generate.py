@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse
 from web import jobs
 from web.async_db import async_fetch_all
-from web.auth import get_current_athlete_id
+from web.auth import get_current_athlete_id, get_form_athlete_id
 from web.coach_form import parse_coach_form, profile_defaults
 from web.deps import get_db, limiter
 from web.formparse import text_fields
@@ -33,6 +33,8 @@ async def generate_page(
     # Pick up a job that is still running from an earlier visit, so leaving the
     # page and coming back resumes polling instead of showing nothing.
     inflight = await jobs.get_inflight_job_id(athlete_id)
+    # The guard is shared with FEAT-1's session regenerate: show that job as one (BUG-48)
+    regen = await jobs.running_regeneration(athlete_id) if inflight else None
     macro = await qp.get_macrocycle_view(conn, athlete_id)
     athlete = await qprof.get_athlete(conn, athlete_id)
     goal = await qprof.get_active_goal(conn, athlete_id)
@@ -41,7 +43,7 @@ async def generate_page(
         "request": request, "last_program": last, "macro": macro,
         "macro_min": MACROCYCLE_WEEKS_MIN, "macro_max": MACROCYCLE_WEEKS_MAX,
         "job_id": inflight,
-        "job": {"status": "running"} if inflight else None,
+        "job": {"status": "running", "regen": regen} if inflight else None,
         # COACH-1: the coach form, pre-filled from the profile
         "coach": profile_defaults(athlete, goal), "coach_phases": COACH_PHASES,
         "coach_spw_range": SESSIONS_PER_WEEK_RANGE, "coach_note_max": COACH_NOTE_MAX_CHARS,
@@ -55,7 +57,7 @@ async def generate_page(
 async def run_generation(
     request: Request,
     conn=Depends(get_db),
-    athlete_id: int = Depends(get_current_athlete_id),
+    athlete_id: int = Depends(get_form_athlete_id),
 ):
     from web.app import templates
     raw_form = await request.form()
@@ -144,7 +146,9 @@ async def generation_status(
     # UX-2: a run stopped by the cost limit (or anything but a clean finish)
     # still returns its draft, and a failed job can leave one — say so and link
     # it, instead of a green "generated" or a dead-end error.
-    if job["status"] == "done" and job.get("program_id"):
+    if job.get("regen"):
+        pass     # one session's regenerate: no draft, progress or stop reason to look up (BUG-48)
+    elif job["status"] == "done" and job.get("program_id"):
         program = await qp.get_program(conn, job["program_id"])
         if program and program["athlete_id"] == athlete_id and (reason := qp.stopped_reason(program)):
             job = {**job, "status": "stopped", "reason": reason}

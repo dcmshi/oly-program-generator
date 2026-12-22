@@ -161,42 +161,19 @@ def attach_source_chunk_ids(
 ) -> list[dict]:
     """Attach source_chunk_ids to each exercise (RAG-M5).
 
-    Preferred path — citations: the prompt labels its knowledge chunks
-    `[C1]…[Cn]` and asks the model to cite the ones that informed each
-    exercise in `selection_rationale`. When `retrieval_context["context_chunks"]`
-    (the labelled list, in prompt order) is present and the rationale cites
-    labels, those chunks become the exercise's `source_chunk_ids` — a real
-    per-exercise trace.
-
-    Fallback — heuristic: without citations (or without the labelled list) the
-    previous behaviour applies: fault chunks when the rationale mentions
-    fixing/addressing a fault, then the session's rationale chunks, deduped and
-    capped. That is a session-level trace, not an exercise-level one.
+    The prompt labels its knowledge chunks `[C1]…[Cn]` and asks the model to
+    end each `selection_rationale` with the ones that support the exercise, or
+    `[none]`. The cited labels map onto `retrieval_context["context_chunks"]`
+    (the labelled list, in prompt order) — a real per-exercise trace, deduped
+    in cited order and capped. An exercise that cites nothing, or only labels
+    the prompt didn't show, gets `[]`: it declared no support, and the old
+    session-level guess attached every chunk of the session to it (BUG-30).
     """
-    context = [c for c in retrieval_context.get("context_chunks") or [] if "id" in c]
-    rationale_ids = [
-        c["id"] for c in retrieval_context.get("programming_rationale", []) if "id" in c
-    ]
-    fault_ids = [
-        c["id"] for c in retrieval_context.get("fault_correction_chunks", []) if "id" in c
-    ]
-
+    context = retrieval_context.get("context_chunks") or []
     for ex in session_exercises:
-        # JSON-null passes validation — coerce so .lower() can't raise (AGT-M3)
-        rationale_text = str(ex.get("selection_rationale") or "")
-
-        cited = [context[n - 1]["id"] for n in cited_context_labels(rationale_text) if 1 <= n <= len(context)]
-        if cited:
-            ex["source_chunk_ids"] = list(dict.fromkeys(cited))[:MAX_SOURCE_CHUNKS_PER_EXERCISE]   # dedup, cited order
-            continue
-
-        chunk_ids: list[int] = []
-        rationale = rationale_text.lower()
-        if any(kw in rationale for kw in ("fault", "address", "correct", "fix")):
-            chunk_ids.extend(fault_ids)
-        chunk_ids.extend(rationale_ids)
-        # Dedupe preserving order (most-relevant first), then cap.
-        ordered = list(dict.fromkeys(chunk_ids))   # dedup, first-seen order
-        ex["source_chunk_ids"] = ordered[:MAX_SOURCE_CHUNKS_PER_EXERCISE]
-
+        # JSON-null passes validation — coerced, so it can't raise (AGT-M3)
+        cited = [context[n - 1].get("id") for n in cited_context_labels(str(ex.get("selection_rationale") or ""))
+                 if 1 <= n <= len(context)]
+        ids = list(dict.fromkeys(i for i in cited if i is not None))
+        ex["source_chunk_ids"] = ids[:MAX_SOURCE_CHUNKS_PER_EXERCISE]
     return session_exercises

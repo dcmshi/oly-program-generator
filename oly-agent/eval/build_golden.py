@@ -29,11 +29,6 @@ from pathlib import Path
 from typing import Any
 
 _HERE = Path(__file__).resolve().parent
-_AGENT = _HERE.parent
-_REPO = _AGENT.parent
-for p in (str(_REPO), str(_AGENT), str(_REPO / "oly-ingestion")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
 
 from shared.constants import GOLDEN_GRADER_MAX_TOKENS, SNIPPET_MAX_CHARS, VECTOR_SEARCH_MIN_SIMILARITY
 from shared.excerpt import focused_excerpt
@@ -204,6 +199,8 @@ def main(argv=None) -> int:
                         help="keep this golden set's grades and grade only the candidates it lacks — the union "
                              "pool for comparing two retrievers (e.g. embedding models) on the same labels")
     args = parser.parse_args(argv)
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
 
     from eval.queries import all_queries
     from loaders.vector_loader import VectorLoader
