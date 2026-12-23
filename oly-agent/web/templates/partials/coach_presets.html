@@ -1,0 +1,30 @@
+{# FEAT-21: saved coach briefs, inside the coach section of the Generate form.
+   Choosing one reloads the constraint fields (#coach-fields, which holds this
+   bar) from GET /generate?preset_id=…; "Save as" posts the whole form to
+   /coach/presets and swaps this bar only, so what was typed stays. #}
+<div id="coach-presets" class="sm:col-span-2 border-b border-line pb-3 mb-3">
+  <div class="flex flex-wrap items-end gap-3">
+    {% if presets %}
+    <label class="block">
+      <span class="field-label">Saved brief</span>
+      <select name="preset_id" id="preset_id" class="field"
+              hx-get="/generate" hx-trigger="change" hx-select="#coach-fields" hx-target="#coach-fields" hx-swap="outerHTML">
+        <option value="">None (the profile's values)</option>
+        {% for p in presets %}<option value="{{ p.id }}"{% if p.id == preset_id %} selected{% endif %}>{{ p.name }}</option>{% endfor %}
+      </select>
+    </label>
+    {% endif %}
+    <label class="block">
+      <span class="field-label">Save these constraints as</span>
+      {# form="" keeps it out of the Generate form: Enter here would start a paid run #}
+      <input type="text" name="preset_name" id="preset_name" form="" maxlength="{{ preset_name_max }}" autocomplete="off"
+             placeholder="e.g. Juniors, return to training" class="field">
+    </label>
+    <button type="button" class="btn-secondary"
+            hx-post="/coach/presets" hx-include="#preset_name" hx-target="#coach-presets" hx-swap="outerHTML">Save</button>
+  </div>
+  {% if preset_error %}<p role="alert" data-announce class="text-sm text-red-700 mt-2">{{ preset_error }}</p>{% endif %}
+  {% if preset_notice %}<p data-announce class="text-sm text-ink-muted mt-2">{{ preset_notice }}</p>{% endif %}
+  <p class="text-xs text-ink-muted mt-2">A brief keeps what differs from the profile, and works for any athlete. Injuries are never saved in one.
+    {% if presets %}<a href="/coach#briefs" class="link">Rename or delete</a>{% endif %}</p>
+</div>

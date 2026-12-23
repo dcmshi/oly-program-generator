@@ -490,7 +490,23 @@
       </svg>
       Download training_log.csv
     </a>
+    {% if not request.session.get("acting_athlete_id") %}
+    <p class="text-xs text-ink-muted mt-6 mb-4">
+      Or take everything in one JSON file: profile, goals, maxes, programs with their sessions and rationale,
+      training logs, meet results and grades.
+    </p>
+    <a href="/export/account.json" class="btn-secondary">Download my data</a>
+    {% endif %}
   </div>
+
+  {% if not request.session.get("acting_athlete_id") %}
+  <!-- ── Delete account (FEAT-17) ─────────────────────────────── -->
+  <div class="bg-paper rounded-xl border border-line shadow-sm p-6">
+    <h2 class="font-semibold text-ink mb-1">Delete account</h2>
+    <p class="text-xs text-ink-muted mb-4">The next page lists what is deleted and asks for your password.</p>
+    <a href="/account/delete" class="btn-danger">Delete my account</a>
+  </div>
+  {% endif %}
 
 </div>
 {% endblock %}

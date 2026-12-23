@@ -59,7 +59,7 @@
 }
 
 * { box-sizing: border-box; }
-body { background: var(--canvas); color: var(--ink); font-family: var(--font-body); font-size: 15px; line-height: 1.55; }
+body { margin: 0; background: var(--canvas); color: var(--ink); font-family: var(--font-body); font-size: 15px; line-height: 1.55; }
 .wrap { max-width: 1040px; margin: 0 auto; padding-inline: 16px; padding-block: 0 56px; }
 h1, h2, h3 { font-family: var(--font-display); font-weight: 700; letter-spacing: 0.01em; text-wrap: balance; margin: 0; line-height: 1.1; }
 p { margin: 0; }
@@ -92,6 +92,7 @@ button { font: inherit; color: inherit; }
 /* Controls */
 .controls { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 12px; margin-top: 28px; }
 .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.tabs[hidden] { display: none; }   /* one program: the display above would beat the attribute */
 .tab { border: 1px solid var(--line); background: var(--paper); border-radius: 8px; padding: 8px 14px; cursor: pointer; text-align: left; display: grid; gap: 0; min-width: 0; }
 .tab .t { font-family: var(--font-display); font-size: 18px; font-weight: 700; }
 .tab .s { font-size: 12px; color: var(--ink-faint); }
@@ -247,7 +248,6 @@ button { font: inherit; color: inherit; }
     return { tab: titleCase(p.phase), sub: `${p.duration_weeks} wk · ${p.sessions_per_week}/wk`,
       title: p.name, lede: PHASE_LEDE[p.phase] || 'Generated from the athlete\'s profile and training history.' };
   }
-  const COMP_REFS = new Set(['snatch', 'clean_and_jerk', 'clean', 'jerk']);
   const WARMUP_MAX_PCT = 60;
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const LABELS = {
@@ -329,9 +329,7 @@ button { font: inherit; color: inherit; }
     selectTab(ids[to]);
   });
 
-  function isComp(ex) {
-    return COMP_REFS.has(ex.intensity_reference) && !/pull|deadlift|squat|press|row|recovery/i.test(ex.exercise_name);
-  }
+  function isComp(ex) { return !!ex.is_comp_lift; }   // the app's own rule (get_program_weeks)
   function weekStats(p) {
     const weeks = {};
     for (const s of p.sessions) {

@@ -294,15 +294,20 @@ def test_create_exercise_log_defaults_blank_sets_and_weight():
     assert params[3] == 2, "sets default should follow the reps entries"
 
 
+_STORED_ENTRY = {"exercise_name": "Plank", "prescribed_weight_kg": None, "session_exercise_id": None, "weight_kg": 0,
+                 "make_rate": None, "reps_per_set": None, "video_url": None, "sets": None}
+
+
 def test_update_exercise_log_defaults_blank_sets_and_weight():
     from web.queries import log_session as lsq
     captured = {}
 
     async def fake_execute(conn, sql, *params):
-        captured["sql"], captured["params"] = sql, params
+        if "UPDATE" in sql:
+            captured["sql"], captured["params"] = sql, params
 
     async def fake_fetch_one(conn, sql, *params):
-        return {"prescribed_weight_kg": None, "session_exercise_id": None}
+        return _STORED_ENTRY
 
     form = {"exercise_name": "Plank", "reps_per_set": "", "sets_completed": "", "weight_kg": ""}
     with patch("web.async_db.async_execute", fake_execute), \
@@ -359,7 +364,7 @@ def test_a_time_limited_run_is_continued_on_the_same_draft():
     assert result["continued_job_id"] == "j2"
     args, kwargs = ctx["redis"].enqueue_job.call_args
     assert args == ("run_generation", 1)
-    assert kwargs == {"request_id": "r1", "resume_program_id": 42, "chain": 1, "progress": 9}
+    assert kwargs == {"request_id": "r1", "resume_program_id": 42, "chain": 1, "progress": 9, "account_id": None}
     ctx["redis"].set.assert_awaited_with("gen_inflight:1", "j2", ex=jobs.INFLIGHT_TTL_SECONDS)   # guard handed over
 
 
@@ -980,12 +985,12 @@ def test_log_bounds_mirror_the_form():
 
 def test_update_exercise_log_bounds_rpe_and_make_rate():
     from web.queries import log_session as lsq
-    captured, fake = _capture_async()
-    with patch("web.async_db.async_execute", fake), \
-         patch("web.async_db.async_fetch_one",
-               AsyncMock(return_value={"prescribed_weight_kg": None, "session_exercise_id": None})):
+    execute = AsyncMock()
+    with patch("web.async_db.async_execute", execute), \
+         patch("web.async_db.async_fetch_one", AsyncMock(return_value=_STORED_ENTRY)):
         asyncio.run(lsq.update_exercise_log(MagicMock(), 5, {"rpe": "11", "make_rate": "999"}, 10))
-    assert captured["params"][3] is None and captured["params"][4] is None
+    params = execute.await_args_list[0].args[2:]                    # the UPDATE; then the old sets go
+    assert params[3] is None and params[4] is None
 
 
 def test_dashboard_countdown_and_warnings_use_the_athletes_today():
@@ -1538,8 +1543,8 @@ def test_every_htmx_trigger_gets_a_busy_state():
             tag, attrs = m.group(1), m.group(2)
             if tag == "button":
                 continue                                   # button.htmx-request
-            if tag == "form":
-                continue                                   # form.htmx-request button:not(...)
+            if tag in ("form", "select"):
+                continue                                   # form.htmx-request button:not(...), select.htmx-request
             # Anything else only gets a busy state if it polls (deliberately
             # excluded so #gen-status doesn't flicker every 3s).
             if "hx-trigger" in attrs and "every" in attrs:
@@ -1678,15 +1683,19 @@ def test_share_data_refuses_programs_of_another_athlete():
 
 
 def test_lift_ratios_separate_a_near_miss_from_a_wide_one():
-    """UX-16: Front Squat / Clean 1.21 against 1.10–1.20 is "slightly high",
-    Back Squat / Snatch 2.13 against 1.35–1.55 is "high"."""
+    """UX-16: outside the typical range is a neutral "above" / "below"; "high" /
+    "low" is kept for a miss a source calls a problem (shared/lift_ratios.py)."""
+    from web.app import templates
     from web.queries import dashboard as dq
-    row = {"snatch": 70.5, "cj": 92.0, "back_squat": 150.0, "front_squat": 111.0, "clean": 92.0}
+    row = {"snatch": 70.5, "cj": 92.0, "back_squat": 150.0, "front_squat": 111.0}
     with patch("web.async_db.async_fetch_one", AsyncMock(return_value=row)):
-        ratios = {r["label"]: r["status"] for r in asyncio.run(dq.get_lift_ratios(MagicMock(), 1))}
-    assert ratios["Front Squat / Clean"] == "near_high"
-    assert ratios["Back Squat / Snatch"] == "high"
-    assert ratios["Snatch / C&J"] == "low"                  # 0.77 is outside the 3 % band below 0.80
+        ratios = asyncio.run(dq.get_lift_ratios(MagicMock(), 1))
+    assert {r["label"]: (r["value"], r["status"]) for r in ratios} == {
+        "Snatch / C&J": (0.77, "below"), "Snatch / Back Squat": (0.47, "low"),
+        "Front Squat / C&J": (1.21, "above"), "Back Squat / C&J": (1.63, "high")}
+    page = " ".join(templates.get_template("partials/lift_ratios.html").render(ratios=ratios).split())
+    assert "Below range" in page and "Above range" in page and "typical 0.60–0.65" in page
+    assert "Sources: Li, Chernyak, Charniga, Everett." in page
 
 
 def test_history_summary_reports_the_make_rate_over_logged_entries():
@@ -1758,8 +1767,10 @@ def test_negative_sets_and_loads_are_not_stored():
     with patch("web.async_db.async_execute_returning", fake), patch("web.async_db.async_execute", fake), \
          patch("web.async_db.async_fetch_one", new=AsyncMock(return_value=None)):
         asyncio.run(qls.create_exercise_log(MagicMock(), 1, form))
+    with patch("web.async_db.async_execute", fake), \
+         patch("web.async_db.async_fetch_one", new=AsyncMock(return_value=_STORED_ENTRY)):
         asyncio.run(qls.update_exercise_log(MagicMock(), 5, form, 1))
-    created, updated = captured
+    created, updated, _old_sets = captured
     assert created[3] == 2 and created[5] == 0.0 and created[9] is None     # sets from the reps list; no load
     assert updated[0] == 2 and updated[2] == 0.0
     assert qls._sets("5000") is None and qls._weight("620") == 620.0

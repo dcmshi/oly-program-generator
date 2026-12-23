@@ -55,6 +55,7 @@ from shared.llm_models import (
     pricing_for,
     response_cost,
     sampling_kwargs,
+    served_provider,
     served_tier,
     thinking_kwargs,
     usage_tokens,
@@ -84,7 +85,7 @@ __all__ = [
     "CACHE_WRITE_MULTIPLIER", "DEFAULT_PRICING_PER_MTOK", "EFFORT_LEVELS", "FLEX_STANDARD_MULTIPLIER", "MODEL_CAPS",
     "MODEL_PRICING_PER_MTOK", "OPEN_MODEL_THINKING_BUDGET_TOKENS", "PROVIDERS", "THINKING_MODES", "ModelCaps",
     "accepts_sampling_params", "billed_cost", "cache_read_multiplier", "canonical_model", "caps_for", "estimate_cost",
-    "openrouter_model_id", "pricing_for", "response_cost", "sampling_kwargs", "served_tier", "thinking_kwargs",
+    "openrouter_model_id", "pricing_for", "response_cost", "sampling_kwargs", "served_provider", "served_tier", "thinking_kwargs",
     "usage_tokens",
     # llm_schema
     "all_required_schema", "json_schema_kwargs", "restore_enum_case", "schema_from_model", "strip_optional_nulls",

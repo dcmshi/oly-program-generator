@@ -13,7 +13,7 @@ from dataclasses import asdict
 
 from max_test import MAX_TEST_LABEL
 from models import ProgramPlan, SessionTemplate, WeekTarget
-from program_audit import attach_complex_definitions
+from program_audit import attach_complex_definitions, load_final_attempts
 
 from shared.db import execute, fetch_all, plain_row
 
@@ -110,8 +110,13 @@ def load_saved_sessions(conn, program_id: int) -> tuple[dict, dict | None, list[
 def reopen_draft(conn, program_id: int) -> tuple[dict, dict | None, float]:
     """(saved sessions by (week, day), the max-test session or None, spend so
     far). Sessions stored empty (generation failed) are deleted so they are
-    generated again; a training log on one is detached first (DOG-2j)."""
+    generated again; a training log on one is detached first (DOG-2j). A saved
+    session whose final attempt was flagged carries `flagged` (BUG-80)."""
     saved, max_test, empty = load_saved_sessions(conn, program_id)
+    for attempt in load_final_attempts(conn, program_id, fetch=fetch_all):
+        slot = (attempt["week_number"], attempt["day_number"])
+        if attempt["outcome"] == "flagged" and slot in saved:
+            saved[slot]["flagged"] = True       # the replay lists it for review again (BUG-80)
     if empty:
         # Every empty session is regenerated, so every one must go: a kept row
         # would collide with the regenerated one on UNIQUE(program_id, week,

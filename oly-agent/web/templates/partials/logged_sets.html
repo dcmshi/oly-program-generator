@@ -1,0 +1,14 @@
+{# FEAT-9 / FEAT-16: how a logged entry's sets and its video link are shown, on
+   the log page and in the exercise history. `sets` are web.set_log.LoggedSet. #}
+{% macro set_list(sets) -%}
+{% for s in sets %}<span class="inline-block whitespace-nowrap">{{ s.weight_kg | fmt_weight if s.weight_kg else 'no load' }} × {{ s.reps }}
+{%- if s.makes is not none %} {% if s.makes == s.reps %}<span class="text-green-800">made</span>
+{%- else %}<span class="text-red-700">{% if s.makes %}{{ s.makes }}/{{ s.reps }} made{% else %}missed{% endif %}
+{%- if s.miss_type %} ({{ miss_labels[s.miss_type] | lower }}){% endif %}</span>{% endif %}{% endif %}
+{%- if not loop.last %} ·{% endif %}</span> {% endfor %}
+{%- endmacro %}
+
+{% macro video_link(url, exercise) -%}
+<a href="{{ url }}" target="_blank" rel="noopener noreferrer" class="text-xs text-blue-700 hover:underline"
+   aria-label="Video of {{ exercise }} (opens in a new tab)">Video ↗</a>
+{%- endmacro %}

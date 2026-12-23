@@ -43,6 +43,8 @@ from unittest.mock import patch
 
 _HERE = Path(__file__).resolve().parent
 
+from eval import runs
+
 from shared.config import Settings
 from shared.db import execute, fetch_all, get_connection
 from shared.llm import (
@@ -387,6 +389,7 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--sessions must be ≥ 1")
 
     base = Settings()
+    started = runs.now()
     from shared.checkpoint import Checkpoint
     checkpoint = Checkpoint(args.out_dir / "model_baseline.json", resume=args.resume, signature={
         "athlete_id": args.athlete_id, "sessions": args.sessions, "cost_limit": args.cost_limit})
@@ -399,8 +402,11 @@ def main(argv: list[str] | None = None) -> int:
             results.append(run_config(cfg, args.athlete_id, args.sessions, base, args.cost_limit))
             if not results[-1].get("error"):
                 checkpoint.put(cfg.label, json.loads(json.dumps(results[-1], default=str)))
+            else:
+                checkpoint.failed(cfg.label)
         except Exception as e:      # keep going — one bad config must not lose the others
             logger.exception(f"config {cfg.label} crashed")
+            checkpoint.failed(cfg.label)     # the finished configs stay in the partial for --resume
             results.append({"config": cfg.label, "model": cfg.model, "thinking": cfg.thinking,
                             "effort": cfg.effort, "error": f"{type(e).__name__}: {e}"})
 
@@ -412,7 +418,11 @@ def main(argv: list[str] | None = None) -> int:
         "deleted": bool(args.delete),
     }
     path = write_report(results, meta, args.out_dir)
-    checkpoint.finish()
+    if checkpoint.finish():
+        rows = [flatten_result(r) for r in results]
+        runs.record_run(runs.MODEL_BASELINE, meta, {"rows": rows, "report": path.name},
+                        round(sum(r["cost_usd"] or 0 for r in rows), 4), models=[c.model for c in configs],
+                        started_at=started)
     print()
     print(render_table(results))
     print(f"\nreport: {path}")

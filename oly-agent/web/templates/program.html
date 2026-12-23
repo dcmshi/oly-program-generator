@@ -61,6 +61,7 @@
 <p class="mt-2 text-xs text-ink-muted print:hidden">Sessions show no dates: this program trains {{ program.sessions_per_week }} days a week and
   <a href="/profile" class="link">your profile</a> names fewer training days.</p>
 {% endif %}
+<p class="mt-2 text-sm print:hidden"><a href="/program/{{ program.id }}/calendar" class="link">Training calendar (.ics)</a></p>
 {% include "partials/redose_cards.html" %}
 {% endif %}
 
@@ -353,7 +354,7 @@
               </td>
               <td class="py-1.5 pr-3 text-right text-ink-sec">{{ ex | prescription }}</td>
               <td class="py-1.5 pr-3 text-right font-medium">
-                {%- if ex.absolute_weight_kg is not none %}{{ ex.absolute_weight_kg | fmt_weight }}
+                {%- if ex.absolute_weight_kg is not none %}<span class="whitespace-nowrap">{{ ex.absolute_weight_kg | fmt_weight }}</span>
                   {%- set pl = ex.absolute_weight_kg | plates %}{% if pl %}<span class="block text-xs font-normal text-ink-faint">{{ pl }}</span>{% endif %}
                 {%- elif ex.intensity_reference == 'bodyweight' %}<span class="text-ink-muted" title="Bodyweight">BW</span>
                 {%- elif ex.rpe_target %}<span class="text-ink-muted" title="No max on file for this exercise — load by feel">{{ ex.rpe_target | fmt_rpe }}</span>

@@ -92,6 +92,7 @@ WEIGHT_ROUND_INCREMENT: float = 0.5  # round absolute weights to nearest 0.5 kg
 MAX_PROGRAM_LIST_ROWS: int = 100   # program list page (most recent first)
 MAX_HISTORY_ROWS: int = 200        # per-exercise history page (most recent first)
 MAX_LOG_BACKFILL_DAYS: int = 365   # how far back a training log may be dated
+ACCOUNT_EXPORT_MAX_BYTES: int = 50_000_000   # "Download my data" is built in memory; past this it is refused
 
 # ── DB column widths mirrored in validation ─────────────────────
 # Mirrors migration 0001; over-long values are a driver error (asyncpg 22001 /
@@ -598,9 +599,6 @@ STOPPED_DRAFT_LOOKBACK_MINUTES: int = 30
 # from the first) close its login until the window ends, whatever the address.
 LOGIN_FAILURE_LIMIT: int = 10
 LOGIN_FAILURE_WINDOW_SECONDS: int = 900
-# UX-16: a lift ratio within this fraction of its target range reads
-# "slightly" high / low on the dashboard, not the same flag as a wide miss.
-LIFT_RATIO_NEAR_TOLERANCE: float = 0.03
 # GEN-3: a mid-block adaptation is offered only once this many sessions of the
 # active program have been logged since the last one applied (a single hard
 # day must not cut the rest of the block). The size of the cut comes from
@@ -644,6 +642,16 @@ DISPLAY_UNITS: tuple[str, ...] = ("kg", "lb")
 LB_PER_KG: float = 2.20462262
 PLATE_BARS_KG: tuple[int, ...] = (20, 15, 10)     # men's / women's / technique bar
 PLATES_KG: tuple[float, ...] = (25, 20, 15, 10, 5, 2.5, 2, 1.5, 1, 0.5)   # per side, competition set
+# ── FEAT-13: PR timeline and the projection to the goal total (web/queries/max_history.py) ──
+# Judgement calls, not sourced numbers. The projection is hidden below them: four
+# totals leave a line two degrees of freedom to be wrong by, and 12 weeks is
+# about two blocks, so one good test day can't set the slope.
+MAX_PR_LIST_ROWS: int = 20
+PROJECTION_MIN_POINTS: int = 4          # days with a tested snatch + clean & jerk total
+PROJECTION_MIN_SPAN_DAYS: int = 84      # from the first of them to the last
+PROJECTION_MAX_AGE_DAYS: int = 120      # an older last total says nothing about today's rate
+PROJECTION_MAX_DAYS: int = 365          # the late end of the range has to fall within this
+PROJECTION_MIN_SE_KG: float = 1.0       # totals on a perfect line are still loaded in whole kilos
 AUDIT_REPAIR_MAX_SESSIONS: int = 4
 AUDIT_REPAIR_MIN_SECONDS_LEFT: float = 150.0
 # Week 1's same-day session, summarised into later weeks' prompts as the

@@ -3,6 +3,7 @@
 State of the ingested source material backing retrieval. Update this file after
 any ingest, re-ingest, or bulk delete.
 
+**Totals (2026-12-22, live counts):** 8,051 chunks (7,610 live, 441 quarantined) · 5,099 principles (94 marked duplicate, over 72 canonical rows) · 762 sources · 47 templates. Five research papers were re-ingested that day from Europe PMC JATS (the *Re-ingested* note under the tables); principles, sources and templates did not change. **The golden set has not been extended and the retrieval gate has not been re-run since**, so the baseline in `docs/RETRIEVAL_EVAL.md` predates these chunks.
 **Totals (2026-12-09, late):** 7,987 chunks (7,552 live, 435 quarantined) · 5,099 principles (94 marked duplicate, over 72 canonical rows) · 762 sources · 47 templates. Vorobyev (#21) re-OCR'd and re-ingested that evening (OCR-FLIP: 216 upside-down pages; 121 → 133 chunks, 182 → 235 principles). Earlier that day: Since 2026-10-12: Catalyst top-ups and the *Snatch Error Correction Manual* (#30, 852), then the 2026-12-09 corpus-gap batch, rows #31–#36 (sources 864–869: the SRC-1/2/3/5/6/8 items in TODO.md). `dedupe_principles.py` re-run after the batch: 10 new links, all within the batch's own sources. The golden set was extended the same day; the baseline was not re-frozen (`docs/RETRIEVAL_EVAL.md`).
 **Totals (2026-10-12):** 7,292 chunks (6,969 live, 323 quarantined) · 4,205 principles (81 marked duplicate) · 744 sources · 45 templates; every vector on `text-embedding-3-large` (EMBED-1; the `-small` rollback table `emb_backup_small_20260922` was dropped 2026-10-12). Since 2026-09-22: Kono (#27, source 807) re-OCR'd with GPT-6.1 Sol and re-ingested — 201 → 238 chunks, 174 → 113 principles (audit: 0 unsupported), its 2 templates (one Chapter 4 workout parsed twice) now stored as prose; `dedupe_principles.py` re-run (81 links, 63 canonical rules); golden set extended over the new Kono candidates, gate unchanged (nDCG@5 0.7953).
 **Snapshot 2026-09-22, evening:** 7,255 chunks (6,933 live, 322 quarantined) · 4,266 principles (99 marked duplicate) · 744 sources · 47 templates. Since that morning: test-fixture source 46 deleted, Cissik's Medvedyev summary (#28), 12 open-access papers (#29, AUD-5).
@@ -51,7 +52,7 @@ size.
 | 14 | JTS / Max Aita — 24 articles of 98 listed (`url_lists/jts.json`) | Web | — (24 rows) | web (dynamic) | 82 | 20 |
 | 15 | Pendlay — beginner program (Lift Vault mirror) | Web | — | web (dynamic) | 7 | 10 |
 | 16 | Pritchard — taper thesis + 2 accepted manuscripts | PDF | 742–744 | research | 132 | 100 |
-| 17 | Research sweep — 13 open-access papers (table below) | PDF / Europe PMC text | 745–752, 794–798 | research | 303 (+1 template) | 138 |
+| 17 | Research sweep — 13 open-access papers (table below) | PDF / Europe PMC text | 745–752, 794–798 | research | 355 (+7; 303 before four of them were re-ingested 2026-12-22) | 138 |
 | 18 | Kono — *Championship Weightlifting* excerpt (Catalyst) | Web | — | web (dynamic) | 2 | 0 |
 | 19 | Roman — *The Training of the Weightlifter* (1986, tr. 1988) | PDF (vision OCR, scan) | 799 | soviet | 150 (+5 quarantined) | 421 |
 | 20 | Verkhoshansky — *Programming and Organization of Training* (1985, tr. 1988) | PDF (vision OCR, `--force-vision`) | 800 | theory_heavy | 89 (+6) | 31 |
@@ -63,7 +64,7 @@ size.
 | 26 | Charniga — *A De-Masculinization of Strength* | EPUB (Kobo) | 806 | theory_heavy | 101 | 0 |
 | 27 | Kono — *Weightlifting, Olympic Style* (2010) | PDF (vision OCR, scan; re-OCR'd with GPT-6.1 Sol 2026-10-12) | 807 | programming | 230 (+8) | 113 |
 | 28 | Cissik — blog summary of Medvedyev's *A System of Multi-Year Training* (2026), stopgap for row 8 below | Web + 7 hand-transcribed table images (`sources/url_lists/cissik_medvedyev.py`) | 808 | web (dynamic) | 4 | 52 (14 recommendations cleared 2026-09-22 — see note) |
-| 29 | AUD-5 open-access papers (12, Europe PMC JATS): deload — Bell 2023 Delphi consensus, Rogerson 2024 survey, Coleman 2024 RCT; sleep — Doherty 2021; injury — Lee 2026 youth/adult surveillance, Huebner 2022 older lifters, Tung 2024 systematic review; RIR-RPE — Helms 2016; female athletes — Colenso-Semple 2023 menstrual cycle; concurrent training — Schumann 2022; ISSN protein 2017 and caffeine 2021 position stands | Europe PMC text | 809–820 | research (the first papers to actually get it — see note) | 379 (+37) | 32 |
+| 29 | AUD-5 open-access papers (12, Europe PMC JATS): deload — Bell 2023 Delphi consensus, Rogerson 2024 survey, Coleman 2024 RCT; sleep — Doherty 2021; injury — Lee 2026 youth/adult surveillance, Huebner 2022 older lifters, Tung 2024 systematic review; RIR-RPE — Helms 2016; female athletes — Colenso-Semple 2023 menstrual cycle; concurrent training — Schumann 2022; ISSN protein 2017 and caffeine 2021 position stands | Europe PMC text | 809–820 | research (the first papers to actually get it — see note) | 385 (+36; Doherty re-ingested 2026-12-22) | 32 |
 | 30 | Everett — *Snatch Error Correction Manual* (Catalyst, 2018 PDF) | PDF (text layer, `--contextualize`) | 852 | programming | 34 (25 `fault_correction`, 9 `concept`; 0 quarantined) | 17 (13 `technique`) |
 | 31 | Pierce, Hornsby & Stone — *Weightlifting for Children and Adolescents: A Narrative Review* (Sports Health 2022; SRC-5) | PDF (text layer, saved by hand, `--contextualize`) | 864 | research | 21 (+8) | 25 |
 | 32 | Verkhoshansky & Verkhoshansky — *Special Strength Training: Manual for Coaches* (2011; SRC-8) | PDF (vision OCR, image-only scan; `--max-pages 134` leaves out the photo-only back cover) | 865 | theory_heavy | 65 (+8) | 210 (its 6 templates, all jump / rowing / American football / tennis programs, deleted 2026-12-09 as not weightlifting) |
@@ -72,7 +73,19 @@ size.
 | 35 | Foreman — *Olympic Weightlifting for Masters: Training at 30, 40, 50 & Beyond* (Catalyst, 2014; SRC-2) | EPUB | 868 | programming | 128 (+5) | 151 (+3 templates) |
 | 36 | Buitrago & Ma — *Chinese Weightlifting: Technical Mastery and Training* (Ma Strength, 2018; SRC-3) | PDF (vision OCR, `--force-vision`: the text layer is glyph-shifted garbage; `--blank-pages` for the 18 chapter-opener photos) | 869 | programming | 222 (+43: TOC, figure lists, bibliography) | 415 |
 
-Papers (#16, #17, #29): until 2026-09-22 `pipeline.py --type article` sized every article by word count and never consulted `SOURCE_PROFILE_MAP`, so rows 16–17 were chunked with the web profiles despite being mapped to `research`; `_select_chunker` now lets a mapped title win (#29 is the first batch on `research` 700/150). Rows 16–17 keep their chunks until a re-ingest. #29 yielded few principles (32 from 12 papers) — reviews and surveys state findings, not rules.
+Papers (#16, #17, #29): until 2026-09-22 `pipeline.py --type article` sized every article by word count and never consulted `SOURCE_PROFILE_MAP`, so rows 16–17 were chunked with the web profiles despite being mapped to `research`; `_select_chunker` now lets a mapped title win (#29 is the first batch on `research` 700/150). Rows 16–17 keep their chunks until a re-ingest, which four papers of row 17 have had (next note). #29 yielded few principles (32 from 12 papers) — reviews and surveys state findings, not rules.
+
+Re-ingested 2026-12-22 with the fixed JATS extractor (tables as one block, formulas kept, `<floats-group>` tables read) and `--contextualize`. Chunks whose text did not change were kept by hash; the ones the pipeline no longer produces were deleted.
+
+| Paper | `source_id` | PMCID | Live chunks |
+|---|--:|---|--:|
+| Hornsby 2017 | 747 | PMC5969034 | 37 |
+| Suarez 2019 | 748 | PMC6628423 | 20 (+4 quarantined) |
+| Huebner 2022 (master weightlifters) | 749 | PMC8910750 | 40 (+3) |
+| Stavropoulos 2025 | 751 | PMC11843885 | 21 |
+| Doherty 2021 | 812 | PMC8072992 | 41 (+2) |
+
+Their files are the `… (JATS 2026-12).txt` ones in `sources/research/`; the September extractions are still beside them. The runs also extracted new principles, which were removed again: several turned one survey's findings into rules for every athlete (BUG-83, open). Check a paper's principles after ingesting it.
 
 Cissik (#28): 14 of its 52 principles had a `recommendation` number the post never states (juvenile ceiling 85 %, technique-learning ceilings 60/70/75 %, ≤ 6 sessions/week, GPP shares stored as `volume_modifier`, monthly lift counts as `total_reps_max`, the competition-week 13–16 % share as a 0.15 modifier). Their `recommendation` was set to `{}` on 2026-09-22; the rule name and `rationale` (which keeps the source's real figures) are unchanged. Supported numbers were kept (pulls ≤ 90 %, the 50–80 / 80–90 / 95 %+ zones, 850/1500 ≈ 0.57).
 
@@ -251,7 +264,7 @@ all under the `research` profile in `sources/research/` (gitignored):
 |---|---|---|
 | Winwood, Travis, Barnes, Keogh & Pritchard 2026 — *Tapering and Peaking in the Weight Lifting Sports: a systematic review of athletes' self-reported strategies* (Sports Med) | Springer OA PDF | Subsumes the paywalled 2023 JSCR paper that was in "Chasing" — 146 weightlifters, taper length 8.0 ± 4.4 d, linear/step, last heavy session ~5.9 d out |
 | Travis et al. 2021 — step vs exponential taper in strength athletes (Front Physiol) | Europe PMC JATS → text | Concrete 6-week peaking block with the week-by-week table |
-| Hornsby et al. 2017 — strength/RFD/power in weightlifters across five months (Sports) | Europe PMC | Stone-group block periodization with the actual weightlifting program |
+| Hornsby et al. 2017 — strength/RFD/power in weightlifters across five months (Sports) | Europe PMC | Stone-group block periodization with the actual weightlifting program; its tables sit in `<floats-group>` and were missing until 2026-12-22 |
 | Suarez et al. 2019 — phase-specific RFD changes through a block cycle in weightlifters (Sports) | Europe PMC | Same group, second block program with loading percentages |
 | Huebner et al. 2022 — how master weightlifters train (IJERPH) | Europe PMC | Frequency / volume / concurrent-training practices by age band |
 | Soriano et al. 2019 — weightlifting overhead pressing derivatives review (Sports Med) | Europe PMC | Exercise selection for jerk / overhead work |
@@ -263,10 +276,9 @@ all under the `research` profile in `sources/research/` (gitignored):
 | DeWeese, Hornsby, Stone & Stone 2015 — *The training process: planning for strength–power training in track and field*, Parts 1 + 2 (J Sport Health Sci, OA) | ScienceDirect, saved by hand | The practical Stone-model write-up (phases, emphasis, loading by block) |
 
 Europe PMC full text is fetched with `extractors/jats_extractor.py` (`python -m
-extractors.jats_extractor <PMCID> <dest.txt>`): JATS XML → `#` headings, `
-
-`
-paragraphs, tab-separated table rows, references dropped. Prefer it to a publisher PDF
+extractors.jats_extractor <PMCID> <dest.txt>`): JATS XML → `#` headings, `\n\n`
+paragraphs, tab-separated table rows, references dropped; tables and figure captions kept in an
+article-level `<floats-group>` follow the body under `## Tables and Figures`. Prefer it to a publisher PDF
 whenever a paper has a PMCID — no columns, running heads or hyphenation to undo. The
 repositories (ECU, Salford, ScienceDirect, MDPI, Springer) refuse scripted downloads
 (403); a paper without a PMCID has to be saved from a browser into `sources/research/`

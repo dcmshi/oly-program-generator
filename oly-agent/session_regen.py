@@ -35,6 +35,7 @@ from orchestrator import audit_and_store, make_vector_loader, plan_or_resume
 from program_audit import last_attempt_id
 from program_resume import load_saved_sessions, snapshot_anchor_scheme
 from retrieve import retrieve
+from run_trace import RunTrace
 from week_scheduler import (
     GenerationRun,
     SlotRequest,
@@ -108,6 +109,7 @@ def regenerate_session(athlete_id: int, settings: Settings, program_id: int, wee
     attempt (``ok`` False with the reason)."""
     conn = get_connection(settings.database_url)
     vector_loader = None
+    trace = RunTrace("regenerate")
     attempts_before: int | None = None      # set while the old session is still the stored one
 
     def _failed(error: str, session_id: int | None = None) -> dict:
@@ -129,13 +131,16 @@ def regenerate_session(athlete_id: int, settings: Settings, program_id: int, wee
 
     try:
         resume, old_row = _check_slot(conn, program_id, athlete_id, week, day)
+        trace.program_id = program_id
         vector_loader = make_vector_loader(settings)
         exercise_lookup = program_store.exercise_lookup(conn)
 
-        ctx = assess(athlete_id, conn)
+        with trace.step("assess"):
+            ctx = assess(athlete_id, conn)
         constraints = CoachConstraints.from_json(resume["coach"]) if resume.get("coach") else None
         ctx = apply_constraints(ctx, constraints)
-        planned = plan_or_resume(conn, athlete_id, ctx, constraints, resume)
+        with trace.step("plan"):
+            planned = plan_or_resume(conn, athlete_id, ctx, constraints, resume)
         assert planned is not None          # a resume never hits the macrocycle path
         program_plan, _ = planned
         effective_maxes = apply_projected_maxes(ctx.maxes, ctx.active_goal, program_plan.phase,
@@ -146,14 +151,16 @@ def regenerate_session(athlete_id: int, settings: Settings, program_id: int, wee
         old = saved.get((week, day))
         slot = SlotRequest(week, day, _note_text(old["exercises"] if old else [], note))
 
+        with trace.step("retrieve"):
+            retrieval_context = retrieve(ctx, program_plan, conn, vector_loader, settings=settings)
         cost_limit = resolve_cost_limit(ctx.athlete, settings)
         g = GenerationRun(
             settings=settings, program_id=program_id, athlete_context=ctx, program_plan=program_plan,
-            retrieval_context=retrieve(ctx, program_plan, conn, vector_loader, settings=settings),
+            retrieval_context=retrieval_context,
             effective_maxes=effective_maxes, exercise_lookup=exercise_lookup,
             llm_client=create_llm_client(settings), vector_loader=vector_loader, deadline=deadline,
             cost_limit=cost_limit, spend=SpendGuard(cost_limit),
-            anchor_scheme=snapshot_anchor_scheme(resume["plan"]),
+            anchor_scheme=snapshot_anchor_scheme(resume["plan"]), trace=trace,
         )
 
         def _record(swap: SlotResult) -> bool:
@@ -170,7 +177,9 @@ def regenerate_session(athlete_id: int, settings: Settings, program_id: int, wee
                               "at": datetime.now(UTC).isoformat(timespec="seconds")}]), program_id))
             return True
 
-        (result,) = regenerate_slots(g, conn, [slot], saved, last_attempt=attempts_before, on_swap=_record)
+        with trace.step("regenerate"):
+            (result,) = regenerate_slots(g, conn, [slot], saved, last_attempt=attempts_before, stage="regenerate",
+                                         on_swap=_record)
         if result.status == "logged":
             return _failed(f"Week {week} day {day} was logged while it was being regenerated; "
                            "the logged session is kept")
@@ -179,7 +188,8 @@ def regenerate_session(athlete_id: int, settings: Settings, program_id: int, wee
             return _failed(f"No new version: {reason}; the old one is kept", session_id=old_row["id"])
 
         attempts_before = None              # swapped: the new attempts are the final ones
-        audit_and_store(g, conn)
+        with trace.step("audit"):
+            audit_and_store(g, conn)
         status, cost = "flagged" if result.flagged else "success", round(g.spend.spent, 4)
         logger.info(f"Program {program_id} W{week}D{day} regenerated ({status}, ${cost:.4f})")
         return {"ok": True, "status": status, "error": None, "cost_usd": cost, "session_id": result.session_id}
@@ -192,6 +202,7 @@ def regenerate_session(athlete_id: int, settings: Settings, program_id: int, wee
         logger.exception(f"Regenerate W{week}D{day} of program {program_id} failed")
         return _failed(f"The regeneration failed and the old session is kept ({type(e).__name__})")
     finally:
+        trace.save(conn)
         conn.close()
         if vector_loader:
             try:

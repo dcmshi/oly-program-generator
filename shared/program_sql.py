@@ -9,11 +9,12 @@ an invariant like "NULL the training-log back-references before deleting a
 program" (those FKs have no ON DELETE CASCADE — CLAUDE.md) cannot drift
 between the two copies it used to live in.
 
-Deleting:  UNLINK_LOG_EXERCISES, UNLINK_LOGS, DELETE_PROGRAMS — in that order,
-           in one transaction. Params: ($1 program ids int[], $2 athlete id or
-           NULL). With an athlete id every statement is scoped to that
-           athlete's programs, so a caller can never detach another athlete's
-           logs even if the router's ownership check is bypassed.
+Deleting:  DELETE_STATEMENTS, in order, in one transaction. Params: ($1 program
+           ids int[], $2 athlete id or NULL). With an athlete id every
+           statement is scoped to that athlete's programs, so a caller can
+           never detach another athlete's logs even if the router's ownership
+           check is bypassed. A coach's grades of the programs go with them;
+           DELETE_KEEPING_GRADES, for a whole account, leaves them (FEAT-17).
 Activating: LOCK_ATHLETE ($1 athlete id), SUPERSEDE_OTHER_ACTIVE, then
            ACTIVATE_DRAFT, in one transaction. The last two take ($1 athlete
            id, $2 program id) and, for ACTIVATE_DRAFT, ($3 start date): the
@@ -43,12 +44,20 @@ UNLINK_LOGS = """
         WHERE ps.program_id = ANY($1::int[]) AND ($2::int IS NULL OR gp.athlete_id = $2::int)
     )"""
 
+# A grade compares two programs; without one of them it goes. Its foreign keys
+# are ON DELETE SET NULL (migration 0034), so nothing else would remove it.
+DELETE_GRADES = """
+    DELETE FROM coach_labels cl USING generated_programs gp
+    WHERE gp.id = ANY($1::int[]) AND ($2::int IS NULL OR gp.athlete_id = $2::int)
+      AND gp.id IN (cl.program_a_id, cl.program_b_id)"""
+
 # cascades to program_sessions → session_exercises → generation_log
 DELETE_PROGRAMS = """
     DELETE FROM generated_programs
     WHERE id = ANY($1::int[]) AND ($2::int IS NULL OR athlete_id = $2::int)"""
 
-DELETE_STATEMENTS: tuple[str, ...] = (UNLINK_LOG_EXERCISES, UNLINK_LOGS, DELETE_PROGRAMS)
+DELETE_KEEPING_GRADES: tuple[str, ...] = (UNLINK_LOG_EXERCISES, UNLINK_LOGS, DELETE_PROGRAMS)
+DELETE_STATEMENTS: tuple[str, ...] = (DELETE_GRADES, *DELETE_KEEPING_GRADES)
 
 # BUG-45: under READ COMMITTED two concurrent activations each miss the other's
 # uncommitted row, and `uq_programs_one_active` (migration 0027) would fail the

@@ -7,6 +7,8 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+from starlette.exceptions import HTTPException
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 logger = logging.getLogger(__name__)
@@ -36,6 +38,39 @@ INFLIGHT_REFRESH_SECONDS = 60
 
 class GenerationInFlightError(RuntimeError):
     """The athlete already has a queued/running generation job (WEB-L2)."""
+
+
+class BudgetReached(HTTPException):
+    """409: the account has spent its monthly budget (FEAT-40). `message` is the
+    plain text; the response wraps it with `code` for a caller to match on."""
+
+    code = "budget_reached"
+    message = ("You have used this month's AI budget, so nothing was started. "
+               "It resets next month; the Usage page shows where it went.")
+
+    def __init__(self) -> None:
+        super().__init__(status_code=409, detail=f'<div class="text-amber-700 text-sm" data-code="{self.code}">'
+                                                 f"{self.message}</div>")
+
+
+async def require_budget(conn, account_id: int) -> None:
+    """Raise BudgetReached when the login has spent its `monthly_budget_usd` in
+    its own calendar month. Call it before every paid submit, with the account
+    that pressed the button (`get_account_id`), never the coached athlete.
+
+    No budget (NULL) is no check; 0 starts nothing. It looks at finished jobs
+    only: a queued or running one isn't counted and is never stopped by this
+    (its own cap is the per-program SpendGuard), so a month can end over budget
+    by what was in flight."""
+    from web.queries import usage
+    account = await usage.get_budget(conn, account_id) or {}
+    budget = account.get("monthly_budget_usd")
+    if budget is None:
+        return
+    spent = await usage.spent_since(conn, account_id, usage.month_start(account.get("timezone")))
+    if spent >= float(budget):
+        logger.info(f"Paid job refused: account {account_id} spent ${spent:.4f} of its ${float(budget):.2f} month")
+        raise BudgetReached()
 
 
 def _inflight_key(athlete_id: int) -> str:
@@ -128,11 +163,14 @@ async def close_arq_pool() -> None:
 
 async def submit_generation(athlete_id: int, dry_run: bool = False, request_id: str = "-",
                             duration_weeks: int | None = None, macrocycle: dict | None = None,
-                            coach: dict | None = None, resume_program_id: int | None = None) -> str:
+                            coach: dict | None = None, resume_program_id: int | None = None,
+                            account_id: int | None = None) -> str:
     """Enqueue one generation. `macrocycle` (PLAN-3e): {"new": True, "weeks": N | None}
     plans a macrocycle and generates its first block; {"id": M} its next block.
     `coach` (COACH-1): `CoachConstraints.to_json()`, JSON-safe for the ARQ payload.
-    `resume_program_id` (RESUME-1): continue that draft instead of starting one."""
+    `resume_program_id` (RESUME-1): continue that draft instead of starting one.
+    `account_id` (FEAT-40): the login the spend is charged to; callers run
+    `require_budget` for it first."""
     if _arq_pool is None:
         raise RuntimeError("ARQ pool not initialised — is Redis running?")
     # One in-flight generation per athlete — double-clicks otherwise queue N
@@ -145,7 +183,7 @@ async def submit_generation(athlete_id: int, dry_run: bool = False, request_id: 
     try:
         job = await _arq_pool.enqueue_job("run_generation", athlete_id, dry_run=dry_run, request_id=request_id,
                                           duration_weeks=duration_weeks, macrocycle=macrocycle, coach=coach,
-                                          resume_program_id=resume_program_id)
+                                          resume_program_id=resume_program_id, account_id=account_id)
         if job is None:   # arq returns None only for a duplicate _job_id, which this never passes
             raise RuntimeError("ARQ did not enqueue the generation job")
     except BaseException:
@@ -171,16 +209,18 @@ async def submit_generation(athlete_id: int, dry_run: bool = False, request_id: 
 
 
 async def submit_session_regeneration(athlete_id: int, program_id: int, week: int, day: int,
-                                     note: str | None = None, request_id: str = "-") -> str:
+                                     note: str | None = None, request_id: str = "-",
+                                     account_id: int | None = None) -> str:
     """FEAT-1: enqueue one session's regenerate. It holds the same per-athlete
     in-flight guard as a program generation — one paid job at a time — and
-    athlete_id is again the first positional arg (ownership, W-L4)."""
+    athlete_id is again the first positional arg (ownership, W-L4). `account_id`
+    as in `submit_generation`."""
     if _arq_pool is None:
         raise RuntimeError("ARQ pool not initialised — is Redis running?")
     await _claim_guard(athlete_id)
     try:
         job = await _arq_pool.enqueue_job("run_session_regeneration", athlete_id, program_id, week, day,
-                                          note=note, request_id=request_id)
+                                          note=note, request_id=request_id, account_id=account_id)
         if job is None:
             raise RuntimeError("ARQ did not enqueue the regenerate job")
     except BaseException:

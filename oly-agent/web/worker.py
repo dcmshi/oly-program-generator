@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from arq.connections import RedisSettings
 from rationale_markers import is_time_limited
+from web import spend_store
 from web.logging_config import configure_logging, request_id_var
 
 logger = logging.getLogger(__name__)
@@ -160,7 +161,7 @@ def _continuation_state(program_id: int) -> tuple[bool, int]:
 
 
 async def _continue_if_time_limited(ctx, athlete_id: int, program_id: int, request_id: str,
-                                    chain: int, progress: int) -> str | None:
+                                    chain: int, progress: int, account_id: int | None = None) -> str | None:
     """GEN-4: a 12-week, 5-day block can't finish inside one job, and the user
     had to press Resume after every timeout. Enqueue a resume of the same draft
     when the run stopped on the time limit, saved sessions this time, and the
@@ -179,7 +180,8 @@ async def _continue_if_time_limited(ctx, athlete_id: int, program_id: int, reque
         return None
     redis = ctx["redis"]
     job = await redis.enqueue_job("run_generation", athlete_id, request_id=request_id,
-                                  resume_program_id=program_id, chain=chain + 1, progress=saved)
+                                  resume_program_id=program_id, chain=chain + 1, progress=saved,
+                                  account_id=account_id)
     if job is None:
         return None
     try:
@@ -195,13 +197,15 @@ async def _continue_if_time_limited(ctx, athlete_id: int, program_id: int, reque
 async def run_generation(ctx, athlete_id: int, dry_run: bool = False, request_id: str = "-",
                          duration_weeks: int | None = None, macrocycle: dict | None = None,
                          coach: dict | None = None, resume_program_id: int | None = None,
-                         chain: int = 0, progress: int = 0) -> dict:
+                         chain: int = 0, progress: int = 0, account_id: int | None = None) -> dict:
     """Generate a program for the given athlete.
 
     Runs the synchronous orchestrator in a thread so the event loop stays free.
     Return value is stored in Redis by ARQ for the web server to fetch; when the
     run was continued (GEN-4) it carries `continued_job_id`. `chain` / `progress`
     are set only on a continuation: its number and the sessions saved before it.
+    `account_id` is the login that started it: what the run pays is stored under
+    it when the run ends (FEAT-40, `spend_store.recording`).
     """
     token = request_id_var.set(request_id)
     start = datetime.now(UTC)
@@ -217,11 +221,15 @@ async def run_generation(ctx, athlete_id: int, dry_run: bool = False, request_id
 
         from shared.config import Settings
         mc = macrocycle or {}
-        return orchestrator.run(athlete_id, Settings(), dry_run=dry_run, deadline=deadline,
-                                duration_weeks=duration_weeks,
-                                new_macrocycle=bool(mc.get("new")), macrocycle_weeks=mc.get("weeks"),
-                                macrocycle_id=mc.get("id"), coach=coach,
-                                resume_program_id=resume_program_id)
+        paid = spend_store.PaidJob(athlete_id, account_id, ctx.get("job_id"), resume_program_id)
+        with spend_store.recording(paid):
+            program_id = orchestrator.run(athlete_id, Settings(), dry_run=dry_run, deadline=deadline,
+                                          duration_weeks=duration_weeks,
+                                          new_macrocycle=bool(mc.get("new")), macrocycle_weeks=mc.get("weeks"),
+                                          macrocycle_id=mc.get("id"), coach=coach,
+                                          resume_program_id=resume_program_id)
+            paid.program_id = program_id or resume_program_id
+        return program_id
 
     try:
         async with _holding_guard(ctx, athlete_id):
@@ -237,7 +245,7 @@ async def run_generation(ctx, athlete_id: int, dry_run: bool = False, request_id
             if program_id is not None and not dry_run:
                 try:
                     continued = await _continue_if_time_limited(ctx, athlete_id, program_id, request_id,
-                                                                chain, progress)
+                                                                chain, progress, account_id)
                 except Exception as e:   # never fail a finished job over its continuation
                     logger.error(f"Worker: could not continue program {program_id}: {e}")
                     continued = None
@@ -249,7 +257,8 @@ async def run_generation(ctx, athlete_id: int, dry_run: bool = False, request_id
 
 
 async def run_session_regeneration(ctx, athlete_id: int, program_id: int, week: int, day: int,
-                                   note: str | None = None, request_id: str = "-") -> dict:
+                                   note: str | None = None, request_id: str = "-",
+                                   account_id: int | None = None) -> dict:
     """FEAT-1: regenerate one session (`session_regen.regenerate_session`).
     The result carries `regen` — ok / status / error / cost — for the poll."""
     token = request_id_var.set(request_id)
@@ -260,8 +269,9 @@ async def run_session_regeneration(ctx, athlete_id: int, program_id: int, week: 
         import session_regen
 
         from shared.config import Settings
-        return session_regen.regenerate_session(athlete_id, Settings(), program_id, week, day,
-                                                note=note, deadline=deadline)
+        with spend_store.recording(spend_store.PaidJob(athlete_id, account_id, ctx.get("job_id"), program_id)):
+            return session_regen.regenerate_session(athlete_id, Settings(), program_id, week, day,
+                                                    note=note, deadline=deadline)
 
     try:
         async with _holding_guard(ctx, athlete_id):

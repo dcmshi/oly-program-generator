@@ -33,6 +33,7 @@ Every variable is described in `.env.example`; a blank one means its default. Th
 | `TRUSTED_PROXY_HEADER` | unset | Header a reverse proxy puts the client's address in, for the rate limits. Only one the proxy always overwrites |
 | `API_DOCS` | off | `true` serves `/docs`, `/redoc` and `/openapi.json` (development only) |
 | `ADJUDICATOR_MODEL` | Claude Opus 5.5 | The eval's adjudicator (`eval/judge_adjudicate.py`, `eval/judge_holdout.py`) |
+| `EVAL_RUNS_RECORD` | on | `0` stops the eval harnesses from storing their finished runs in `eval_runs`. |
 
 The full production list is in [ARCHITECTURE.md](../ARCHITECTURE.md#production-deployment).
 
@@ -107,7 +108,7 @@ make worker  # Terminal 3: ARQ background worker
 
 Open `http://localhost:8080`. Create an account at `/setup` or log in at `/login`.
 
-The web server and ARQ worker are **separate processes** — both connect to the same Redis and Postgres. The worker can be restarted independently without affecting the web server or any open sessions.
+The web server and ARQ worker are **separate processes** — both connect to the same Redis and Postgres. The worker can be restarted independently without affecting the web server or any open sessions. After pulling an update, run `make migrate` and then restart both: the worker writes what the newest migrations added, and a worker on older code fails the jobs a newer web server queues.
 
 | Process | Role |
 |---------|------|
@@ -316,6 +317,15 @@ cd oly-ingestion && INTEGRATION_TESTS=1 uv run pytest tests/test_pipeline.py    
 
 CI runs the first form on an empty database, after taking the migrations up, down to nothing and up again.
 
+Finished runs of `run_eval`, `judge_holdout check`, `model_baseline`, `program_judge` and `dosing_report`
+are stored in `eval_runs` and shown on `/admin/eval`. To start its trend at the frozen baseline (once, free):
+
+```bash
+cd oly-agent
+PYTHONUTF8=1 uv run python -m eval.runs --import-baseline --dry-run   # print the row
+PYTHONUTF8=1 uv run python -m eval.runs --import-baseline
+```
+
 Program quality (EVAL-4, paid; eval athlete only):
 
 ```bash
@@ -361,13 +371,25 @@ For a dump older than the current migrations, leave out the first `make migrate`
 
 ## Granting Admin Access
 
-The `/admin/jobs` page is restricted to athletes with `is_admin = true` (athlete id=1 is seeded as admin). To grant access to another user:
+The admin pages are `/admin/jobs` (generation history), `/admin/trace/{program_id}` (one program's steps and LLM attempts, with prompts), `/admin/eval` (eval runs against the gate) and `/admin/usage` (spend and budgets). They are restricted to athletes with `is_admin = true` (athlete id=1 is seeded as admin). To grant access to another user:
 
 ```sql
 UPDATE athletes SET is_admin = true WHERE username = 'someone';
 ```
 
 The flag is read from the database on every request, so granting or clearing it takes effect at once.
+
+### Monthly budgets
+
+An admin sets each login's monthly budget on `/admin/usage` (blank = no cap, 0 = nothing may start). Paid jobs are
+refused once the month's recorded spend reaches it; every login sees its own on `/usage`. Spend is recorded from
+migration 0031 on. To fill in the attempts logged before that (once, free):
+
+```bash
+cd oly-agent
+PYTHONUTF8=1 uv run python -m web.backfill_spend           # show what it would add
+PYTHONUTF8=1 uv run python -m web.backfill_spend --apply
+```
 
 ---
 
@@ -422,6 +444,7 @@ oly-program-generator/
 │   ├── exercise_mapping.py          # EXERCISE_NAME_TO_INTENSITY_REF + COMP_LIFT_REFS, movement families
 │   ├── exercise_aliases.py          # Coach-sheet / note names → catalogue rows and max references (CLEAN-1)
 │   ├── formulas.py · timeutil.py    # Derived metrics · timezone-aware "today"
+│   ├── lift_ratios.py               # The one table of sourced lift-ratio ranges
 │   ├── prilepin.py                  # Zone lookup + per-session rep targets
 │   ├── program_sql.py               # Program delete / activate SQL, once for asyncpg and psycopg2 (CLEAN-3)
 │   └── volume_tables.py             # Selectable comp-lift volume tables: Prilepin / Medvedev (PLAN-3d)
@@ -501,6 +524,7 @@ oly-program-generator/
     ├── audit_repair.py              # Which sessions the audit's errors send back, and when a repair is kept (GEN-2)
     ├── program_resume.py            # Resuming a stopped draft: plan snapshot, saved sessions (RESUME-1)
     ├── rationale_markers.py         # The headings of an unfinished program's rationale
+    ├── run_trace.py                 # Step timings of a run → generation_params.trace (FEAT-36)
     ├── session_regen.py · redose.py # Regenerate one session (FEAT-1) · re-dose a running program (FEAT-4, GEN-3)
     ├── max_test.py · competition_day.py   # The max-test session · meet-day warm-up plan
     ├── program_store.py             # The psycopg2 program writer shared by the orchestrator and importers
@@ -524,6 +548,7 @@ oly-program-generator/
     │   ├── dosing_report.py         # What DOSE-1 dosing did to generated programs (from generation_log)
     │   ├── program_audit.py         # AGENT-0a audit of stored programs (plan read back from the prompts)
     │   ├── program_judge.py         # EVAL-4 LLM grader: pairwise on the coach rubric + citation faithfulness
+    │   ├── runs.py                  # One eval_runs row per finished run, for /admin/eval (FEAT-37)
     │   ├── program_diff.py          # Side-by-side program comparison
     │   └── program_export.py        # Standalone HTML / PDF export of a program
     ├── migrations/                  # Alembic env + versions/ (`alembic history` for the chain)
@@ -537,9 +562,15 @@ oly-program-generator/
         ├── units.py · training_days.py   # kg / lb display and entry · training weekdays → session dates
         ├── formparse.py · options.py · logging_config.py
         ├── coach_form.py            # Coach-mode form parsing, pre-filled from the profile (COACH-1)
+        ├── coach_presets.py · roster.py   # Saved coach briefs (FEAT-21) · the coach page's athlete rows (FEAT-18)
+        ├── set_log.py               # Per-set logging: reading set rows, deriving the exercise row (FEAT-9)
+        ├── plan_compare.py · emphasis.py   # Free plan preview / comparison (FEAT-33) · lift-emphasis hint (FEAT-29)
+        ├── program_calendar.py      # Month grid and .ics of the active program (FEAT-15)
+        ├── spend_store.py · backfill_spend.py   # A job's spend → llm_spend · fill it from generation_log (FEAT-40)
         ├── routers/                 # auth · setup · dashboard · program · session_edit · log_session · coach · labels
-        │                            # generate · import_program · export · history · competition · profile · admin · health
-        ├── queries/                 # Async DB query modules (one per router; share.py builds the share page)
+        │                            # generate · plan_compare · import_program · export · account · history · calendar
+        │                            # report · competition · profile · usage · admin · admin_trace · admin_eval · health
+        ├── queries/                 # Async DB query modules (share.py builds the share page, account.py the export and deletion)
         ├── tailwind/                # Tailwind source (input.css, tailwind.config.js palette, package.json),
         │                            # build_palette.py (tints + contrast audit), build_fonts.py
         ├── static/                  # Committed build output: tailwind.css, fonts.css + fonts/*.woff2,

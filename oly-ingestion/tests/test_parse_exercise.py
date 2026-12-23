@@ -8,11 +8,13 @@ Run: PYTHONUTF8=1 uv run pytest tests/test_parse_exercise.py
 
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from pipeline import IngestionPipeline
+from pipeline import IngestionPipeline, SourceDocument
 from processors.classifier import ClassifiedSection, ContentType
+from processors.ingest_stats import IngestStats
 
 # ---------------------------------------------------------------------------
 # Minimal stub so we can instantiate IngestionPipeline without real settings
@@ -165,6 +167,36 @@ def test_accessories_are_catalogued():
     assert pipeline._parse_exercise(_section("Rowing Machine Intervals", "x."), 1) == {}
     for title in ("Rows", "Carries", "Jumps", "Core", "Accessories"):
         assert pipeline._parse_exercise(_section(title, "This chapter covers several things."), 1) == {}, title
+
+
+def test_heading_marks_and_section_numbers_are_not_part_of_the_name():
+    """Run 1313 catalogued '### 2.5. Isometric Mid-Thigh Pull'."""
+    for title, name in {
+        "### 2.5. Power Snatch": "Power Snatch", "## 3. The Hang Clean": "Hang Clean", "2.5 Snatch Pull": "Snatch Pull",
+        "# Push Press": "Push Press", "2 Position Snatch": "2 Position Snatch", "3-Position Clean": "3-Position Clean",
+    }.items():
+        assert pipeline._parse_exercise(_section(title, "How to do it."), 1).get("name") == name, title
+    for title in ("### 2.5.", "### 4. PULL", "## 2. The Squat",
+                  "2.4. Maximum Strength in the Snatch and the Clean and Jerk Before and After Training"):
+        assert pipeline._parse_exercise(_section(title, "Some text."), 1) == {}, title
+
+
+def test_an_article_never_loads_an_exercise():
+    """A paper's 'exercise' section is a test procedure: declined, so
+    SectionProcessor stores it as prose. A book's still loads."""
+    p = _make_pipeline()
+    p.structured_loader = MagicMock()
+    section = _section("### 2.5. Isometric Mid-Thigh Pull", "Testing was performed on dual force plates.")
+    stats = IngestStats(1)
+    article = SourceDocument(path=Path("a.txt"), title="Paper", author="A", doc_type="article")
+    assert p._process_structured(section, article, 1, stats) is False
+    p.structured_loader.load_exercise.assert_not_called()
+    assert stats.exercises == 0
+
+    book = SourceDocument(path=Path("b.epub"), title="Book", author="A", doc_type="book")
+    assert p._process_structured(section, book, 1, stats) is True
+    assert p.structured_loader.load_exercise.call_args.args[0]["name"] == "Isometric Mid-Thigh Pull"
+    assert stats.exercises == 1
 
 
 def test_chapter_headings_are_not_exercises():

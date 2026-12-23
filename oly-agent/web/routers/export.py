@@ -3,14 +3,19 @@
 
 import csv
 import io
+import json
 import logging
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Request
-from fastapi.responses import StreamingResponse
-from web.auth import get_current_athlete_id
-from web.deps import get_db
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import RedirectResponse, Response, StreamingResponse
+from web.auth import ACTING_ID_KEY, get_account_id, get_current_athlete_id
+from web.deps import get_db, limiter
+from web.queries.account import account_export, json_value
 from web.queries.export import get_full_training_log, get_program_for_export
+from web.set_log import sets_csv
+
+from shared.constants import ACCOUNT_EXPORT_MAX_BYTES
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/export")
@@ -33,15 +38,15 @@ def _csv_safe(value):
     return value
 
 
-def _attachment(stem: str) -> str:
-    """Content-Disposition for `<stem>.csv`. A header is Latin-1, so a program
+def _attachment(stem: str, ext: str = "csv") -> str:
+    """Content-Disposition for `<stem>.<ext>`. A header is Latin-1, so a program
     named "Программа 强" 500'd the export (BUG-44): `filename` carries the ASCII
     characters and RFC 5987's `filename*`, which browsers prefer, the whole name."""
     safe = "".join(c for c in stem if c.isalnum() or c in "-_ ").strip() or "program"
     if safe.isascii():
-        return f'attachment; filename="{safe}.csv"'
+        return f'attachment; filename="{safe}.{ext}"'
     ascii_name = " ".join("".join(c for c in safe if c.isascii()).split()) or "program"
-    return f"attachment; filename=\"{ascii_name}.csv\"; filename*=UTF-8''{quote(safe + '.csv', safe='')}"
+    return f"attachment; filename=\"{ascii_name}.{ext}\"; filename*=UTF-8''{quote(f'{safe}.{ext}', safe='')}"
 
 
 _CSV_HEADERS = [
@@ -50,6 +55,7 @@ _CSV_HEADERS = [
     "session_notes",
     "exercise", "sets", "reps", "weight_kg", "prescribed_kg", "weight_deviation_kg",
     "exercise_rpe", "rpe_deviation", "make_rate_pct", "technical_notes",
+    "sets_detail", "video_url",         # FEAT-9 / FEAT-16; new columns go last, a sheet may read these by position
 ]
 
 
@@ -98,6 +104,8 @@ async def export_training_log(
             row["rpe_deviation"] if row["rpe_deviation"] is not None else "",
             make_rate,
             row["technical_notes"] or "",
+            sets_csv(row),
+            row.get("video_url") or "",
         ]])
 
     logger.info(f"Training log CSV export: athlete={athlete_id}, {len(rows)} exercise rows")
@@ -174,3 +182,25 @@ async def export_program(
         media_type="text/csv",
         headers={"Content-Disposition": _attachment(program["name"] or "")},
     )
+
+
+@router.get("/account.json")
+@limiter.limit("5/minute")
+async def export_account(
+    request: Request,
+    conn=Depends(get_db),
+    account_id: int = Depends(get_account_id),      # the login's own data, never a coached athlete's
+):
+    """FEAT-17: everything the account owns, as one JSON file."""
+    if request.session.get(ACTING_ID_KEY):
+        return RedirectResponse("/profile?error=own_account_data", status_code=303)
+    data = await account_export(conn, account_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Account not found")
+    body = json.dumps(data, default=json_value, ensure_ascii=False, indent=1).encode()
+    if len(body) > ACCOUNT_EXPORT_MAX_BYTES:
+        logger.error(f"Account export refused: athlete={account_id}, {len(body)} bytes")
+        raise HTTPException(status_code=413, detail="Your data is too large to download from this page.")
+    logger.info(f"Account export: athlete={account_id}, {len(data['programs'])} programs, {len(body)} bytes")
+    return Response(body, media_type="application/json",
+                    headers={"Content-Disposition": _attachment(f"oly-agent-data {data['athlete']['name']}", "json")})

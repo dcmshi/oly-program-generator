@@ -1,0 +1,66 @@
+{# FEAT-28: the end-of-block report. The outcome card is the program page's own;
+   the print rules are in tailwind/input.css (`.print-page`). #}
+{% extends "base.html" %}
+{% block title %}Block report: {{ program.name }} — Oly Agent{% endblock %}
+
+{% block content %}
+{% import "partials/badges.html" as badges %}
+<div class="print-page max-w-3xl mx-auto space-y-6">
+
+  <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+    <div class="min-w-0">
+      <a href="/program/{{ program.id }}" class="text-sm text-ink-faint hover:text-ink-700 print:hidden">← Program</a>
+      <p class="text-sm text-ink-muted mt-1">Block report{% if athlete_name %} · {{ athlete_name }}{% endif %}</p>
+      <h1 class="text-2xl font-bold">{{ program.name }}</h1>
+      <div class="flex flex-wrap items-center gap-2 mt-1 text-sm text-ink-muted">
+        {{ badges.phase_badge(program.phase) }}
+        {{ badges.status_badge(program.status) }}
+        <span>{{ program.duration_weeks }} wks · {{ program.sessions_per_week }} days/wk · started {{ program.start_date | fmt_date }}</span>
+      </div>
+    </div>
+    {% if outcome %}
+    <button type="button" onclick="window.print()" class="btn-secondary print:hidden">Print or save as PDF</button>
+    {% endif %}
+  </div>
+
+  {% if outcome %}
+  {% include "partials/outcome_card.html" %}
+  {% else %}
+  <div class="bg-paper-100 border border-line rounded-xl p-4 text-sm">
+    {% if program.status == 'completed' %}
+    This program was completed without its results being worked out, so there is no outcome to report.
+    {% else %}
+    The results are worked out when the program is completed. Until then there is only the volume below.
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {% if volume %}
+  <section class="bg-paper border border-line rounded-xl p-5 shadow-sm">
+    <h2 class="font-semibold mb-3">Weekly volume</h2>
+    <table class="w-full text-sm">
+      <thead>
+        <tr class="text-left text-xs text-ink-muted border-b border-line">
+          <th scope="col" class="py-2 font-medium">Week</th>
+          <th scope="col" class="py-2 font-medium text-right">Prescribed</th>
+          <th scope="col" class="py-2 font-medium text-right">Logged</th>
+          <th scope="col" class="py-2 font-medium text-right">Logged / prescribed</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-line">
+        {% for v in volume %}
+        <tr>
+          <th scope="row" class="py-2 text-left font-medium">{{ v.week }}</th>
+          <td class="py-2 text-right">{{ v.prescribed | fmt_weight }}</td>
+          <td class="py-2 text-right">{% if v.actual is none %}<span class="text-ink-faint">not logged</span>{% else %}{{ v.actual | fmt_weight }}{% endif %}</td>
+          <td class="py-2 text-right">{% if v.actual is not none and v.prescribed %}{{ (v.actual / v.prescribed * 100) | round | int }}%{% else %}—{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <p class="text-xs text-ink-muted mt-3">Volume is sets × reps × load, over the exercises with a load.</p>
+  </section>
+  {% endif %}
+
+</div>
+{% endblock %}

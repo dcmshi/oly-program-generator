@@ -643,20 +643,17 @@ def test_lift_ratios_section_present():
 
 
 def test_lift_ratios_computed_correctly():
-    """Sn/C&J ratio is correctly formatted when both maxes are recorded."""
-    # snatch=80, C&J=100 → 80% — below target 77-83%, on target
+    """The snatch / C&J ratio is correctly formatted when both maxes are recorded."""
     athlete = _make_athlete_with_maxes({"snatch": 80.0, "clean_and_jerk": 100.0})
-    prompt = _make_prompt(athlete)
-    assert "Sn/C&J" in prompt
-    assert "80%" in prompt
+    assert "  Snatch / C&J: 80% (typical 78%–83%) ✓ in range\n" in _make_prompt(athlete)
 
 
-def test_lift_ratios_below_target_flags_structural_work():
-    """When a ratio is below target, the 'below target' note appears."""
-    # snatch=60, C&J=100 → 60% — well below 77-83% target
-    athlete = _make_athlete_with_maxes({"snatch": 60.0, "clean_and_jerk": 100.0})
-    prompt = _make_prompt(athlete)
-    assert "below target" in prompt
+def test_lift_ratios_give_the_sources_reading_only_for_a_clear_miss():
+    def line(snatch):
+        prompt = _make_prompt(_make_athlete_with_maxes({"snatch": snatch, "clean_and_jerk": 100.0}))
+        return next(ln for ln in prompt.splitlines() if ln.startswith("  Snatch / C&J:"))
+    assert "↓ low — Kono: " in line(60.0) and "Roman: " in line(60.0)
+    assert line(76.0).endswith("↓ below range")
 
 
 def test_lift_ratios_missing_max_skipped():
@@ -666,7 +663,7 @@ def test_lift_ratios_missing_max_skipped():
     prompt = _make_prompt(athlete)
     # no ratio can be computed → the whole section is omitted (DOG-2n)
     assert "Lift Ratios" not in prompt
-    assert "Sn/C&J" not in prompt
+    assert "Snatch / C&J" not in prompt
 
 
 def test_lift_ratios_omitted_when_no_maxes():

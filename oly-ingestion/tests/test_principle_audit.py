@@ -76,6 +76,12 @@ def test_source_files_map_is_explicit():
     bompa = SOURCE_FILES[("Periodization of Strength Training for Sports", None)]
     assert match_source_files(bompa, files) == [files[0]]
     assert match_source_files("", files) == []
+    # two Huebner 2022 papers are on disk; the master-weightlifters one must not pick up the other (BUG-82)
+    huebner = SOURCE_FILES[("How Do Master Weightlifters Train? A Transnational Study of Weightlifting Training "
+                            "Practices and Concurrent Training", None)]
+    papers = [Path("Huebner 2022 - How do master weightlifters train (IJERPH).txt"),
+              Path("Huebner 2022 - Health challenges and acute sports injuries (BMJ Open Sport Exerc Med).txt")]
+    assert match_source_files(huebner, papers) == [papers[0]]
     # the never-obtained *A System of…* book has no entry (fuzzy matching paired it with *Program of…*)
     assert not any("A System of" in title for title, _a in SOURCE_FILES)
 

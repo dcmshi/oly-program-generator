@@ -24,10 +24,10 @@
       <div id="rest-timer" class="hidden flex items-center gap-2 min-w-0">
         <span id="rest-left" role="timer" aria-live="off" class="text-xl font-bold tabular-nums"></span>
         <span id="rest-name" class="hidden sm:inline text-xs text-ink-muted truncate"></span>
-        <button type="button" id="rest-more" class="btn-secondary btn-sm" aria-label="Add 30 seconds of rest">+30 s</button>
+        <button type="button" id="rest-more" class="btn-secondary btn-sm whitespace-nowrap" aria-label="Add 30 seconds of rest">+30 s</button>
         <button type="button" id="rest-stop" class="btn-secondary btn-sm" aria-label="Stop the rest timer">Stop</button>
       </div>
-      <a href="#finish-session" class="btn-primary ml-auto shrink-0">Finish session</a>
+      <a href="#finish-session" class="btn-primary ml-auto shrink-0"><span>Finish<span class="hidden sm:inline"> session</span></span></a>
     </div>
   </div>
 </div>
@@ -75,6 +75,33 @@
     draw();
   });
   document.getElementById('rest-stop').addEventListener('click', stop);
+})();
+
+(function () {
+  // FEAT-9: "+ Add a set" repeats the last set's load and reps, unmarked.
+  const MAX_ROWS = {{ max_set_rows }};
+  document.addEventListener('click', function (evt) {
+    const button = evt.target.closest('[data-add-set]');
+    if (!button) return;
+    const list = button.closest('[data-by-set]').querySelector('[data-set-rows]');
+    const last = list.lastElementChild;
+    const old = Number(last.dataset.setRow);
+    const n = old + 1;
+    const row = last.cloneNode(true);
+    row.dataset.setRow = n;
+    row.setAttribute('aria-label', 'Set ' + n);
+    row.querySelectorAll('[name]').forEach(function (field) {
+      const kind = field.name.split('_').pop();
+      field.name = 'set_' + n + '_' + kind;
+      field.id = field.id.replace('set_' + old + '_' + kind, field.name);
+      field.setAttribute('aria-label', field.getAttribute('aria-label').replace('Set ' + old, 'Set ' + n));
+      // a clone keeps neither what was typed since the page loaded nor what was picked
+      field.value = kind === 'weight' || kind === 'reps' ? last.querySelector('[name$="_' + kind + '"]').value : '';
+    });
+    list.appendChild(row);
+    row.querySelector('[name]').focus();
+    button.disabled = n >= MAX_ROWS;
+  });
 })();
 </script>
 {% endblock %}

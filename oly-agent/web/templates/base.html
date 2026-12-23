@@ -17,18 +17,19 @@
        only when the template is rendered outside a request. -->
   {% set path = request.url.path if request.url else '' %}
   {% set nav_items = [('/', 'Dashboard'), ('/program', 'Programs'), ('/generate', 'Generate'), ('/history', 'History'), ('/coach', 'Coach')]
-                     + ([('/admin/jobs', 'Jobs')] if request.session.get('is_admin') else []) %}
+                     + ([('/admin/jobs', 'Jobs'), ('/admin/eval', 'Eval')] if request.session.get('is_admin') else []) %}
   {# UX-23: the pages with no section of their own, in the footer of every page #}
-  {% set more_items = [('/competition', 'Competition day'), ('/import', 'Import a program'), ('/labels', 'Grade programs')] %}
+  {% set more_items = [('/competition', 'Competition day'), ('/import', 'Import a program'), ('/labels', 'Grade programs'), ('/usage', 'Usage')] %}
   {% import "partials/logo.html" as brand %}
-  <nav aria-label="Main" class="bg-navy text-white shadow">
+  <nav aria-label="Main" class="bg-navy text-white shadow print:hidden">
     <div class="px-4 py-3 flex items-center gap-4">
       <a href="/" class="flex items-center gap-2 font-bold text-lg tracking-tight shrink-0">
         {{ brand.logo(size='h-7', bar='#CBD5E1') }}
         Oly Agent
       </a>
       <!-- Desktop links -->
-      <div class="hidden md:flex items-center gap-5 ml-1">
+      {# from lg, not md: an administrator's nav is ~800px wide #}
+      <div class="hidden lg:flex items-center gap-5 ml-1">
         {% for href, label in nav_items %}
         {% set active = path == href or (href != '/' and path.startswith(href ~ '/')) %}
         <a href="{{ href }}"{% if active %} aria-current="page"{% endif %}
@@ -45,7 +46,7 @@
            actually checks: every page extending base is behind the guard today,
            so an unconditional Logout was latent, but the first semi-public page
            to extend base would have offered it to anonymous visitors. -->
-      <div class="hidden md:flex ml-auto items-center gap-4">
+      <div class="hidden lg:flex ml-auto items-center gap-4">
         {% if request.session.get("athlete_id") %}
         <a href="/profile" title="Profile and settings" class="text-navy-200 hover:text-white text-sm max-w-[12rem] truncate">{{ request.session.get("athlete_name") or "Profile" }}</a>
         <form method="post" action="/logout">
@@ -55,7 +56,7 @@
       </div>
       <!-- Mobile hamburger -->
       <button id="nav-toggle" type="button"
-              class="md:hidden ml-auto p-2 rounded-md text-navy-200 hover:text-white hover:bg-navy-800 transition-colors"
+              class="lg:hidden ml-auto p-2 rounded-md text-navy-200 hover:text-white hover:bg-navy-800 transition-colors"
               aria-label="Menu" aria-expanded="false" aria-controls="nav-menu">
         <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
           <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16"/>
@@ -63,7 +64,7 @@
       </button>
     </div>
     <!-- Mobile menu (hidden by default) -->
-    <div id="nav-menu" class="hidden md:hidden border-t border-navy-line px-4 py-2 space-y-0.5">
+    <div id="nav-menu" class="hidden lg:hidden border-t border-navy-line px-4 py-2 space-y-0.5">
       {% for href, label in nav_items %}
       {% set active = path == href or (href != '/' and path.startswith(href ~ '/')) %}
       <a href="{{ href }}"{% if active %} aria-current="page"{% endif %}

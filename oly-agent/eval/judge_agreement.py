@@ -81,11 +81,10 @@ def main(argv=None) -> int:
         else:
             cands = [{"id": int(cid), "raw_content": text.get(int(cid), "")}
                      for cid in q["grades"] if int(cid) in text]
-            got = grade_candidates(client, args.model, q["query"], cands)
-            if got or not cands:
-                checkpoint.put(q["id"], {str(k): v for k, v in got.items()})
-            else:                                    # every batch failed: --resume asks again
-                checkpoint.failed(q["id"])
+            got = {int(k): v for k, v in checkpoint.partial(q["id"], {}).items()}    # BUG-81: already paid for
+            got.update(grade_candidates(client, args.model, q["query"], [c for c in cands if c["id"] not in got]))
+            save = checkpoint.put if all(c["id"] in got for c in cands) else checkpoint.failed
+            save(q["id"], {str(k): v for k, v in got.items()})      # failed: --resume asks for the rest
         both = [(int(q["grades"][str(cid)]), int(g)) for cid, g in got.items() if str(cid) in q["grades"]]
         pairs.extend(both)
         exact = sum(1 for a, b in both if a == b) / max(1, len(both))

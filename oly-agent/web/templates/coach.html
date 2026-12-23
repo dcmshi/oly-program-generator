@@ -2,7 +2,7 @@
 {% block title %}Coach — Oly Agent{% endblock %}
 
 {% block content %}
-<div class="max-w-2xl mx-auto space-y-6">
+<div class="{{ 'max-w-5xl' if athletes else 'max-w-2xl' }} mx-auto space-y-6">
 
   <h1 class="text-2xl font-bold">Coach</h1>
   <p class="text-sm text-ink-muted -mt-4">Bringing an athlete's training history in? Switch to them, then
@@ -25,37 +25,7 @@
     </div>
 
     {% if athletes %}
-    <ul class="divide-y divide-line">
-      {% for a in athletes %}
-      <li class="py-3 flex flex-wrap items-center justify-between gap-3">
-        <div class="min-w-0">
-          <p class="text-sm font-medium text-ink">{{ a.name }}
-            {% if acting_id == a.id %}<span class="text-xs text-amber-800">· coaching now</span>{% endif %}</p>
-          <p class="text-xs text-ink-muted">{{ a.level | capitalize }} · {{ a.sessions_per_week }}/week ·
-            {{ "has their own login" if a.has_login else "no login (added by you)" }}
-            {% if a.active_program %} · active: {{ a.active_program }}{% endif %}</p>
-        </div>
-        <div class="flex items-center gap-3">
-          {% if acting_id != a.id %}
-          <form method="post" action="/coach/switch">
-            <input type="hidden" name="athlete_id" value="{{ a.id }}">
-            <button type="submit" class="btn-primary">
-              Coach {{ a.name.split(' ')[0] }}
-            </button>
-          </form>
-          {% endif %}
-          {# the name goes through an auto-escaped data attribute, never into inline JS #}
-          <form method="post" action="/coach/remove" onsubmit="return confirm(this.dataset.confirm)"
-                data-confirm="{{ ('Delete ' ~ a.name ~ ' and all their programs and logs? This cannot be undone.') if (a.origin == 'created' and not a.has_login) else ('Remove ' ~ a.name ~ ' from your list? Their account and data stay.') }}">
-            <input type="hidden" name="athlete_id" value="{{ a.id }}">
-            <button type="submit" class="btn-danger btn-sm">
-              {{ "Delete" if (a.origin == 'created' and not a.has_login) else "Remove" }}
-            </button>
-          </form>
-        </div>
-      </li>
-      {% endfor %}
-    </ul>
+    {% include "partials/coach_roster.html" %}
     {% else %}
     <p class="text-sm text-ink-muted">No athletes yet. Add one below, or ask an athlete to give your username access from their Coach page.</p>
     {% endif %}
@@ -97,6 +67,11 @@
       </button>
     </form>
   </div>
+
+  {% if presets %}
+  <!-- ── Saved briefs (FEAT-21) ───────────────────────────────── -->
+  {% include "partials/coach_briefs.html" %}
+  {% endif %}
 
   <!-- ── My coaches ───────────────────────────────────────────── -->
   <div class="bg-paper rounded-xl border border-line shadow-sm p-6 space-y-4">

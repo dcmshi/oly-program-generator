@@ -163,7 +163,7 @@ async def build_share_data(conn, athlete_id: int, program_ids: list[int]) -> dic
                         k: _num(ex.get(k)) for k in (
                             "exercise_order", "exercise_name", "sets", "reps", "intensity_pct",
                             "intensity_reference", "absolute_weight_kg", "rpe_target", "rest_seconds",
-                            "notes", "selection_rationale", "is_warmup")
+                            "notes", "selection_rationale", "is_warmup", "is_comp_lift")
                     } for ex in s["exercises"]],
                 })
         programs.append({

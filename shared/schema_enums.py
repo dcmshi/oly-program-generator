@@ -31,6 +31,17 @@ RULE_TYPES: tuple[str, ...] = ("hard_constraint", "guideline", "heuristic")
 # population a source is written for (RAGX-7). Mirrors the AGE_BAND_POPULATIONS /
 # SEX_POPULATIONS values in shared/constants.py.
 SOURCE_POPULATIONS: tuple[str, ...] = ("female", "youth", "masters")
+# `athlete_max_history.source` (migration 0033, a CHECK): where a max came from (FEAT-13)
+MAX_SOURCES: tuple[str, ...] = ("manual", "max_test", "meet", "estimated")
+# `generation_log.stage` (migration 0028, a CHECK): what asked for the attempt (FEAT-36)
+GENERATION_STAGES: tuple[str, ...] = ("generate", "repair", "regenerate")
+# `training_log_sets.miss_type` (migration 0029, FEAT-9): how a lift was missed.
+# Each value points at a different correction. Which ones a lift offers, and what
+# the log page calls them, is `web/set_log.py`.
+MISS_TYPES: tuple[str, ...] = (
+    "pressed_out", "forward", "behind", "no_pull_under", "not_recovered",
+    "missed_clean", "missed_jerk",
+)
 CHUNK_TYPES: tuple[str, ...] = (
     "concept", "methodology", "periodization", "programming_rationale",
     "biomechanics", "case_study", "fault_correction",

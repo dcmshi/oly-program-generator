@@ -9,7 +9,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from max_test import MAX_TEST_LABEL
-from web.auth import get_current_athlete_id, get_form_athlete_id
+from web.auth import get_account_id, get_current_athlete_id, get_form_athlete_id
 from web.deps import get_db, limiter
 from web.options import MAX_KG
 from web.queries import program as q
@@ -181,6 +181,7 @@ async def complete(
     request: Request,
     conn=Depends(get_db),
     athlete_id: int = Depends(get_current_athlete_id),
+    account_id: int = Depends(get_account_id),
 ):
     from web.app import templates
     program = await q.get_program_head(conn, program_id)
@@ -196,7 +197,8 @@ async def complete(
     outcome = await q.complete_program(conn, program_id, athlete_id)
     make_rate = "not logged" if outcome.avg_make_rate is None else f"{outcome.avg_make_rate:.0%}"
     logger.info(f"Program {program_id} completed: adherence={outcome.adherence_pct}%, make_rate={make_rate}")
-    macro_next = await _advance_macrocycle(program, outcome, athlete_id, request) if program.get("macrocycle_id") else None
+    macro_next = (await _advance_macrocycle(program, outcome, athlete_id, request, conn, account_id)
+                  if program.get("macrocycle_id") else None)
     return templates.TemplateResponse(request, "partials/outcome_summary.html", {
         "request": request, "outcome": outcome, "program_id": program_id, "macro_next": macro_next,
         # The partial refreshes the action buttons out-of-band, so it needs the
@@ -205,7 +207,8 @@ async def complete(
     })
 
 
-async def _advance_macrocycle(program, outcome, athlete_id: int, request: Request) -> dict | None:
+async def _advance_macrocycle(program, outcome, athlete_id: int, request: Request, conn,
+                              account_id: int) -> dict | None:
     """PLAN-3e: re-flow the macrocycle after a block completes and queue the
     next block. Returns {"message", "finished", "queued", "error"} for the
     outcome card; a failure here never fails the completion itself."""
@@ -222,9 +225,12 @@ async def _advance_macrocycle(program, outcome, athlete_id: int, request: Reques
     if info["finished"]:
         return result
     try:
+        await jobs.require_budget(conn, account_id)      # FEAT-40
         await jobs.submit_generation(athlete_id, request_id=getattr(request.state, "request_id", "-"),
-                                     macrocycle={"id": info["macrocycle_id"]})
+                                     macrocycle={"id": info["macrocycle_id"]}, account_id=account_id)
         result["queued"] = True
+    except jobs.BudgetReached as e:
+        result["error"] = f"{e.message} Generate the next block from the Generate page then."
     except jobs.GenerationInFlightError:
         result["error"] = "Another generation is running — generate the next block from the Generate page when it finishes."
     except Exception as e:
@@ -240,6 +246,7 @@ async def resume_generation(
     request: Request,
     conn=Depends(get_db),
     athlete_id: int = Depends(get_current_athlete_id),
+    account_id: int = Depends(get_account_id),
 ):
     """RESUME-1: continue a draft whose generation stopped early — sessions
     already saved are kept, the rest are generated, the rationale is rewritten."""
@@ -250,9 +257,10 @@ async def resume_generation(
         raise HTTPException(status_code=404, detail="Program not found")
     if not q.is_resumable(program):
         raise HTTPException(status_code=409, detail="This program has nothing to resume")
+    await jobs.require_budget(conn, account_id)      # FEAT-40
     try:
         job_id = await jobs.submit_generation(athlete_id, request_id=getattr(request.state, "request_id", "-"),
-                                              resume_program_id=program_id)
+                                              resume_program_id=program_id, account_id=account_id)
     except jobs.GenerationInFlightError:
         return HTMLResponse(
             '<div class="text-amber-700 text-sm">A program generation is already running for your account — '
@@ -374,15 +382,17 @@ LB_TO_KG = 0.45359237
 
 
 async def _maxes_response(request: Request, conn, athlete_id: int, **extra):
-    """The maxes partial, plus the dashboard's Goal Progress and Lift Ratios as
-    out-of-band swaps — both read the maxes and showed the old value until a
-    reload (QA-1)."""
+    """The maxes partial, plus the dashboard's Goal Progress, Lift Ratios and
+    sparklines as out-of-band swaps — they read the maxes and showed the old
+    value until a reload (QA-1)."""
     from web.app import templates
     from web.queries import dashboard as dq
+    from web.queries import max_history as mh
     return templates.TemplateResponse(request, "partials/maxes_table.html", {
         "request": request, "maxes": await q.get_athlete_maxes(conn, athlete_id),
         "goal_progress": await dq.get_goal_progress(conn, athlete_id),
         "ratios": await dq.get_lift_ratios(conn, athlete_id),
+        "sparklines": await mh.load_sparklines(conn, athlete_id),
         "oob": True, **extra,
     })
 

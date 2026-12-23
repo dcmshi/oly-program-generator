@@ -37,6 +37,7 @@ class Checkpoint:
         self._lock = threading.Lock()
         self._file = JsonlAppender(self.path)
         self._done: dict[str, object] = {}
+        self._partial: dict[str, object] = {}
         self._failed: list[str] = []
         if resume and self.path.exists():
             self._load()
@@ -58,7 +59,10 @@ class Checkpoint:
                         f"{self.path} was written with {row['_signature']}, this run is {self.signature} — "
                         f"re-run without --resume (or with the same settings)")
                 continue
-            self._done[row["key"]] = row["value"]
+            if row.get("partial"):
+                self._partial[row["key"]] = row["value"]
+            else:
+                self._done[row["key"]] = row["value"]
 
     def __contains__(self, key: str) -> bool:
         return key in self._done
@@ -75,10 +79,19 @@ class Checkpoint:
             self._done[key] = value
             self._file.append(record)      # flushed, fsynced, never glued to a torn line (BUG-21)
 
-    def failed(self, key: str) -> None:
-        """The item was paid for or tried and got nothing usable: not done."""
+    def partial(self, key: str, default=None):
+        """What `failed(key, value)` kept of an item that is not done (BUG-81)."""
+        return self._partial.get(key, default)
+
+    def failed(self, key: str, value=None) -> None:
+        """The item is not done: tried and incomplete, or never reached. `value`
+        is the part that was paid for and did land; `partial(key)` returns it on
+        --resume, so only the rest is asked for."""
         with self._lock:
             self._failed.append(key)
+            if value:
+                self._partial[key] = value
+                self._file.append({"key": key, "value": value, "partial": True})
 
     def finish(self) -> bool:
         """The final result is written — the partial file is no longer needed,

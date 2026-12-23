@@ -182,6 +182,7 @@ def main(argv=None) -> int:
     cost = JudgeCost()
     judged: dict[str, dict[str, dict]] = {}
     done_pairs = 0
+    stopped = False
     for q, chunks in truth.items():
         if q not in query_text:
             continue
@@ -191,16 +192,23 @@ def main(argv=None) -> int:
             continue
         if args.limit and done_pairs >= args.limit:
             break
+        judged[q] = dict(checkpoint.partial(q, {}))      # BUG-81: the batches an earlier leg did pay for
         if cost.usd > args.max_usd:
-            print(f"stopping: judge spend ${cost.usd:.3f} passed --max-usd {args.max_usd}")
-            break
+            if not stopped:
+                print(f"stopping: judge spend ${cost.usd:.3f} passed --max-usd {args.max_usd}; --resume goes on from here")
+            stopped = True
+            checkpoint.failed(q)           # not done, so finish() keeps the partial
+            done_pairs += len(judged[q])
+            continue                       # later queries may be in the checkpoint already
         cands = [{"id": int(c), "raw_content": text[int(c)]} for c in sorted(chunks, key=int) if int(c) in text]
-        got: dict[int, PassageJudgment] = grade_candidates_v2(client, model, query_text[q], cands, cost=cost)
-        judged[q] = {str(cid): {**j.model_dump(exclude={"id"}), "derived_grade": derived_grade(j)} for cid, j in got.items()}
-        if got or not cands:
+        got: dict[int, PassageJudgment] = grade_candidates_v2(
+            client, model, query_text[q], [c for c in cands if str(c["id"]) not in judged[q]], cost=cost)
+        judged[q].update({str(cid): {**j.model_dump(exclude={"id"}), "derived_grade": derived_grade(j)}
+                          for cid, j in got.items()})
+        if all(str(c["id"]) in judged[q] for c in cands):
             checkpoint.put(q, judged[q])
-        else:                              # every batch failed: --resume asks again
-            checkpoint.failed(q)
+        else:                              # a batch failed: --resume asks for the rest
+            checkpoint.failed(q, judged[q])
         done_pairs += len(judged[q])
         logger.info(f"{q:<44} {len(got)}/{len(cands)} judged · ${cost.usd:.3f}")
 

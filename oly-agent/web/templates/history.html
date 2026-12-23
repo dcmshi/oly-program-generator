@@ -18,16 +18,16 @@
 
   <div class="bg-paper rounded-xl border border-line shadow-sm px-4 py-3 text-center">
     <p class="text-2xl font-bold">{{ summary.total }}</p>
-    <p class="text-xs text-ink-muted mt-0.5">Sessions logged</p>
+    <p class="text-xs text-ink-muted mt-0.5">Times logged</p>
   </div>
 
   <div class="bg-paper rounded-xl border border-line shadow-sm px-4 py-3 text-center">
-    <p class="text-2xl font-bold">{{ summary.best_kg | fmt_weight }}</p>
+    <p class="text-2xl font-bold">{{ (summary.best_kg or none) | fmt_weight }}</p>
     <p class="text-xs text-ink-muted mt-0.5">Best weight</p>
   </div>
 
   <div class="bg-paper rounded-xl border border-line shadow-sm px-4 py-3 text-center">
-    <p class="text-2xl font-bold">{{ summary.latest_kg | fmt_weight }}</p>
+    <p class="text-2xl font-bold">{{ (summary.latest_kg or none) | fmt_weight }}</p>
     <p class="text-xs text-ink-muted mt-0.5">Most recent</p>
   </div>
 
@@ -61,9 +61,9 @@
 </div>
 {% endif %}
 
-{# UX-68: the logged load over time, oldest first, one point per entry #}
+{# UX-68: the logged load over time, oldest first, one point per entry with a load (0 is none) #}
 {% set chart = namespace(points=[]) %}
-{% for r in rows | reverse if r.weight_kg is not none %}
+{% for r in rows | reverse if r.weight_kg %}
   {% set chart.points = chart.points + [{'date': r.log_date | fmt_date, 'kg': r.weight_kg | float}] %}
 {% endfor %}
 {% if chart.points | length > 1 %}
@@ -111,6 +111,7 @@
 
 <!-- History table -->
 {% if rows %}
+{% import "partials/logged_sets.html" as logged %}
 <div class="bg-paper rounded-xl border border-line shadow-sm overflow-hidden">
   <div class="overflow-x-auto">
     <table class="w-full text-sm">
@@ -131,6 +132,7 @@
         <tr class="hover:bg-paper-150">
           <td class="px-2 sm:px-4 py-2.5 text-ink-700 whitespace-nowrap">
             {{ r.log_date | fmt_date }}
+            {% if r.video_url %}<br>{{ logged.video_link(r.video_url, exercise) }}{% endif %}
           </td>
           <td class="px-2 sm:px-4 py-2.5 text-ink-muted text-xs whitespace-nowrap hidden sm:table-cell">
             {{ r.program_name }}<br>
@@ -142,9 +144,10 @@
             {% else %}
               —
             {% endif %}
+            {% if r.sets %}<span class="block mt-0.5 text-xs text-ink-muted whitespace-normal">{{ logged.set_list(r.sets) }}</span>{% endif %}
           </td>
           <td class="px-2 sm:px-4 py-2.5 text-right font-semibold whitespace-nowrap">
-            {{ r.weight_kg | fmt_weight }}
+            {{ (r.weight_kg or none) | fmt_weight }}
           </td>
           <td class="px-2 sm:px-4 py-2.5 text-right whitespace-nowrap hidden md:table-cell">
             {% if r.weight_deviation_kg is not none %}

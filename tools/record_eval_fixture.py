@@ -6,10 +6,12 @@
 
 The offline retrieval gate scores a *recorded* ranking per golden query, so CI
 needs no corpus, key or embedding. The ranking is already in the repo:
-`build_golden` stores each query's candidate pool in search order, dense leg
-first (golden.json, `snippets`), so its head is the dense ranking the set was
-graded on. This adds what golden.json lacks — each chunk's source and type — and
-one stored program's retrieval sets, ids only.
+`build_golden` stores what the production search returned for each query, in
+order (golden.json, `ranking`). A golden set built before that key existed is
+read in `snippets` order, which is the search order only in a fresh build:
+`--extend` appends new chunks at its end, wherever they ranked. This adds what
+golden.json lacks — each chunk's source and type — and one stored program's
+retrieval sets, ids only.
 
 Read-only (a READ ONLY transaction, rolled back); no embedding or LLM call. Run
 it after golden.json is rebuilt, and read the diff of `expected` before
@@ -29,7 +31,14 @@ DEPTH = 10
 
 def rankings(golden: dict, depth: int = DEPTH) -> dict[str, list[int]]:
     """{query id: its first `depth` candidates, in search order}."""
-    return {q["id"]: [int(c) for c in q["snippets"]][:depth] for q in golden["queries"]}
+    return {q["id"]: [int(c) for c in q.get("ranking") or q["snippets"]][:depth] for q in golden["queries"]}
+
+
+def unranked(golden: dict) -> list[str]:
+    """Queries whose search order is not known: an extended set without `ranking`."""
+    if not golden["meta"].get("extends"):
+        return []
+    return [q["id"] for q in golden["queries"] if not q.get("ranking")]
 
 
 def recorded_sessions(rows: list[dict]) -> list[list[dict]]:
@@ -52,6 +61,10 @@ def main(argv=None) -> int:
 
     golden = load_golden()
     ranked = rankings(golden)
+    if unknown := unranked(golden):
+        print(f"WARNING: golden.json was extended and {len(unknown)} of {len(ranked)} queries have no stored `ranking`, "
+              "so chunks added by --extend count as ranked last. `python -m eval.build_golden --extend eval/golden.json` "
+              "stores it (it grades only chunks that have no grade yet); then run this again.")
     ids = sorted({c for cs in ranked.values() for c in cs})
     conn = get_connection(Settings().database_url)
     try:

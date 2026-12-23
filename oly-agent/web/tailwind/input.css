@@ -160,6 +160,10 @@ form.is-submitting button:not([type="button"]) { /* UX-46: partials/submit_guard
   pointer-events: none;
   cursor: progress;
 }
+select.htmx-request { /* one that loads its answer: no room for the ring */
+  opacity: 0.6;
+  cursor: progress;
+}
 button.htmx-request::after,
 form.htmx-request button:not([type="button"])::after {
   content: "";
@@ -177,6 +181,14 @@ form.htmx-request button:not([type="button"])::after {
 button.icon-btn.htmx-request::after,
 form.htmx-request button.icon-btn:not([type="button"])::after {
   content: none;
+}
+/* FEAT-9 (partials/log_fields.html): the log form shows either the whole-entry
+   fields or one row per set, and a set's miss fields only once it is marked
+   missed. A browser without :has() drops the rule and shows everything. */
+form:has([name="by_set"]:checked) [data-whole-entry],
+form:has([name="by_set"]:not(:checked)) [data-by-set],
+[data-set-row]:not(:has(option[value="missed"]:checked)) [data-miss] {
+  display: none;
 }
 @keyframes oly-spin {
   to { transform: rotate(360deg); }
@@ -202,5 +214,21 @@ form.htmx-request button.icon-btn:not([type="button"])::after {
   .btn-danger.btn-danger,
   .btn-warn.btn-warn {
     transition: none;
+  }
+}
+
+/* FEAT-28: a page made to be printed (`.print-page`) drops the app's nav and
+   the main column's padding. program.html keeps its own rules. */
+@media print {
+  body:has(.print-page) > nav {
+    display: none;
+  }
+  body:has(.print-page) > main {
+    max-width: 100%;
+    padding: 0;
+  }
+  .print-page > * {
+    break-inside: avoid;
+    box-shadow: none;
   }
 }

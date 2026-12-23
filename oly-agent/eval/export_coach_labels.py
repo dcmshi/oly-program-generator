@@ -4,8 +4,10 @@
 
 One entry per graded pair, keyed "A-B" (A < B): the overall preference and
 the per-criterion choices (`coach_rubric.COACH_RUBRIC`), each "a" / "b" /
-"tie", plus the note, the grader's account id and which side A was shown on.
-Read-only on the database.
+"tie", plus the note, the grader's account id, which side A was shown on and
+what was compared (phase, weeks, model). A grade kept from a deleted account
+has lost its programs: it is keyed "deleted-<grade id>". Read-only on the
+database.
 """
 
 import argparse
@@ -27,12 +29,14 @@ def labels_json(rows: list[dict]) -> dict:
         crit = r.get("criteria") or {}
         if isinstance(crit, str):
             crit = json.loads(crit)
-        out[f"{r['program_a_id']}-{r['program_b_id']}"] = {
+        pair = (r["program_a_id"], r["program_b_id"])
+        out[f"deleted-{r['id']}" if None in pair else f"{pair[0]}-{pair[1]}"] = {
             "program_a_id": r["program_a_id"], "program_b_id": r["program_b_id"],
             "preferred": r["preferred"],
             "criteria": {k: crit.get(k, "tie") for k in COACH_RUBRIC_KEYS},
             "note": r.get("note"), "coach_account_id": r["coach_account_id"],
             "shown_a_left": r.get("shown_a_left"), "updated_at": str(r.get("updated_at")),
+            "compared": r.get("compared"),
         }
     return out
 
@@ -43,7 +47,9 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     conn = get_connection(Settings().database_url)
     try:
-        rows = fetch_all(conn, "SELECT * FROM coach_labels ORDER BY program_a_id, program_b_id, coach_account_id")
+        # a pair's last row wins its key: a present coach's over a deleted one's
+        rows = fetch_all(conn, "SELECT * FROM coach_labels "
+                               "ORDER BY program_a_id, program_b_id, coach_account_id NULLS FIRST, id")
     finally:
         conn.rollback()
         conn.close()

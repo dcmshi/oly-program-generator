@@ -138,7 +138,9 @@ def test_coach_page_lists_both_sides():
     athletes = [{"id": 7, "name": "Sam O'Neil", "level": "beginner", "sessions_per_week": 3, "origin": "created",
                  "has_login": False, "active_program": None}]
     coaches = [{"id": 3, "name": "Kim", "username": "kim", "origin": "granted", "created_at": None}]
+    nothing = {k: [] for k in ("people", "programs", "sessions", "entries", "flagged")}
     with patch("web.queries.coach.list_coached_athletes", new=AsyncMock(return_value=athletes)), \
+         patch("web.queries.coach.get_roster_data", new=AsyncMock(return_value=nothing)), \
          patch("web.queries.coach.list_coaches", new=AsyncMock(return_value=coaches)):
         html = _client({"athlete_id": 1}).get("/coach").text
     assert "Coach Sam" in html and "no login (added by you)" in html and "Remove access" in html
@@ -152,13 +154,15 @@ def test_remove_deletes_only_an_unreachable_created_athlete():
 
     def run(row):
         with patch("web.queries.coach.async_fetch_one", new=AsyncMock(return_value=row)), \
+             patch("web.queries.coach.async_fetch_all", new=AsyncMock(return_value=[{"id": 70}])), \
              patch("web.queries.coach.async_execute", new=AsyncMock()) as ex:
             out = asyncio.run(q.remove_athlete(object(), 1, 7))
         return out, [c.args[1].split()[0:3] for c in ex.await_args_list]
 
     assert run(None) == (None, [])
     assert run({"origin": "created", "has_login": False, "other_coaches": 0})[0] == "deleted"
-    assert run({"origin": "created", "has_login": False, "other_coaches": 0})[1] == [["DELETE", "FROM", "athletes"]]
+    assert run({"origin": "created", "has_login": False, "other_coaches": 0})[1] == [
+        ["DELETE", "FROM", "coach_labels"], ["DELETE", "FROM", "athletes"]]
     for row in ({"origin": "granted", "has_login": True, "other_coaches": 0},
                 {"origin": "created", "has_login": True, "other_coaches": 0},          # they set up a login since
                 {"origin": "created", "has_login": False, "other_coaches": 1}):        # another coach still has them
@@ -275,7 +279,7 @@ def test_every_unscoped_write_checks_the_form_and_every_form_carries_the_field()
     import re
     routes = _form_routes()
     assert set(routes) == {"/profile/update", "/profile/goals", "/program/maxes/update", "/program/maxes/delete",
-                           "/import/preview", "/import", "/generate/run"}
+                           "/import/preview", "/import", "/generate/run", "/generate/preview", "/coach/presets", "/competition/results"}
     assert all(routes.values()), routes
     seen = set()
     for page in (Path(__file__).parent.parent / "web" / "templates").rglob("*.html"):
@@ -284,7 +288,12 @@ def test_every_unscoped_write_checks_the_form_and_every_form_carries_the_field()
             if target and target.group(1) in routes and "method=\"get\"" not in form:
                 seen.add(target.group(1))
                 assert "partials/athlete_field.html" in form, (page.name, target.group(1))
-    assert seen == set(routes)
+    # FEAT-21's Save is a button inside the Generate form, which carries the field
+    [generate] = re.findall('<form[^>]*hx-post="/generate/run"(?:(?!</form>).)*coach_presets.html.*?</form>',
+                            (Path(__file__).parent.parent / "web/templates/generate.html").read_text(encoding="utf-8"), re.S)
+    assert "partials/athlete_field.html" in generate
+    assert 'hx-post="/generate/preview"' in generate             # FEAT-33's button, in the same form
+    assert seen == set(routes) - {"/coach/presets", "/generate/preview"}
 
 
 # path → (form, what must not run)
@@ -297,6 +306,9 @@ _WRITES = {
     "/import": ({"text": "x", "filename": "p.md", "name": "P", "phase": "accumulation"},
                 "web.routers.import_program._with_conn"),
     "/generate/run": ({}, "web.jobs.submit_generation"),
+    "/generate/preview": ({}, "web.routers.plan_compare.skeletons"),
+    "/competition/results": ({"name": "Open", "meet_date": "2026-03-01", "snatch_1_kg": "60"},
+                             "web.queries.competition.save_result"),
 }
 
 

@@ -64,6 +64,7 @@ from rationale_markers import (
     REVIEW_BEFORE_ACTIVATING,
 )
 from retrieve import retrieve
+from run_trace import RunTrace
 from week_scheduler import (
     GenerationRun,
     KnowledgeLoader,
@@ -142,6 +143,7 @@ def run(
     Returns:
         program_id of the created program, or None on failure / dry-run.
     """
+    trace = RunTrace("generate" if resume_program_id is None else "resume")
     conn = get_connection(settings.database_url)
 
     vector_loader = make_vector_loader(settings)
@@ -159,7 +161,8 @@ def run(
         # ── Step 1: ASSESS ────────────────────────────────────
         logger.info(f"=== Step 1: ASSESS (athlete {athlete_id}) ===")
         _t0 = time.perf_counter()
-        athlete_context = assess(athlete_id, conn)
+        with trace.step("assess"):
+            athlete_context = assess(athlete_id, conn)
         coach_constraints = CoachConstraints.from_json(coach) if coach else None
         athlete_context = apply_constraints(athlete_context, coach_constraints)
         if athlete_context.coach_constraints:
@@ -167,10 +170,11 @@ def run(
         logger.info("Step 1 complete", extra={"step": "assess", "duration_seconds": round(time.perf_counter() - _t0, 2)})
 
         # ── Step 2: PLAN ──────────────────────────────────────
-        planned = plan_or_resume(conn, athlete_id, athlete_context, coach_constraints, resume,
-                                 new_macrocycle=new_macrocycle, macrocycle_id=macrocycle_id,
-                                 macrocycle_weeks=macrocycle_weeks, duration_weeks=duration_weeks,
-                                 dry_run=dry_run)
+        with trace.step("plan"):
+            planned = plan_or_resume(conn, athlete_id, athlete_context, coach_constraints, resume,
+                                     new_macrocycle=new_macrocycle, macrocycle_id=macrocycle_id,
+                                     macrocycle_weeks=macrocycle_weeks, duration_weeks=duration_weeks,
+                                     dry_run=dry_run)
         if planned is None:
             return None
         program_plan, macrocycle = planned
@@ -205,11 +209,13 @@ def run(
                 macrocycle=macrocycle,
                 resume_record={"coach": coach, "max_sessions": max_sessions,
                                "plan": plan_snapshot(program_plan), "effective_maxes": effective_maxes})
+        trace.program_id = program_id
 
         # ── Step 3: RETRIEVE ──────────────────────────────────
         logger.info("=== Step 3: RETRIEVE ===")
         _t0 = time.perf_counter()
-        retrieval_context = retrieve(athlete_context, program_plan, conn, vector_loader, settings=settings)
+        with trace.step("retrieve"):
+            retrieval_context = retrieve(athlete_context, program_plan, conn, vector_loader, settings=settings)
         logger.info("Step 3 complete", extra={"step": "retrieve", "program_id": program_id, "duration_seconds": round(time.perf_counter() - _t0, 2)})
 
         # ── Step 4+5: GENERATE + VALIDATE (session by session) ─
@@ -224,12 +230,14 @@ def run(
             cost_limit=cost_limit, spend=SpendGuard(cost_limit), saved_sessions=saved_sessions,
             anchor_scheme=(snapshot_anchor_scheme(resume["plan"]) if resume is not None
                            else ANCHOR_SCHEME_WAVES),
+            trace=trace,
         )
         if resume is not None:
             g.spend.preload(prior_spend, len(saved_sessions))
 
         concurrency = max(1, GENERATION_WEEK_CONCURRENCY if week_concurrency is None else week_concurrency)
-        outcomes = run_weeks(g, conn, schedule_weeks(program_plan, max_sessions), concurrency)
+        with trace.step("generate"):
+            outcomes = run_weeks(g, conn, schedule_weeks(program_plan, max_sessions), concurrency)
 
         return _finish_program(g, conn, outcomes, max_sessions=max_sessions,
                                saved_max_test=saved_max_test, t_gen_start=_t_gen_start)
@@ -247,6 +255,7 @@ def run(
         conn.rollback()
         return None
     finally:
+        trace.save(conn)
         conn.close()
         if vector_loader:
             try:
@@ -452,10 +461,13 @@ def _finish_program(g: GenerationRun, conn, outcomes: list[WeekOutcome], *, max_
         )
 
     # ── Whole-program audit (AGENT-0a) — deterministic, never fails the program
-    audit = audit_and_store(g, conn, session_cap)
+    with g.trace.step("audit"):
+        audit = audit_and_store(g, conn, session_cap)
     if session_cap is None:
         # GEN-2: one repair round over the audit's slot / volume errors
-        audit, repaired = _repair_from_audit(g, conn, audit, all_sessions_data)
+        with g.trace.step("repair") as step:
+            audit, repaired = _repair_from_audit(g, conn, audit, all_sessions_data)
+            step["repaired"] = [f"W{w}D{d}" for w, d in sorted(repaired)]
         if repaired:
             _store_audit(conn, program_id, audit)
             fixed = {f"W{w}D{d}" for w, d in repaired}
@@ -692,7 +704,7 @@ def _repair_from_audit(g: GenerationRun, conn, report: dict | None, sessions: li
         spent_before = g.spend.spent
         saved, _max_test, _empty = load_saved_sessions(conn, program_id)
         for slot in regenerate_slots(g, conn, targets, saved,
-                                     last_attempt=last_attempt_id(conn, program_id, fetch=fetch_all),
+                                     last_attempt=last_attempt_id(conn, program_id, fetch=fetch_all), stage="repair",
                                      on_swap=_better):
             if slot.status == "kept":
                 repaired[(slot.week, slot.day)] = slot
@@ -746,15 +758,17 @@ def _explain_program(g: GenerationRun, all_sessions_data: list[dict], cumulative
             "The sessions were generated, but the job's time limit was reached before "
             "the rationale step. Use \"Resume generation\" to write the rationale."
         ), cumulative_cost
-    rationale, _in_tokens, _out_tokens, explain_cost = explain(
-        athlete_context=g.athlete_context,
-        plan=g.program_plan,
-        program_sessions=all_sessions_data,
-        llm_client=g.llm_client,
-        settings=g.settings,
-        audit=audit,
-        deadline=g.deadline,
-    )
+    with g.trace.step("explain") as step:
+        rationale, _in_tokens, _out_tokens, explain_cost = explain(
+            athlete_context=g.athlete_context,
+            plan=g.program_plan,
+            program_sessions=all_sessions_data,
+            llm_client=g.llm_client,
+            settings=g.settings,
+            audit=audit,
+            deadline=g.deadline,
+            trace=step,
+        )
     # The explain call is paid too — count it (AGT-L7); billed when OpenRouter says
     return rationale, cumulative_cost + explain_cost
 

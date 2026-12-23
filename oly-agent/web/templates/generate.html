@@ -70,10 +70,6 @@
              class="field w-28">
       <span class="block text-xs text-ink-muted mt-1">The whole block sequence ending in a peak / max-test block; block 1 is generated now, each later block when the previous one is completed. A competition date on your goal sets the length.</span>
     </label>
-    <label class="flex items-center gap-2 text-sm mb-4 cursor-pointer">
-      <input type="checkbox" name="dry_run" class="rounded">
-      Test run — check that a plan can be made, without writing sessions or saving anything (free)
-    </label>
 
     <!-- Coach constraints (COACH-1) -->
     <details id="coach-constraints" class="border border-line rounded-xl p-4 mb-4 bg-paper-100">
@@ -86,12 +82,15 @@
         <input type="checkbox" name="coach_mode" id="coach_mode" class="rounded">
         <span>Apply these constraints <span class="text-xs text-ink-muted">(ticked for you when you change one)</span></span>
       </label>
-      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+      {# FEAT-29: filled in after the page loads. Its own target: it would inherit the form's (#gen-output) #}
+      <div hx-get="/generate/emphasis-hint" hx-trigger="load" hx-target="this" hx-swap="innerHTML" data-quiet></div>
+      <div id="coach-fields" class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+        {% include "partials/coach_presets.html" %}
         <label class="block">
           <span class="field-label">Phase</span>
           <select name="coach_phase" class="field w-full">
             <option value="">Auto (from goal and history)</option>
-            {% for p in coach_phases %}<option value="{{ p }}">{{ p | phase_label }}</option>{% endfor %}
+            {% for p in coach_phases %}<option value="{{ p }}"{% if p == coach.phase %} selected{% endif %}>{{ p | phase_label }}</option>{% endfor %}
           </select>
         </label>
         <label class="block">
@@ -162,16 +161,24 @@
           <span class="field-label">Coach note</span>
           <textarea name="coach_note" rows="3" maxlength="{{ coach_note_max }}"
                     placeholder="e.g. Keep squats to 2 days, no max singles before week 4, more pause work"
-                    class="field w-full"></textarea>
+                    class="field w-full">{{ coach.note or '' }}</textarea>
         </label>
       </div>
     </details>
+    <div class="flex flex-wrap items-center gap-2">
     <button type="submit"
             class="btn-primary">
       Generate program
     </button>
+    {# FEAT-33: free, so it replaced the "Test run" checkbox, which showed no plan #}
+    <button type="button" class="btn-secondary" hx-post="/generate/preview" hx-target="#plan-preview" hx-swap="innerHTML">
+      Preview the plan (free)
+    </button>
+    <a href="/generate/compare" class="link text-sm ml-2">Compare two plans</a>
+    </div>
   </form>
 </div>
+<div id="plan-preview" class="mt-4 empty:hidden" aria-live="polite"></div>
 
 {# UX-36: what the server turned the form down for; filled by the script below #}
 <div id="gen-errors" role="alert" class="mt-4 empty:hidden bg-red-50 border border-red-200 rounded-xl px-4 py-3"></div>
@@ -200,6 +207,8 @@
   const mode = document.getElementById('coach_mode');
   let declined = false;
   document.getElementById('coach-constraints').addEventListener('input', function (evt) {
+    if (evt.target.name === 'preset_name') return;           // naming a brief changes no constraint
+    if (evt.target.name === 'preset_id') declined = false;    // choosing one means using it (FEAT-21)
     if (evt.target === mode) declined = !mode.checked;
     else if (!declined) mode.checked = true;
   });

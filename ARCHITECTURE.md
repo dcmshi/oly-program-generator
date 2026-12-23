@@ -13,7 +13,7 @@ flowchart TB
 
     subgraph agent["oly-agent/"]
         subgraph web["Web Server  (uvicorn)"]
-            App["FastAPI<br/>auth · rate-limit · session<br/>16 routers · Jinja2 templates"]
+            App["FastAPI<br/>auth · rate-limit · session<br/>23 router modules · Jinja2 templates"]
             APool["asyncpg pool"]
             AQueue["arq client"]
         end
@@ -69,6 +69,7 @@ sequenceDiagram
     participant LLM as LLM API (OpenRouter or Anthropic)
 
     User->>UI: POST /generate/run
+    UI->>DB: check the login's monthly budget
     UI->>Redis: enqueue_job("run_generation", athlete_id)
     Redis-->>UI: job_id
     UI-->>User: render polling fragment (HTMX)
@@ -96,6 +97,7 @@ sequenceDiagram
     Worker->>LLM: 6·EXPLAIN — program rationale
     LLM-->>Worker: rationale text
     Worker->>DB: save the rationale
+    Worker->>DB: record what the job spent (llm_spend)
     Worker->>Redis: store result (program_id, duration)
 
     User->>UI: GET /generate/status/{job_id}
@@ -154,7 +156,7 @@ flowchart LR
 
 ---
 
-## Database Schema (24 tables)
+## Database Schema (30 tables)
 
 Core relationships only; the full table reference is [docs/SCHEMA.md](docs/SCHEMA.md), and the Alembic migrations in `oly-agent/migrations/versions/` are the source of truth.
 
@@ -172,6 +174,10 @@ erDiagram
     athletes ||--o{ athlete_maxes : has
     athletes ||--o{ athlete_goals : sets
     athletes ||--o{ generated_programs : owns
+    athletes ||--o{ athlete_max_history : progressed
+    athletes ||--o{ competition_results : competed
+    athletes ||--o{ coach_presets : saves
+    athletes |o--o{ llm_spend : charged_to
 
     generated_programs ||--o{ program_sessions : contains
     generated_programs ||--o{ generation_log : tracked_in
@@ -180,6 +186,7 @@ erDiagram
     program_sessions ||--o{ training_logs : logged_as
 
     training_logs ||--o{ training_log_exercises : has
+    training_log_exercises ||--o{ training_log_sets : has
     training_log_exercises }o--o| session_exercises : references
 ```
 
@@ -197,7 +204,7 @@ Three processes must be running simultaneously:
 | Web server | `make web` | Serves the UI on :8080 |
 | ARQ worker | `make worker` | Runs generation jobs |
 
-The web server and ARQ worker are **separate OS processes** — both connect to the same Redis and Postgres. The worker can be restarted independently without affecting the web server.
+The web server and ARQ worker are **separate OS processes** — both connect to the same Redis and Postgres. The worker can be restarted independently without affecting the web server. After an update that brings migrations, migrate first and then restart both: the worker writes columns and tables of 0028 and 0031, and a worker still on older code fails the jobs a newer web server queues (they carry `account_id`).
 
 ---
 

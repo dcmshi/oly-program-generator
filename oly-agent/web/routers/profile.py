@@ -41,6 +41,7 @@ router = APIRouter(prefix="/profile")
 # Security section, which the template shows under `security_error` (BUG-47).
 _SECURITY_ERROR_MESSAGES = {
     "own_account": "Switch back to your own account to change login details.",
+    "own_account_data": "Switch back to your own account to download its data or delete it.",
 }
 
 

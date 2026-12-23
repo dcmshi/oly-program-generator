@@ -971,7 +971,8 @@ class IngestionPipeline:
     def _process_structured(self, section, source, source_id: int, stats: IngestStats) -> bool:
         """The book path's structured loaders for PROGRAM_TEMPLATE / TABLE /
         EXERCISE_DESCRIPTION sections. Returns False to send the section down
-        the prose path instead (a TABLE with no pre-parsed rows, I-M2)."""
+        the prose path instead (a TABLE with no pre-parsed rows, I-M2; an
+        article's exercise section)."""
         match section.content_type:
             case ContentType.PROGRAM_TEMPLATE:
                 program = self._parse_program_template(section, source, source_id)
@@ -987,6 +988,11 @@ class IngestionPipeline:
                 # rows through StructuredLoader.load_json.
                 return False
             case ContentType.EXERCISE_DESCRIPTION:
+                # A paper's "Isometric Mid-Thigh Pull" section says how a test was
+                # run. Loading it put a test in the catalogue the generator picks
+                # from and left its text out of the chunks (Suarez 2019, run 1313).
+                if source.doc_type == "article":
+                    return False
                 exercise = self._parse_exercise(section, source_id)
                 # _parse_exercise returns {} when no name was found, and
                 # load_exercise returns None on failure — count only real
@@ -1181,7 +1187,8 @@ class IngestionPipeline:
         standard weightlifting naming conventions.
         """
         # Try title first (set by section splitter for markdown / numbered headings)
-        name = re.sub(r"^The\s+", "", section.metadata.get("title", ""), flags=re.IGNORECASE).strip()
+        title = _HEADING_PREFIX_RE.sub("", section.metadata.get("title", ""))
+        name = re.sub(r"^The\s+", "", title, flags=re.IGNORECASE).strip()
 
         if not name:
             # Fall back: find the exercise name as a standalone line in content
@@ -1195,7 +1202,7 @@ class IngestionPipeline:
             name = match.group(0).strip() if match else ""
             name = re.sub(r"^The\s+", "", name, flags=re.IGNORECASE).strip()
 
-        if not name or _is_chapter_heading_name(name):
+        if not name or len(name) > _CATALOGUE_NAME_MAX_CHARS or _is_chapter_heading_name(name):
             return {}
 
         name_lower = name.lower()
@@ -1243,6 +1250,14 @@ _GENERIC_MOVEMENT_HEADINGS = frozenset({
     "pull", "squat", "press", "lift", "lifts", "the lifts",
     "row", "rows", "carry", "carries", "jump", "jumps", "jumping", "core", "abs", "accessories",
 })
+
+
+# Heading marks and a section number in front of a title ("### 2.5. Foo", "3. Foo").
+# A bare leading number stays: "2 Position Snatch" is a name.
+_HEADING_PREFIX_RE = re.compile(r"^\s*(?:#+\s*)?(?:\d+(?:\.\d+)*\.\s+|\d+(?:\.\d+)+\s+)?")
+
+# A longer "name" is a sentence or a paper's heading; the catalogue's longest is 33.
+_CATALOGUE_NAME_MAX_CHARS = 60
 
 
 _CHAPTER_HEADING_RE = re.compile(r"^(chapter|part|section|appendix|lesson|week|day)\b", re.I)

@@ -29,6 +29,7 @@ for _var in ("LLM_MODEL", "LIGHT_MODEL", "JUDGE_MODEL", "TEMPLATE_MODEL", "VISIO
              "LLM_BASE_URL", "OPENROUTER_PROVIDER_SORT", "FLEX_FALLBACK", "ALLOW_SIGNUP", "ADJUDICATOR_MODEL",
              "API_DOCS", "TRUSTED_PROXY_HEADER"):
     os.environ.pop(_var, None)
+os.environ["EVAL_RUNS_RECORD"] = "0"        # a harness main() under test must not write eval_runs rows (FEAT-37)
 
 
 def _on(name: str) -> bool:
@@ -99,6 +100,64 @@ def _signed_cookies_are_current():
             return {"session_version": 0, "is_admin": False}
         return await real(conn, account_id)
     with patch.object(auth, "load_account", load_account):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _no_monthly_budget_on_a_mock():
+    """Every paid submit looks its login's budget up (FEAT-40). On a mocked
+    connection there is none; a connection that can answer is asked."""
+    usage = sys.modules.get("web.queries.usage")
+    if usage is None:
+        yield
+        return
+    from unittest.mock import NonCallableMock, patch
+    real = usage.get_budget
+
+    async def get_budget(conn, account_id):
+        return None if isinstance(conn, NonCallableMock) else await real(conn, account_id)
+    with patch.object(usage, "get_budget", get_budget):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _no_saved_briefs_on_a_mocked_connection():
+    """The Generate and Coach pages list the account's saved briefs (FEAT-21): none
+    on a mocked connection, a connection that can answer gets the real query."""
+    coach = sys.modules.get("web.queries.coach")
+    if coach is None:
+        yield
+        return
+    from unittest.mock import NonCallableMock, patch
+    real = coach.list_presets
+
+    async def list_presets(conn, account_id):
+        return [] if isinstance(conn, NonCallableMock) else await real(conn, account_id)
+    with patch.object(coach, "list_presets", list_presets):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _no_max_history_on_a_mocked_connection():
+    """The dashboard, the maxes partial, /history and /competition read the max
+    history and the meet results (FEAT-12 / FEAT-13). On a mocked connection both
+    are empty; a connection that can answer is asked. The inner patch wins."""
+    if sys.modules.get("web.app") is None:
+        yield
+        return
+    from datetime import date
+    from unittest.mock import NonCallableMock, patch
+
+    from web.queries import competition, max_history
+
+    def on_a_mock(real, empty):
+        async def answer(conn, *args):
+            return empty() if isinstance(conn, NonCallableMock) else await real(conn, *args)
+        return answer
+    with patch.object(max_history, "load_sparklines", on_a_mock(max_history.load_sparklines, list)), \
+         patch.object(competition, "list_results", on_a_mock(competition.list_results, list)), \
+         patch.object(max_history, "load_timeline", on_a_mock(
+             max_history.load_timeline, lambda: max_history.build_timeline([], [], None, date(2026, 3, 1)))):
         yield
 
 

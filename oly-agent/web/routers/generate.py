@@ -7,8 +7,9 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, Response
 from web import jobs
 from web.async_db import async_fetch_all
-from web.auth import get_current_athlete_id, get_form_athlete_id
+from web.auth import get_account_id, get_current_athlete_id, get_form_athlete_id
 from web.coach_form import parse_coach_form, profile_defaults
+from web.coach_presets import preset_context
 from web.deps import get_db, limiter
 from web.formparse import text_fields
 from web.queries import profile as qprof
@@ -26,6 +27,8 @@ async def generate_page(
     request: Request,
     conn=Depends(get_db),
     athlete_id: int = Depends(get_current_athlete_id),
+    account_id: int = Depends(get_account_id),
+    preset_id: str = "",
 ):
     from web.app import templates
     programs = await qp.get_all_programs(conn, athlete_id)
@@ -50,6 +53,9 @@ async def generate_page(
         "coach_spw_range": SESSIONS_PER_WEEK_RANGE, "coach_note_max": COACH_NOTE_MAX_CHARS,
         "coach_cap_range": INTENSITY_CAP_RANGE,
         "exercise_names": exercise_names,
+        # FEAT-21: the saved briefs; a chosen one replaces the `coach` pre-fill above
+        **await preset_context(conn, account_id, preset_id, profile_defaults(athlete, goal),
+                               today_in_tz((athlete or {}).get("timezone"))),
     })
 
 
@@ -59,6 +65,7 @@ async def run_generation(
     request: Request,
     conn=Depends(get_db),
     athlete_id: int = Depends(get_form_athlete_id),
+    account_id: int = Depends(get_account_id),
 ):
     from web.app import templates
     raw_form = await request.form()
@@ -115,9 +122,12 @@ async def run_generation(
             return HTMLResponse('<div class="text-red-700 text-sm">A macrocycle sets each block\'s phase — '
                                 "leave the coach phase on auto.</div>", status_code=422)
     request_id = getattr(request.state, "request_id", "-")
+    if not dry_run:                      # FEAT-40; a dry run plans only and pays for nothing
+        await jobs.require_budget(conn, account_id)
     try:
         job_id = await jobs.submit_generation(athlete_id, dry_run=dry_run, request_id=request_id,
-                                              duration_weeks=duration_weeks, macrocycle=macrocycle, coach=coach)
+                                              duration_weeks=duration_weeks, macrocycle=macrocycle, coach=coach,
+                                              account_id=account_id)
     except jobs.GenerationInFlightError:
         logger.info(f"Generation rejected — already in flight for athlete {athlete_id}")
         return HTMLResponse(

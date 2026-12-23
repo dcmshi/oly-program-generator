@@ -297,6 +297,14 @@ def served_tier(usage) -> str | None:
     return tier if isinstance(tier, str) and tier else None
 
 
+def served_provider(response) -> str | None:
+    """The provider OpenRouter routed a call to (`"DeepInfra"`, …), or None on
+    the first-party API. The cheapest endpoint can be a broken one (MODEL-3)."""
+    extra = getattr(response, "model_extra", None)
+    value = extra.get("provider") if isinstance(extra, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
 def _count(obj, attr: str) -> int:
     value = getattr(obj, attr, 0)
     return value if isinstance(value, int) and not isinstance(value, bool) else 0

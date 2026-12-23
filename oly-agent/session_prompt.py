@@ -52,6 +52,7 @@ from shared.constants import (
 )
 from shared.excerpt import focused_excerpt
 from shared.exercise_mapping import is_accessory
+from shared.lift_ratios import evaluate_ratios
 from shared.prilepin import PRILEPIN_ZONES, get_prilepin_data
 from shared.volume_tables import medvedev_distribution_lines
 
@@ -397,32 +398,22 @@ def _maxes_section(display_maxes: dict[str, float], projected_lifts: list[str]) 
     return f"## {header}\n{lines}"
 
 
-# Standard weightlifting ratios inform which area is the structural limiter.
-_RATIO_TARGETS = [
-    ("snatch", "clean_and_jerk", 0.80, "Sn/C&J",   "77–83%"),
-    ("snatch", "back_squat",     0.63, "Sn/BS",     "60–67%"),
-    ("clean_and_jerk", "back_squat", 0.78, "C&J/BS", "75–82%"),
-]
+_RATIO_STATUS = {"low": "↓ low", "below": "↓ below range", "ok": "✓ in range",
+                 "above": "↑ above range", "high": "↑ high"}
 
 
-def _ratios_section(display_maxes: dict[str, float]) -> str:
-    """Computed from current/effective maxes; only shown when both lifts are recorded."""
-    ratio_lines = []
-    for lift_a, lift_b, target, label, target_range in _RATIO_TARGETS:
-        kg_a = display_maxes.get(lift_a)
-        kg_b = display_maxes.get(lift_b)
-        if kg_a and kg_b:
-            ratio = kg_a / kg_b
-            if ratio > target + 0.04:
-                status = "↑ above target"
-            elif ratio < target - 0.04:
-                status = "↓ below target — consider structural work"
-            else:
-                status = "✓ on target"
-            ratio_lines.append(f"  {label}: {ratio:.0%} (target {target_range}) {status}")
-    if not ratio_lines:
+def _ratios_section(display_maxes: dict[str, float], recorded: dict[str, float] | None = None) -> str:
+    """The sourced ratios of `shared.lift_ratios`, from the current/effective
+    maxes of the lifts in `recorded` (None: all of them). An estimated max is
+    itself a fixed ratio, so comparing it would always read as balanced."""
+    lines = []
+    for r in evaluate_ratios({k: v for k, v in display_maxes.items() if recorded is None or k in recorded}):
+        reading = f" — {r.message}" if r.verdict in ("low", "high") else ""
+        lines.append(f"  {r.ratio.label}: {r.value:.0%} (typical {r.ratio.low:.0%}–{r.ratio.high:.0%}) "
+                     f"{_RATIO_STATUS[r.verdict]}{reading}")
+    if not lines:
         return ""                                       # DOG-2n: no empty section
-    return "## Lift Ratios (structural balance indicators)\n" + "\n".join(ratio_lines)
+    return "## Lift Ratios (structural balance indicators)\n" + "\n".join(lines)
 
 
 def _previous_program_section(prev_prog: dict | None) -> str:
@@ -843,7 +834,7 @@ def build_session_prompt(
         _rules_section(prefs["warmups"]),
         _athlete_profile_section(athlete_context, plan.sessions_per_week),
         _maxes_section(display_maxes, _projected_lifts(athlete_context, effective_maxes)),
-        _ratios_section(display_maxes),
+        _ratios_section(display_maxes, athlete_context.recorded_maxes),
         _previous_program_section(athlete_context.previous_program),
         _recent_training_section(athlete_context.recent_logs),
         _available_exercises_section(retrieval_context.available_exercises),

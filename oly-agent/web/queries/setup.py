@@ -88,7 +88,8 @@ async def create_maxes(conn, athlete_id: int, name_weight_pairs: list[tuple[str,
                        today: date | None = None):
     """Bulk-insert current maxes for a new athlete, looking up exercise IDs by
     name. `today` is the athlete's local date (the setup form's timezone)."""
-    from web.async_db import async_execute, async_fetch_all
+    from web.async_db import async_fetch_all
+    from web.queries.program import _write_athlete_max
 
     if not name_weight_pairs:
         return
@@ -102,16 +103,7 @@ async def create_maxes(conn, athlete_id: int, name_weight_pairs: list[tuple[str,
         exercise_id = name_to_id.get(exercise_name)
         if not exercise_id:
             continue
-        await async_execute(
-            conn,
-            """
-            INSERT INTO athlete_maxes (athlete_id, exercise_id, weight_kg, max_type, date_achieved)
-            VALUES ($1, $2, $3, 'current', $4)
-            ON CONFLICT (athlete_id, exercise_id) WHERE max_type = 'current'
-            DO UPDATE SET weight_kg = EXCLUDED.weight_kg, date_achieved = EXCLUDED.date_achieved
-            """,
-            athlete_id, exercise_id, weight_kg, today,
-        )
+        await _write_athlete_max(conn, athlete_id, exercise_id, weight_kg, today)
 
 
 async def create_goal(

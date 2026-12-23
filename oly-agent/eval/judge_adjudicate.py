@@ -149,13 +149,13 @@ def main(argv=None) -> int:
             adjudicated[q] = checkpoint.get(key)
             continue
         cands: list[dict[str, Any]] = [{"id": int(c), "raw_content": text.get(int(c), "")} for c in chunks]
-        got = grade_candidates(client, args.adjudicator, query_text[q], cands, max_tokens=ADJUDICATOR_MAX_TOKENS)
-        adjudicated[q] = {str(k): int(v) for k, v in got.items()}
-        if got:
-            checkpoint.put(key, adjudicated[q])
-        else:                                              # every batch failed: --resume asks again
-            checkpoint.failed(key)
-        logger.info(f"{q:<42} adjudicated {len(got)}/{len(cands)}")
+        earlier = checkpoint.partial(key, {})              # BUG-81: already paid for
+        got = grade_candidates(client, args.adjudicator, query_text[q],
+                               [c for c in cands if str(c["id"]) not in earlier], max_tokens=ADJUDICATOR_MAX_TOKENS)
+        adjudicated[q] = {**earlier, **{str(k): int(v) for k, v in got.items()}}
+        save = checkpoint.put if len(adjudicated[q]) == len(cands) else checkpoint.failed
+        save(key, adjudicated[q])                          # failed: --resume asks for the rest
+        logger.info(f"{q:<42} adjudicated {len(adjudicated[q])}/{len(cands)}")
 
     # ── (c) score every judge against the adjudication ───────────────────
     report = {}

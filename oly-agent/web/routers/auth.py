@@ -30,6 +30,7 @@ _TIMING_DUMMY_HASH = "$2b$12$1JeNj58Nu7RtxWnuIE.dsex3E5nAbEHtNrx0beSp1iKbh4B4BDR
 _LOGIN_ERROR_MESSAGES = {
     "session_expired": "Your session expired — please sign in again.",
     "logged_out": "You have been signed out.",
+    "account_deleted": "Your account and its data have been deleted.",
     "signup_closed": "New accounts are closed on this server. Ask its owner for one.",
 }
 

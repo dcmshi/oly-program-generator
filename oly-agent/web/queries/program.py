@@ -417,6 +417,7 @@ async def delete_program(conn, program_id: int, athlete_id: int):
     Nulls out the back-references from training_logs and training_log_exercises
     first (those FKs have no ON DELETE CASCADE), then deletes the program row
     which cascades to program_sessions → session_exercises → generation_log.
+    Coach grades that compare the program are deleted with it.
     Training log entries themselves are preserved (just unlinked from the program).
     """
     from web.async_db import async_execute
@@ -516,13 +517,18 @@ async def _get_exercise_id(conn, exercise_name: str) -> int | None:
 
 
 async def _write_athlete_max(
-    conn, athlete_id: int, exercise_id: int, weight_kg: float, date_achieved, notes: str | None = None
+    conn, athlete_id: int, exercise_id: int, weight_kg: float, date_achieved, notes: str | None = None,
+    source: str = "manual",
 ):
-    """Upsert the 'current' max row for (athlete_id, exercise_id).
+    """Upsert the 'current' max row for (athlete_id, exercise_id) and append the
+    value to `athlete_max_history` (FEAT-13), on the caller's transaction. The
+    only writer of `athlete_maxes` in the web app; `source` is one of
+    `schema_enums.MAX_SOURCES`.
 
     When notes is None the existing notes value is preserved (COALESCE).
     """
     from web.async_db import async_execute
+    from web.queries.max_history import record_max_history
     await async_execute(
         conn,
         """
@@ -535,10 +541,11 @@ async def _write_athlete_max(
         """,
         athlete_id, exercise_id, weight_kg, date_achieved, notes,
     )
+    await record_max_history(conn, athlete_id, exercise_id, weight_kg, date_achieved, source)
 
 
 async def upsert_athlete_max(
-    conn, athlete_id: int, exercise_name: str, weight_kg: float, date_achieved
+    conn, athlete_id: int, exercise_name: str, weight_kg: float, date_achieved, source: str = "manual"
 ) -> tuple[bool, float | None]:
     """Insert or update the 'current' max for a given exercise name.
 
@@ -559,7 +566,7 @@ async def upsert_athlete_max(
     prev_kg = float(existing["weight_kg"]) if existing else None
     is_pr = prev_kg is None or weight_kg > prev_kg
 
-    await _write_athlete_max(conn, athlete_id, exercise_id, weight_kg, date_achieved)
+    await _write_athlete_max(conn, athlete_id, exercise_id, weight_kg, date_achieved, source=source)
     return is_pr, prev_kg
 
 

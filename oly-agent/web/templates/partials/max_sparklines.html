@@ -1,0 +1,21 @@
+{# FEAT-13 / UX-68: a line per main lift with two or more recorded maxes. Inline
+   SVG, so the dashboard loads no chart library. `sparklines` is
+   `max_history.build_sparklines`; `oob` is set by the max routes, as for
+   Goal Progress. #}
+<div id="max-sparklines"{% if oob %} hx-swap-oob="true"{% endif %}>
+{% if sparklines %}
+<div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4 print:hidden">
+  {% for s in sparklines %}
+  <a href="/history" class="bg-paper rounded-xl border border-line shadow-sm px-4 py-3 block hover:border-line-hover">
+    <span class="block text-xs text-ink-muted">{{ s.name }}</span>
+    <span class="block font-semibold">{{ s.last_kg | fmt_weight }}</span>
+    <svg width="{{ s.width }}" height="{{ s.height }}" viewBox="0 0 {{ s.width }} {{ s.height }}" class="block text-navy" aria-hidden="true">
+      <polyline points="{{ s.points }}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+      <circle cx="{{ s.end_x }}" cy="{{ s.end_y }}" r="2" fill="currentColor"/>
+    </svg>
+    <span class="block text-xs text-ink-muted">{{ s.delta | fmt_weight_delta }} since {{ s.since | fmt_date }}</span>
+  </a>
+  {% endfor %}
+</div>
+{% endif %}
+</div>

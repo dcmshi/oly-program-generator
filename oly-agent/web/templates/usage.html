@@ -1,0 +1,117 @@
+{% extends "base.html" %}
+{% block title %}Usage — Oly Agent{% endblock %}
+
+{% block content %}
+<h1 class="text-2xl font-bold mb-1">Usage</h1>
+<p class="text-ink-muted text-sm mb-6">What the AI calls you started cost{% if request.session.get("acting_athlete_id") %}, on your own account{% endif %}. Programs you generate for athletes you coach count here.</p>
+
+<section class="bg-paper border border-line rounded-xl p-4 sm:p-5 mb-6">
+  <div class="flex flex-wrap items-center justify-between gap-3 text-sm mb-1">
+    <h2 class="font-semibold text-ink">{{ since.strftime("%B %Y") }}</h2>
+    <span class="font-medium">{{ spent | fmt_usd }}{% if budget is not none %} of {{ budget | fmt_usd }}{% endif %}</span>
+  </div>
+  {% if budget is not none %}
+  <div class="w-full bg-paper-300 rounded-full h-2 overflow-hidden" role="progressbar" aria-label="Monthly budget used"
+       aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ pct }}" aria-valuetext="{{ spent | fmt_usd }} of {{ budget | fmt_usd }}">
+    <div class="{{ 'bg-red-600' if reached else 'bg-navy' }} h-2 rounded-full" style="width: {{ pct }}%"></div>
+  </div>
+  {% if reached %}
+  <p class="text-red-700 text-sm mt-2">The monthly budget is used up. New generations start again next month, or when an admin raises it.</p>
+  {% endif %}
+  {% else %}
+  <p class="text-ink-muted text-sm">No monthly budget is set.</p>
+  {% endif %}
+</section>
+
+<section class="mb-6">
+  <h2 class="font-semibold text-ink mb-1">By program, this month</h2>
+  {% if programs %}
+  <div class="overflow-x-auto">
+    <table class="w-full text-sm border-collapse">
+      <thead>
+        <tr class="text-left text-xs text-ink-muted border-b border-line">
+          <th scope="col" class="pb-2 pr-4 font-medium">Program</th>
+          <th scope="col" class="pb-2 pr-4 font-medium">Athlete</th>
+          <th scope="col" class="pb-2 pr-4 font-medium hidden sm:table-cell">Phase</th>
+          <th scope="col" class="pb-2 pr-4 font-medium hidden sm:table-cell">Last used</th>
+          <th scope="col" class="pb-2 font-medium">Cost</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-line-light">
+        {% for p in programs %}
+        <tr>
+          <td class="py-3 pr-4">
+            {% if p.program_id and p.athlete_id == viewing_id %}<a href="/program/{{ p.program_id }}" class="link font-medium">#{{ p.program_id }}</a>
+            {% elif p.program_id %}#{{ p.program_id }}
+            {% else %}<span class="text-ink-muted">No program kept</span>{% endif %}
+          </td>
+          <td class="py-3 pr-4">{{ p.athlete_name or "Deleted athlete" }}</td>
+          <td class="py-3 pr-4 hidden sm:table-cell">{{ p.phase | phase_label }}</td>
+          <td class="py-3 pr-4 hidden sm:table-cell text-ink-muted">{{ p.last_at | fmt_date }}</td>
+          <td class="py-3 tabular-nums">{{ p.usd | fmt_usd }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="text-ink-muted text-sm">Nothing spent this month.</p>
+  {% endif %}
+</section>
+
+{% if roles %}
+<section class="mb-6">
+  <h2 class="font-semibold text-ink mb-1">By task, this month</h2>
+  <div class="overflow-x-auto">
+    <table class="w-full text-sm border-collapse">
+      <thead>
+        <tr class="text-left text-xs text-ink-muted border-b border-line">
+          <th scope="col" class="pb-2 pr-4 font-medium">Task</th>
+          <th scope="col" class="pb-2 pr-4 font-medium">Calls</th>
+          <th scope="col" class="pb-2 pr-4 font-medium hidden sm:table-cell">Tokens in / out</th>
+          <th scope="col" class="pb-2 font-medium">Cost</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-line-light">
+        {% for r in roles %}
+        <tr>
+          <td class="py-3 pr-4">{{ role_labels.get(r.role, r.role) }}</td>
+          <td class="py-3 pr-4 tabular-nums">{{ "{:,}".format(r.calls) }}</td>
+          <td class="py-3 pr-4 hidden sm:table-cell tabular-nums text-ink-muted">{{ "{:,}".format(r.tokens_in) }} / {{ "{:,}".format(r.tokens_out) }}</td>
+          <td class="py-3 tabular-nums">{{ r.usd | fmt_usd }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+<section class="mb-6">
+  <h2 class="font-semibold text-ink mb-1">Last 12 months</h2>
+  <div class="overflow-x-auto">
+    <table class="w-full text-sm border-collapse">
+      <thead>
+        <tr class="text-left text-xs text-ink-muted border-b border-line">
+          <th scope="col" class="pb-2 pr-4 font-medium">Month</th>
+          <th scope="col" class="pb-2 pr-4 font-medium">Calls</th>
+          <th scope="col" class="pb-2 font-medium">Cost</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-line-light">
+        {% for m in months %}
+        <tr>
+          <td class="py-2 pr-4">{{ m.month.strftime("%b %Y") }}</td>
+          <td class="py-2 pr-4 tabular-nums">{{ "{:,}".format(m.calls) }}</td>
+          <td class="py-2 tabular-nums">{{ m.usd | fmt_usd }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{% if request.session.get("is_admin") %}
+<p class="text-sm"><a href="/admin/usage" class="link">All accounts and budgets</a></p>
+{% endif %}
+{% endblock %}

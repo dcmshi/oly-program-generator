@@ -1,6 +1,7 @@
 {# One logged entry. Rendered in a prescribed row, among the extras, and on its own
    after an edit: every caller supplies `tle` (with `fields`), `log_id` and
    `session_id`. Native <details>, so it also works swapped into an older tab. #}
+{% import "partials/logged_sets.html" as logged %}
 <div id="tle-{{ tle.id }}" tabindex="-1"{% if focus == 'tle-' ~ tle.id %} autofocus{% endif %}
      class="scroll-mb-40 bg-paper-100 rounded-lg px-3 py-2.5 text-sm">
   <div class="flex items-start gap-2">
@@ -9,7 +10,7 @@
       <a href="/history?exercise={{ tle.exercise_name | urlencode }}{% if session_id %}&amp;back=/log/{{ session_id }}{% endif %}"
          class="font-medium hover:underline hover:text-blue-600 transition-colors">{{ tle.exercise_name }}</a>
       <span class="text-ink-muted">{{ tle.reps_per_set | reps_list if tle.reps_per_set else tle.sets_completed ~ ' sets' }}</span>
-      <span class="text-ink-sec font-medium">{{ tle.weight_kg | fmt_weight if tle.weight_kg else 'no load' }}</span>
+      <span class="text-ink-sec font-medium">{{ 'top ' if tle.sets | map(attribute='weight_kg') | unique | list | length > 1 }}{{ tle.weight_kg | fmt_weight if tle.weight_kg else 'no load' }}</span>
       <span class="text-ink-muted">{{ tle.rpe | fmt_rpe if tle.rpe else 'RPE not logged' }}</span>
       {% if tle.make_rate is not none %}
       <span class="{% if tle.make_rate < 0.75 %}text-red-700{% else %}text-green-800{% endif %}">{{ tle.fields.makes }}/{{ tle.fields.attempts }} made</span>
@@ -22,6 +23,8 @@
             class="icon-btn shrink-0 text-ink-faint hover:text-red-500 hover:bg-red-50 rounded text-xs px-2.5 py-1.5 transition-colors"
             title="Remove" aria-label="Remove {{ tle.exercise_name }}">✕</button>
   </div>
+  {% if tle.sets %}<p class="mt-1 text-xs text-ink-sec">{{ logged.set_list(tle.sets) }}</p>{% endif %}
+  {% if tle.video_url %}<p class="mt-1">{{ logged.video_link(tle.video_url, tle.exercise_name) }}</p>{% endif %}
   {% if tle.technical_notes %}<p class="mt-1 text-xs text-ink-muted">{{ tle.technical_notes }}</p>{% endif %}
   <details class="mt-1">
     <summary class="cursor-pointer inline-block py-1 text-xs text-blue-700" aria-label="Edit {{ tle.exercise_name }}">Edit</summary>

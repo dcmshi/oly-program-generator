@@ -8,6 +8,7 @@ from web.auth import get_current_athlete_id
 from web.deps import get_db
 from web.queries import dashboard as q
 from web.queries import log_session as lq
+from web.queries import max_history as mh
 from web.queries import program as pq
 from web.training_days import session_calendar
 
@@ -45,6 +46,7 @@ async def dashboard(
     ctx: dict = {"request": request, "program": None, "sessions": [],
                  "adherence": {}, "warnings": [], "current_week": 1,
                  "maxes": maxes, "ratios": ratios, "goal_progress": goal_progress,
+                 "sparklines": await mh.load_sparklines(conn, athlete_id),
                  "draft": None, "next_session": None}
 
     if program and program["status"] == "draft":

@@ -36,8 +36,12 @@ from web.jobs import close_arq_pool, init_arq_pool
 from web.logging_config import configure_logging, request_id_var
 from web.queries.program import is_resumable
 from web.queries.share import exercise_why
+from web.routers import account as account_router
 from web.routers import admin as admin_router
+from web.routers import admin_eval as admin_eval_router
+from web.routers import admin_trace as admin_trace_router
 from web.routers import auth as auth_router
+from web.routers import calendar as calendar_router
 from web.routers import coach as coach_router
 from web.routers import competition as competition_router
 from web.routers import dashboard, generate, log_session, program
@@ -46,9 +50,12 @@ from web.routers import health as health_router
 from web.routers import history as history_router
 from web.routers import import_program as import_router
 from web.routers import labels as labels_router
+from web.routers import plan_compare as plan_compare_router
 from web.routers import profile as profile_router
+from web.routers import report as report_router
 from web.routers import session_edit as session_edit_router
 from web.routers import setup as setup_router
+from web.routers import usage as usage_router
 from web.units import fmt_plates, fmt_weight, fmt_weight_delta
 
 logger = logging.getLogger(__name__)
@@ -346,6 +353,11 @@ def _fmt_pct(v) -> str:
         return "—"
     return f"{float(v):g}%"
 
+def _fmt_usd(v) -> str:
+    """Money: "$12.40", and four decimals under a dollar ("$0.0312"), where a call's cost lives (FEAT-40)."""
+    v = float(v or 0)
+    return f"${v:,.4f}" if 0 < v < 1 else f"${v:,.2f}"
+
 def _fmt_date(v) -> str:
     """The UI's one date format, "5 Jan 2026", from a date, datetime or ISO string (UX-64)."""
     if not v:
@@ -411,6 +423,7 @@ templates.env.filters["plates"]           = fmt_plates         # UX-5: per-side 
 templates.env.filters["fmt_rpe"]          = _fmt_rpe
 templates.env.filters["fmt_pct"]          = _fmt_pct
 templates.env.filters["fmt_date"]         = _fmt_date
+templates.env.filters["fmt_usd"]          = _fmt_usd
 templates.env.filters["fmt_day"]          = _fmt_day
 templates.env.filters["phase_label"]      = _phase_label
 templates.env.filters["reps_list"]        = _reps_list
@@ -430,6 +443,7 @@ from web.options import (
     STRENGTH_LIMITER_OPTIONS,
     WEIGHT_CLASSES,
 )
+from web.set_log import MISS_TYPE_LABELS  # noqa: E402
 from web.training_days import WEEKDAYS
 
 _OPTION_LABELS = {value: label for label, value in (*FAULT_OPTIONS, *STRENGTH_LIMITER_OPTIONS)}
@@ -455,6 +469,7 @@ _template_globals["goal_options"]      = GOAL_OPTIONS
 _template_globals["weight_classes"]    = WEIGHT_CLASSES
 _template_globals["bounds"]            = FIELD_BOUNDS
 _template_globals["weekday_options"]   = WEEKDAYS
+_template_globals["miss_labels"]       = MISS_TYPE_LABELS   # FEAT-9: partials/logged_sets.html
 
 # ── Error pages ───────────────────────────────────────────────
 # HTMX requests get a small text fragment (a full page would be swapped into
@@ -510,6 +525,7 @@ app.include_router(setup_router.router)
 app.include_router(profile_router.router)
 app.include_router(dashboard.router)
 app.include_router(program.router)
+app.include_router(report_router.router)
 app.include_router(session_edit_router.router)
 app.include_router(import_router.router)
 app.include_router(labels_router.router)
@@ -517,7 +533,14 @@ app.include_router(competition_router.router)
 app.include_router(log_session.router)
 app.include_router(generate.router)
 app.include_router(export_router.router)
+app.include_router(account_router.router)
+app.include_router(calendar_router.router)
+app.include_router(plan_compare_router.router)
 app.include_router(history_router.router)
 app.include_router(health_router.router)
 app.include_router(admin_router.router)
+app.include_router(admin_trace_router.router)
+app.include_router(admin_eval_router.router)
 app.include_router(coach_router.router)
+app.include_router(usage_router.router)
+app.include_router(usage_router.admin_router)

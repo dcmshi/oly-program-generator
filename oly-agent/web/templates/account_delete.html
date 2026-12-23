@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block title %}Delete account — Oly Agent{% endblock %}
+
+{# FEAT-17. What goes and what stays comes from queries/account.deletion_summary,
+   the same answer the delete itself uses. #}
+{% macro count(n, word) %}{{ n }} {{ word }}{{ 's' if n != 1 }}{% endmacro %}
+
+{% block content %}
+<div class="max-w-2xl mx-auto space-y-6">
+  <div>
+    <a href="/profile" class="text-sm text-ink-faint hover:text-ink-700">← Profile</a>
+    <h1 class="text-2xl font-bold mt-1">Delete your account</h1>
+  </div>
+
+  {% if error %}
+  <div role="alert" class="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm text-red-700">{{ error }}</div>
+  {% endif %}
+
+  <div class="bg-paper rounded-xl border border-line shadow-sm p-6 space-y-4 text-sm">
+    <div>
+      <h2 class="font-semibold text-ink mb-1">What is deleted</h2>
+      <p>Your profile, goals and login, with {{ count(summary.programs, 'program') }},
+        {{ count(summary.logs, 'training log') }} and {{ count(summary.maxes, 'recorded max') if summary.maxes == 1 else summary.maxes ~ ' recorded maxes' }}.
+        This can't be undone.</p>
+    </div>
+
+    {% if summary.athletes %}
+    <div>
+      <h2 class="font-semibold text-red-700 mb-1">These athletes are deleted too</h2>
+      <p class="mb-2">You added them, they have no login and no other coach, so nobody could reach their data again.</p>
+      <ul class="space-y-1">
+        {% for a in summary.athletes %}
+        <li><span class="font-medium">{{ a.name }}</span>:
+          {{ count(a.programs, 'program') }}, {{ count(a.logs, 'training log') }}</li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endif %}
+
+    {% if summary.unlinked %}
+    <div>
+      <h2 class="font-semibold text-ink mb-1">These athletes stay</h2>
+      <p>You stop coaching them; their accounts and data are kept:
+        {{ summary.unlinked | map(attribute='name') | join(', ') }}.</p>
+    </div>
+    {% endif %}
+
+    {% if summary.coaches %}
+    <p>Your access link with {{ summary.coaches | map(attribute='name') | join(', ') }} is removed.</p>
+    {% endif %}
+
+    <p>Program grades, without their written notes, and records of what generating programs cost are kept without your name.</p>
+
+    <p><a href="/export/account.json" class="link">Download your data</a> first if you want to keep it.
+      {% if summary.athletes %}The download holds your own data only, not the athletes' above.{% endif %}</p>
+  </div>
+
+  {% if blocked %}
+  <div role="alert" class="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-sm text-amber-800">{{ blocked }}</div>
+  {% else %}
+  <form method="post" action="/account/delete" class="bg-paper rounded-xl border border-line shadow-sm p-6 space-y-4">
+    <input type="hidden" name="going" value="{{ going }}">
+    <div>
+      <label class="field-label" for="confirm_username">Type your username, <span class="font-semibold">{{ username }}</span>, to confirm</label>
+      <input type="text" name="confirm_username" id="confirm_username" required maxlength="100" autocomplete="off"
+             class="field w-full">
+    </div>
+    <div>
+      <label class="field-label" for="password">Password</label>
+      <input type="password" name="password" id="password" required maxlength="200" autocomplete="current-password"
+             class="field w-full">
+    </div>
+    <div class="flex justify-end">
+      <button type="submit" class="btn-danger">
+        Delete my account{% if summary.athletes %} and {{ count(summary.athletes | length, 'athlete') }}{% endif %}
+      </button>
+    </div>
+  </form>
+  {% endif %}
+</div>
+{% endblock %}

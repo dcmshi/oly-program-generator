@@ -6,6 +6,8 @@
 <h1 class="text-2xl font-bold mb-1">History</h1>
 <p class="text-sm text-ink-muted mb-6">Every exercise you have logged. Open one for its loads, RPE and make rate over time.</p>
 
+{% include "partials/max_timeline.html" %}
+
 {% if exercises %}
 <div class="bg-paper rounded-xl border border-line shadow-sm overflow-hidden">
   <table class="w-full text-sm">
@@ -22,7 +24,7 @@
       <tr class="hover:bg-paper-150">
         <td class="px-3 sm:px-4 py-2.5 font-medium">
           <a href="/history?exercise={{ e.exercise_name | urlencode }}&amp;back=/history" class="link">{{ e.exercise_name }}</a></td>
-        <td class="px-3 sm:px-4 py-2.5 text-right whitespace-nowrap">{{ e.best_kg | fmt_weight }}</td>
+        <td class="px-3 sm:px-4 py-2.5 text-right whitespace-nowrap">{{ (e.best_kg or none) | fmt_weight }}</td>
         <td class="px-3 sm:px-4 py-2.5 text-right text-ink-sec hidden sm:table-cell">{{ e.entries }}</td>
         <td class="px-3 sm:px-4 py-2.5 text-right text-ink-muted whitespace-nowrap">{{ e.last_date | fmt_date }}</td>
       </tr>

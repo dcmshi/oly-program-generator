@@ -1144,6 +1144,22 @@ def test_resume_generates_only_the_missing_sessions_and_explains_the_whole_progr
         assert any(ex.get("day_number") == 1 for ex in w2d2.kwargs["week_already_prescribed"])
 
 
+def test_resume_keeps_saved_flagged_sessions_in_the_review_banner():
+    """BUG-80: a replayed slot never joined `outcome.flagged`, so the finished
+    program no longer asked for the session saved before the stop to be checked."""
+    saved = {(1, 1): _saved(1, 1, 7), (1, 2): {**_saved(1, 2, 8), "flagged": True}}
+    for concurrency in (1, 4):
+        with ExitStack() as stack:
+            mocks = _full_mock_stack(stack, overrides={"plan": _program_plan()})
+            stack.enter_context(patch("orchestrator.load_resume",
+                                      return_value=_resume_record(_multi_week_plan(3, 2))))
+            stack.enter_context(patch("orchestrator.reopen_draft", return_value=(dict(saved), None, 0.03)))
+            assert run(1, _settings(), resume_program_id=55, week_concurrency=concurrency) == 55
+        rationale = next(c.args[2][0] for c in mocks["execute"].call_args_list if "SET rationale" in c.args[1])
+        assert rationale.startswith("# Review Before Activating"), concurrency
+        assert "1 session(s) ran out of retries" in rationale and "W1D2" in rationale
+
+
 def test_resume_refuses_another_athletes_or_a_non_draft_program():
     from program_resume import ResumeError, load_resume
     conn = MagicMock()
@@ -1480,6 +1496,9 @@ def test_reopen_draft_detaches_a_log_from_an_empty_session_and_deletes_it():
             return sessions
         if "FROM session_exercises" in sql:
             return exercises
+        if "DISTINCT ON" in sql:                             # program_audit.final_attempts_sql
+            return [{"week_number": 1, "day_number": 1, "outcome": "flagged"},
+                    {"week_number": 1, "day_number": 2, "outcome": "failed"}]
         if "generation_log" in sql:
             return [{"spent": 0.02}]
         raise AssertionError(sql)
@@ -1487,6 +1506,7 @@ def test_reopen_draft_detaches_a_log_from_an_empty_session_and_deletes_it():
     conn = MagicMock()
     with patch("program_resume.fetch_all", side_effect=_fetch_all), patch("program_resume.execute") as execute:
         saved, max_test, spent = reopen_draft(conn, 55)
+    assert saved[(1, 1)]["flagged"] is True                  # BUG-80: still to be reviewed after the resume
     assert list(saved) == [(1, 1)] and max_test is None and spent == 0.02
     sqls = [(c.args[1], c.args[2]) for c in execute.call_args_list]
     detach = next(i for i, (sql, _) in enumerate(sqls) if "UPDATE training_logs SET session_id = NULL" in sql)

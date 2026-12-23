@@ -23,6 +23,7 @@ from web.formparse import parse_int, text_fields
 from web.queries import log_session as q
 from web.queries.dashboard import get_athlete_timezone
 from web.queries.share import session_sources
+from web.set_log import MAX_SET_ROWS, LogEntryError, entered_sets, entered_video_url
 from web.units import display_unit_var
 
 from shared.timeutil import today_in_tz
@@ -97,9 +98,20 @@ async def _check_max(conn, athlete_id: int, log: dict, tle: dict | None) -> q.Ma
         return None
 
 
+def _check_entry(form: dict[str, str]) -> None:
+    """422 with the reason, before anything is written, for sets or a video link
+    that can't be stored as typed (FEAT-9 / FEAT-16). The form stays as it was."""
+    try:
+        entered_sets(form, form.get("exercise_name"))
+        entered_video_url(form)
+    except LogEntryError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
 def _makes_dropped(form: dict[str, str], tle: dict | None) -> bool:
-    """The form stated its makes, and they couldn't be stored (more makes than attempts)."""
-    return bool(form.get("makes")) and _stored_make_rate(tle) is None
+    """The form stated its makes, and they couldn't be stored (more makes than
+    attempts). Logged set by set, the "made __ of __" pair isn't read."""
+    return bool(form.get("makes")) and not form.get("by_set") and _stored_make_rate(tle) is None
 
 
 def _context(request: Request, session: dict | None, log: dict | None, logged: list[dict]) -> dict:
@@ -155,7 +167,7 @@ async def log_form(
     logger.info(f"Log form: session {session_id}, already_logged={existing_log is not None}")
     return templates.TemplateResponse(request, "log_session.html", {
         **_context(request, session, existing_log, logged_exercises), "today": str(today),
-        "sources": await _sources(conn, session)})
+        "max_set_rows": MAX_SET_ROWS, "sources": await _sources(conn, session)})
 
 
 @router.post("/session/{session_id}/exercise", response_class=HTMLResponse)
@@ -177,6 +189,8 @@ async def log_session_exercise(
     if se_id is not None and (ex is None or (shown_name and shown_name != ex["exercise_name"])):
         # swapped (FEAT-1) since the page was opened: the tap was for another lift
         raise HTTPException(status_code=409, detail="This exercise changed since you opened the page — reload it")
+    if not form.get("as_prescribed"):
+        _check_entry(form)
 
     log = await q.get_existing_log(conn, session_id)
     if not log:
@@ -258,6 +272,7 @@ async def submit_exercise_log(
     whose program was deleted (it has no session to post to)."""
     log = await _get_owned_log(conn, log_id, athlete_id)
     form = text_fields(await request.form())
+    _check_entry(form)
     tle_id = await q.create_exercise_log(conn, log_id, form)
     tle = await q.get_exercise_log_entry(conn, tle_id, log_id)
     logger.info(f"Exercise logged: log_id={log_id}, tle_id={tle_id}, {form.get('exercise_name', 'Exercise')}")
@@ -303,6 +318,7 @@ async def update_exercise_log(
 ):
     log = await _get_owned_log(conn, log_id, athlete_id)
     form = text_fields(await request.form())
+    _check_entry(form)
     await q.update_exercise_log(conn, tle_id, form, log_id)
     logger.info(f"Exercise updated: tle_id={tle_id}, log_id={log_id}")
 

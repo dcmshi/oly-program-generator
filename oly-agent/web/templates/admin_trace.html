@@ -1,0 +1,140 @@
+{% extends "base.html" %}
+{% import "partials/badges.html" as badges %}
+{% block title %}Trace of program #{{ program.id }} — Oly Agent{% endblock %}
+
+{% macro took(ms) -%}
+{% if ms is none %}—{% elif ms < 1000 %}{{ ms }} ms{% elif ms < 60000 %}{{ "%.1f" | format(ms / 1000) }} s{% else %}{{ ms // 60000 }} min {{ (ms % 60000) // 1000 }} s{% endif %}
+{%- endmacro %}
+
+{% macro pill(text, tone='plain') -%}
+<span class="text-xs px-2 py-0.5 rounded-full font-medium {% if tone == 'good' %}bg-green-100 text-green-800{% elif tone == 'bad' %}bg-red-100 text-red-700{% elif tone == 'warn' %}bg-yellow-100 text-yellow-800{% else %}bg-paper-200 text-ink-sec{% endif %}">{{ text }}</span>
+{%- endmacro %}
+
+{% macro status_pill(status) -%}
+{{ pill(status | replace('_', ' '), 'good' if status == 'success' else ('bad' if status == 'failed' else 'warn')) }}
+{%- endmacro %}
+
+{% block content %}
+<div class="mb-6">
+  <a href="/admin/jobs/{{ program.id }}" class="link text-sm">← Generation log</a>
+  <h1 class="text-2xl font-bold mt-1">Trace of program #{{ program.id }}</h1>
+  <div class="flex flex-wrap items-center gap-2 mt-2 text-sm text-ink-sec">
+    <span>{{ program.athlete_name }}</span>
+    {{ badges.phase_badge(program.phase) }}
+    {{ badges.status_badge(program.status) }}
+  </div>
+  <p class="text-sm text-ink-sec mt-2 tabular-nums">
+    Sessions ${{ "%.4f" | format(totals.sessions_usd) }}{% if totals.explain_usd is not none %} · rationale ${{ "%.4f" | format(totals.explain_usd) }}{% endif %}
+    · {{ "{:,}".format(totals.input_tokens) }} tokens in, {{ "{:,}".format(totals.cache_read_tokens) }} read from cache, {{ "{:,}".format(totals.output_tokens) }} out
+  </p>
+</div>
+
+<h2 class="text-lg font-semibold mb-3">Timeline</h2>
+{% for run in runs %}
+<section class="bg-paper border border-line rounded-xl p-4 mb-4 text-sm">
+  <h3 class="font-semibold mb-3">{{ run.kind | capitalize }} · {{ run.started | fmt_date }} {{ run.started.strftime('%H:%M') }} UTC · {{ took(run.duration_ms) }}</h3>
+  <ol class="space-y-1">
+    {% for row in run.rows %}
+    <li class="flex items-center gap-3">
+      <span class="w-28 shrink-0 truncate {% if row.kind == 'step' %}font-medium{% else %}pl-3 text-xs{% endif %}">
+        {%- if row.kind == 'step' %}{{ row.name | capitalize }}
+        {%- else %}<a class="link" href="#attempt-{{ row.attempt.id }}">W{{ row.attempt.week_number }}D{{ row.attempt.day_number }} #{{ row.attempt.attempt_number }}</a>{% endif -%}
+      </span>
+      <span class="flex-1 h-2 bg-paper-200 rounded-full overflow-hidden" aria-hidden="true">
+        <span class="block h-2 rounded-full {% if row.kind == 'step' %}{{ 'bg-amber-500' if row.failed else 'bg-navy' }}{% else %}{{ 'bg-green-600' if row.attempt.status == 'success' else 'bg-amber-500' }}{% endif %}"
+              style="margin-left: {{ row.left }}%; width: {{ row.width }}%; min-width: 2px"></span>
+      </span>
+      <span class="w-24 shrink-0 text-right text-xs text-ink-sec tabular-nums">{{ took(row.duration_ms) }}</span>
+    </li>
+    {% if row.kind == 'step' and row.failed %}
+    <li class="text-xs text-red-700">{{ row.name | capitalize }} failed</li>
+    {% endif %}
+    {% if row.kind == 'step' and row.name == 'repair' and row.detail.repaired %}
+    <li class="text-xs text-ink-sec">Repaired {{ row.detail.repaired | join(', ') }}</li>
+    {% endif %}
+    {% if row.kind == 'step' and row.name == 'explain' and row.detail.model %}
+    <li class="text-xs text-ink-sec">
+      {{ row.detail.model }}{% if row.detail.provider %} via {{ row.detail.provider }}{% endif %}
+      · {{ row.detail.calls }} call{{ 's' if row.detail.calls != 1 }}
+      · {{ "{:,}".format(row.detail.input_tokens) }} tokens in, {{ "{:,}".format(row.detail.output_tokens) }} out
+      · ${{ "%.4f" | format(row.detail.cost_usd) }}
+    </li>
+    {% endif %}
+    {% endfor %}
+  </ol>
+</section>
+{% else %}
+<p class="bg-paper-100 border border-line rounded-xl p-4 mb-4 text-sm text-ink-sec">
+  No step timings: this program was generated before they were recorded, or its run is still going or was killed.
+</p>
+{% endfor %}
+
+{% if program.audit %}
+<h2 class="text-lg font-semibold mt-6 mb-3">Audit</h2>
+<section class="bg-paper border border-line rounded-xl p-4 mb-4 text-sm">
+  {% set findings = program.audit.findings | default([]) %}
+  <p>{{ findings | selectattr('severity', 'equalto', 'error') | list | length }} errors,
+     {{ findings | selectattr('severity', 'equalto', 'warning') | list | length }} warnings</p>
+  {% if program.repair %}
+  <p class="text-ink-sec mt-1">
+    Repair asked for {{ program.repair.targets | join(', ') }}:
+    kept {{ program.repair.repaired | join(', ') or 'none' }}{% if program.repair.rejected %}, rejected {{ program.repair.rejected | join(', ') }}{% endif %}
+    (${{ "%.4f" | format(program.repair.cost_usd) }})
+  </p>
+  {% endif %}
+  {% if findings %}
+  <details class="mt-2">
+    <summary class="link cursor-pointer text-xs">Findings</summary>
+    <ul class="mt-2 space-y-1 text-xs">
+      {% for f in findings %}
+      <li>{{ pill(f.severity, 'bad' if f.severity == 'error' else ('warn' if f.severity == 'warning' else 'plain')) }}
+        {% if f.week %}W{{ f.week }}{% endif %}{% if f.day %}D{{ f.day }}{% endif %}
+        {% if f.exercise %}{{ f.exercise }}: {% endif %}{{ f.message }}</li>
+      {% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+</section>
+{% endif %}
+
+<h2 class="text-lg font-semibold mt-6 mb-3">Attempts</h2>
+{% for s in sessions %}
+<section class="bg-paper border border-line rounded-xl p-4 mb-4 text-sm">
+  <h3 class="font-semibold">Week {{ s.week }}, day {{ s.day }}
+    {% if s.outcome %}{{ pill(s.outcome, 'good' if s.outcome == 'success' else ('bad' if s.outcome == 'failed' else 'warn')) }}{% endif %}</h3>
+  {% for a in s.attempts %}
+  <article id="attempt-{{ a.id }}" class="border-t border-line-light mt-3 pt-3">
+    <div class="flex flex-wrap items-center gap-2">
+      <span class="font-medium">Attempt {{ a.attempt_number }}</span>
+      {{ status_pill(a.status) }}
+      {% if a.stage and a.stage != 'generate' %}{{ pill(a.stage) }}{% endif %}
+      {% if a.outcome %}{{ pill('final') }}{% endif %}
+      {% if a.kept %}{{ pill('kept', 'warn') }}{% endif %}
+      {% if a.superseded %}{{ pill('superseded') }}{% endif %}
+    </div>
+    <p class="text-xs text-ink-sec mt-1 tabular-nums">
+      {{ a.model }}{% if a.provider %} via {{ a.provider }}{% endif %}
+      · {{ took(a.duration_ms) }}
+      · {{ "{:,}".format(a.input_tokens or 0) }} tokens in{% if a.cache_read_tokens %} + {{ "{:,}".format(a.cache_read_tokens) }} from cache{% endif %}{% if a.cache_creation_tokens %} + {{ "{:,}".format(a.cache_creation_tokens) }} written to cache{% endif %}, {{ "{:,}".format(a.output_tokens or 0) }} out
+      · {% if a.estimated_cost_usd is none %}no cost recorded{% else %}${{ "%.4f" | format(a.estimated_cost_usd | float) }}{% endif %}
+    </p>
+    {% if a.error_message %}<p class="text-xs text-red-700 mt-1 break-words">{{ a.error_message }}</p>{% endif %}
+    {% for title, lines, tone in [('Validation errors', a.validation_errors, 'text-red-700'),
+                                  ('Warnings', a.validation_warnings, 'text-yellow-800'),
+                                  ('Dosing edits', a.dosing_edits, 'text-ink-sec')] if lines %}
+    <details class="mt-1 text-xs" {% if title == 'Validation errors' %}open{% endif %}>
+      <summary class="cursor-pointer {{ tone }}">{{ title }} ({{ lines | length }})</summary>
+      <ul class="list-disc pl-5 mt-1 text-ink-sec">{% for line in lines %}<li>{{ line }}</li>{% endfor %}</ul>
+    </details>
+    {% endfor %}
+    <div id="attempt-detail-{{ a.id }}" class="mt-2">
+      <button type="button" class="btn-secondary btn-sm" hx-get="/admin/trace/{{ program.id }}/attempt/{{ a.id }}"
+              hx-target="#attempt-detail-{{ a.id }}" hx-swap="innerHTML">Show prompt, sources and reply</button>
+    </div>
+  </article>
+  {% endfor %}
+</section>
+{% else %}
+<p class="bg-paper-100 border border-line rounded-xl p-4 text-sm text-ink-sec">No generation attempts are logged for this program.</p>
+{% endfor %}
+{% endblock %}

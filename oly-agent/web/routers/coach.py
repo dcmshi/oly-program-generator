@@ -10,6 +10,8 @@ username, or from the coach adding an athlete who has no login.
 
 Every route here acts on the logged-in account (`get_account_id`), never on
 the athlete being coached, so a coach can't grant or revoke on their behalf.
+Saving a brief (FEAT-21) also reads the athlete the Generate form was opened
+for: a brief is what differs from their profile. It is stored on the login.
 """
 import logging
 from typing import Annotated
@@ -22,14 +24,20 @@ from web.auth import (
     CoachAccessEnded,
     FormForAnotherAthlete,
     get_account_id,
+    get_form_athlete_id,
     stop_acting,
 )
+from web.coach_form import parse_coach_form, profile_defaults
+from web.coach_presets import PRESET_NAME_MAX, described, storable
 from web.deps import get_db, limiter
-from web.formparse import parse_float, parse_int
+from web.formparse import parse_float, parse_int, parse_text
 from web.options import FIELD_BOUNDS, SEX_OPTIONS, VALID_SEXES
 from web.queries import coach as q
+from web.queries import profile as qprof
+from web.roster import build_roster
 
 from shared.schema_enums import ATHLETE_LEVELS
+from shared.timeutil import today_in_tz
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/coach")
@@ -44,6 +52,8 @@ _MESSAGES = {
     "revoked": "Access removed.",
     "deleted": "Athlete deleted.",
     "unlinked": "Athlete removed from your list.",
+    "brief_renamed": "Brief renamed.",
+    "brief_deleted": "Brief deleted.",
 }
 _ERRORS = {
     "name_required": "Give the athlete a name.",
@@ -51,6 +61,9 @@ _ERRORS = {
     "not_linked": "You don't coach that athlete.",
     "no_account": "No account with that username.",
     "own_account": "That's your own account.",
+    "brief_name_required": "Give the brief a name.",
+    "brief_name_taken": "You already have a brief with that name.",
+    "brief_missing": "That saved brief no longer exists.",
     CoachAccessEnded.code: CoachAccessEnded.message,
     FormForAnotherAthlete.code: FormForAnotherAthlete.message,
 }
@@ -64,9 +77,14 @@ def _back(*, msg: str = "", error: str = "") -> RedirectResponse:
 @router.get("", response_class=HTMLResponse)
 async def coach_page(request: Request, conn=Depends(get_db), account_id: int = Depends(get_account_id)):
     from web.app import templates
+    athletes = await q.list_coached_athletes(conn, account_id)
+    if athletes:
+        athletes = build_roster(athletes, await q.get_roster_data(conn, [a["id"] for a in athletes]))
     return templates.TemplateResponse(request, "coach.html", {
         "request": request,
-        "athletes": await q.list_coached_athletes(conn, account_id),
+        "athletes": athletes,
+        "presets": [described(p) for p in await q.list_presets(conn, account_id)],
+        "preset_name_max": PRESET_NAME_MAX,
         "coaches": await q.list_coaches(conn, account_id),
         "acting_id": request.session.get(ACTING_ID_KEY),
         "levels": ATHLETE_LEVELS,
@@ -190,3 +208,76 @@ async def remove_athlete(
         stop_acting(request.session)
     logger.info(f"Coach {account_id} removed athlete {athlete_id}: {result}")
     return _back(msg=result)
+
+
+# ── Saved briefs (FEAT-21) ───────────────────────────────────────────────────
+
+@router.post("/presets", response_class=HTMLResponse)
+@limiter.limit("20/minute")
+async def save_preset(
+    request: Request,
+    conn=Depends(get_db),
+    account_id: int = Depends(get_account_id),
+    athlete_id: int = Depends(get_form_athlete_id),
+):
+    """The Generate form's constraints under a name; answers with the brief bar."""
+    from web.app import templates
+    form = await request.form()
+    name = parse_text(form.get("preset_name"), PRESET_NAME_MAX)
+    selected = parse_int(form.get("preset_id"))
+    athlete = await qprof.get_athlete(conn, athlete_id)
+    goal = await qprof.get_active_goal(conn, athlete_id)
+    constraints, errors = parse_coach_form(form, profile_defaults(athlete, goal),
+                                           today_in_tz((athlete or {}).get("timezone")))
+    kept = storable(constraints)
+    error = notice = None
+    if not name:
+        error = "Give the brief a name."
+    elif errors:
+        error = " ".join(errors)
+    elif not kept:
+        error = "Nothing to save: change a constraint or write a note first."
+    else:
+        saved = await q.save_preset(conn, account_id, name, kept, selected)
+        if saved is None:
+            error = f"You already have a brief called “{name}”. Choose it first to update it, or pick another name."
+        else:
+            notice = f"Saved “{name}”." + (" The injuries were left out." if kept != constraints else "")
+            selected = saved
+            logger.info(f"Account {account_id} saved coach brief {saved}")
+    return templates.TemplateResponse(request, "partials/coach_presets.html", {
+        "request": request, "presets": await q.list_presets(conn, account_id), "preset_id": selected,
+        "preset_name_max": PRESET_NAME_MAX, "preset_error": error, "preset_notice": notice})
+
+
+@router.post("/presets/rename", response_class=HTMLResponse)
+@limiter.limit("20/minute")
+async def rename_preset(
+    request: Request,
+    preset_id: Annotated[int, Form()],
+    name: Annotated[str, Form()] = "",
+    conn=Depends(get_db),
+    account_id: int = Depends(get_account_id),
+):
+    new_name = parse_text(name, PRESET_NAME_MAX)
+    if not new_name:
+        return _back(error="brief_name_required")
+    result = await q.rename_preset(conn, account_id, preset_id, new_name)
+    if result == "missing":
+        return _back(error="brief_missing")
+    if result == "taken":
+        return _back(error="brief_name_taken")
+    return _back(msg="brief_renamed")
+
+
+@router.post("/presets/delete", response_class=HTMLResponse)
+@limiter.limit("20/minute")
+async def delete_preset(
+    request: Request,
+    preset_id: Annotated[int, Form()],
+    conn=Depends(get_db),
+    account_id: int = Depends(get_account_id),
+):
+    await q.delete_preset(conn, account_id, preset_id)
+    logger.info(f"Account {account_id} deleted coach brief {preset_id}")
+    return _back(msg="brief_deleted")

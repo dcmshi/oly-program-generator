@@ -57,7 +57,8 @@ def test_the_continuation_counts_the_chain_and_takes_the_guard():
     assert _continue(redis, (True, 12), chain=1, progress=9) == "j2"
     [(args, kwargs)] = redis.enqueued
     assert args == ("run_generation", 1)
-    assert kwargs == {"request_id": "r1", "resume_program_id": 42, "chain": 2, "progress": 12}
+    assert kwargs == {"request_id": "r1", "resume_program_id": 42, "chain": 2, "progress": 12,
+                      "account_id": None}
     assert redis.store[GUARD] == "j2" and redis.ttl[GUARD] == jobs.INFLIGHT_TTL_SECONDS
 
 
@@ -103,10 +104,10 @@ def _submit(redis, **kw):
 
 def test_a_regenerate_carries_its_slot_and_the_owner_first():
     redis = FakeRedis()
-    assert _submit(redis, note="fewer pulls", request_id="r9") == "j2"
+    assert _submit(redis, note="fewer pulls", request_id="r9", account_id=7) == "j2"
     [(args, kwargs)] = redis.enqueued
     assert args == ("run_session_regeneration", 1, 5, 2, 3)        # args[0] is the ownership check
-    assert kwargs == {"note": "fewer pulls", "request_id": "r9"}
+    assert kwargs == {"note": "fewer pulls", "request_id": "r9", "account_id": 7}      # 7: whose budget (FEAT-40)
     assert redis.store[GUARD] == "j2" and redis.ttl[GUARD] == jobs.INFLIGHT_TTL_SECONDS
 
 

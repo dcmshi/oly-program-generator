@@ -30,6 +30,17 @@ def test_export_fills_every_criterion():
     assert entry["criteria"]["dosing"] == "a" and entry["criteria"]["progression"] == "tie"
 
 
+def test_export_keeps_every_grade_that_lost_its_programs():
+    """A deleted account's grades have no pair to be keyed by; two must not collide."""
+    from eval.export_coach_labels import labels_json
+    gone = {"program_a_id": None, "program_b_id": None, "coach_account_id": None, "criteria": {},
+            "compared": {"a": {"model": "m"}}}
+    out = labels_json([{**gone, "id": 4, "preferred": "a"}, {**gone, "id": 5, "preferred": "tie"},
+                       {**gone, "id": 6, "preferred": "b", "program_b_id": 9}])
+    assert {k: v["preferred"] for k, v in out.items()} == {"deleted-4": "a", "deleted-5": "tie", "deleted-6": "b"}
+    assert out["deleted-4"]["compared"] == {"a": {"model": "m"}}
+
+
 # ── web ──────────────────────────────────────────────────────────────────────
 
 def _client():

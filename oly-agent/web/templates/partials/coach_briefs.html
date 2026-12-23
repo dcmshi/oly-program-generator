@@ -1,0 +1,35 @@
+{# FEAT-21: the account's saved briefs on the Coach page: what each holds, rename, delete #}
+<div id="briefs" class="bg-paper rounded-xl border border-line shadow-sm p-6 space-y-4">
+  <div>
+    <h2 class="font-semibold text-ink">Saved briefs</h2>
+    <p class="text-xs text-ink-muted mt-1">Sets of coach constraints you can fill in on <a href="/generate" class="link">Generate</a>, for any athlete.</p>
+  </div>
+  <ul class="divide-y divide-line">
+    {% for p in presets %}
+    <li class="py-3 flex flex-wrap items-start justify-between gap-3">
+      <div class="min-w-0 text-sm">
+        <p class="font-medium text-ink">{{ p.name }}</p>
+        <p class="text-xs text-ink-muted">
+          {% for key, value in p.constraints.items() if key != 'note' %}{{ key | replace('_', ' ') | capitalize }}:
+          {% if key == 'intensity_cap' %}{{ value }}%{% elif key == 'competition_date' %}{{ value | fmt_date }}{% elif value is string or value is number %}{{ value | option_label }}{% else %}{{ (value | map('option_label') | join(', ')) or 'none' }}{% endif %}{% if not loop.last %} · {% endif %}{% endfor %}
+        </p>
+        {% if p.constraints.note %}<p class="text-xs text-ink-muted">Note: {{ p.constraints.note }}</p>{% endif %}
+        {% if p.error %}<p class="text-xs font-medium text-amber-800">Can't be used any more: {{ p.error }}</p>{% endif %}
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <form method="post" action="/coach/presets/rename" class="flex items-center gap-2">
+          <input type="hidden" name="preset_id" value="{{ p.id }}">
+          <input type="text" name="name" value="{{ p.name }}" required maxlength="{{ preset_name_max }}" autocomplete="off"
+                 aria-label="New name for {{ p.name }}" class="field">
+          <button type="submit" class="btn-secondary btn-sm">Rename</button>
+        </form>
+        <form method="post" action="/coach/presets/delete" onsubmit="return confirm(this.dataset.confirm)"
+              data-confirm="Delete the brief {{ p.name }}? Programs made with it are not affected.">
+          <input type="hidden" name="preset_id" value="{{ p.id }}">
+          <button type="submit" class="btn-danger btn-sm">Delete</button>
+        </form>
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+</div>

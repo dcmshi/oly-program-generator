@@ -103,6 +103,29 @@ def test_a_table_is_one_block_the_chunker_recognises():
     assert block in paragraphs and SemanticChunker._is_table(block)
 
 
+def test_floats_group_tables_follow_the_body_once():
+    """Hornsby 2017 / Stavropoulos 2025 keep every table in <floats-group>, which
+    was never read; other articles carry a body copy as well."""
+    def table(tid, label, cell):
+        return (f'<table-wrap id="{tid}"><label>{label}</label><caption><p>Loads.</p></caption><table>'
+                f"<tr><th>Wk</th><th>Load</th></tr><tr><td>1</td><td>{cell}</td></tr></table></table-wrap>")
+
+    def article(in_body, floats):
+        return (f'<article><body><sec><title>Methods</title><p>See <xref ref-type="table" rid="t1">Table 1</xref>.</p>{in_body}'
+                f"</sec></body><back><ref-list><ref><p>Ref.</p></ref></ref-list></back><floats-group>{floats}</floats-group></article>")
+
+    fig = '<fig id="f1"><label>Figure 1</label><caption><p>Weekly volume.</p></caption><graphic href="g.jpg"/></fig>'
+    text = jats_to_text(article("", fig + table("t1", "Table 1", "80%") + table("t2", "Table 2", "85%")))
+    assert text.endswith("## Tables and Figures\n\nWeekly volume.\n\nTable 1 Loads.\nWk\tLoad\n1\t80%\n\n"
+                         "Table 2 Loads.\nWk\tLoad\n1\t85%\n")
+    assert "Ref." not in text
+
+    # a table the body already has — same id, or the same label under another id — is not repeated
+    text = jats_to_text(article(table("t1", "Table 1", "80%") + table("t2-body", "Table 2", "85%"),
+                                table("t1", "Table 1", "80%") + table("t2", "Table 2.", "85%")))
+    assert text.count("Table 1 Loads.") == 1 and text.count("Loads.") == 2 and "Tables and Figures" not in text
+
+
 def test_formula_text_is_kept():
     """inline-formula / disp-formula were dropped whole: "Load was of 1RM."."""
     xml = """<article xmlns:mml="http://www.w3.org/1998/Math/MathML"><body><sec><title>Methods</title>

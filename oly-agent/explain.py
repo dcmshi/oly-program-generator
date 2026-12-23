@@ -29,6 +29,7 @@ from shared.llm import (
     message_text,
     response_cost,
     sampling_kwargs,
+    served_provider,
     thinking_kwargs,
 )
 
@@ -43,6 +44,7 @@ def explain(
     settings: Settings,
     audit: dict | None = None,
     deadline: float | None = None,
+    trace: dict | None = None,
 ) -> tuple[str, int, int, float]:
     """Generate a plain-language rationale for the program.
 
@@ -57,6 +59,8 @@ def explain(
             request timeout of it, the call is sent once with the time left as
             its timeout (BUG-7); past it, no call is made and the failure note
             is returned (a stopped-run marker, so the draft stays resumable).
+        trace: this step's run_trace entry, or None; gets the model, provider,
+            tokens, cost and number of calls, and `failed` when none succeeded.
 
     Returns:
         (rationale_text, input_tokens, output_tokens, cost_usd) — the cost
@@ -81,6 +85,10 @@ def explain(
         spent["in"] += usage.input_tokens
         spent["out"] += usage.output_tokens
         spent["cost"] += response_cost(response, settings.explanation_model)[0]
+        if trace is not None:
+            trace.update(model=settings.explanation_model, provider=served_provider(response),
+                         calls=trace.get("calls", 0) + 1, input_tokens=spent["in"], output_tokens=spent["out"],
+                         cost_usd=round(spent["cost"], 6))
 
     try:
         max_tokens = settings.explanation_max_tokens
@@ -119,6 +127,8 @@ def explain(
         return rationale, spent["in"], spent["out"], spent["cost"]
     except (Exception, LLMRunStop) as e:   # a declined standard-tier fallback keeps the program
         logger.error(f"Explain step failed after retries: {e}")
+        if trace is not None:
+            trace["failed"] = True
         return f"{RATIONALE_FAILED}: {e}]", spent["in"], spent["out"], spent["cost"]
 
 

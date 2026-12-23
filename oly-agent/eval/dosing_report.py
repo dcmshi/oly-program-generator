@@ -29,6 +29,7 @@ import re
 import statistics
 import sys
 
+from eval import runs
 from eval.model_baseline import summarize_log_rows
 from program_audit import load_final_attempts
 from volume import counts_for_volume
@@ -161,16 +162,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="What DOSE-1 dosing did to generated programs")
     parser.add_argument("program_ids", type=int, nargs="+")
     args = parser.parse_args(argv)
+    started, reports = runs.now(), []
     conn = get_connection(Settings().database_url)
     try:
         for pid in args.program_ids:
             rep = program_report(conn, pid)
+            reports.append(rep)
             print(f"\n## Program {pid}")
             for k, v in rep.items():
                 if k != "program_id":
                     print(f"  {k}: {v}")
     finally:
         conn.close()
+    runs.record_run(runs.DOSING_REPORT, {"programs": args.program_ids}, {"programs": reports}, started_at=started)
     return 0
 
 

@@ -12,8 +12,9 @@ goes through `shared.llm.create_message_with_retries` / `run_message_batch`
 calls, tokens and USD. The USD is OpenRouter's bill when the response carries
 one, else `estimate_cost` at the table rate (`estimated_calls` counts those).
 An embedding model missing from `EMBEDDING_PRICING_PER_MTOK` is counted in
-`unpriced_calls` at $0. With no ledger open, nothing is recorded, so the web
-worker and the tests pay no cost for it. Ledgers nest: a call is added to
+`unpriced_calls` at $0. With no ledger open, nothing is recorded. The web
+worker opens one per paid job and stores its rows in `llm_spend`
+(`oly-agent/web/spend_store.py`, FEAT-40). Ledgers nest: a call is added to
 every open one.
 
 Recording is thread-safe (OCR and contextualize run calls on worker threads)

@@ -81,15 +81,26 @@ class FakeConn:
             return 10
         assert "INSERT INTO training_log_exercises" in sql, sql
         cols = ("log_id", "session_exercise_id", "exercise_name", "sets_completed", "reps_per_set", "weight_kg", "rpe",
-                "make_rate", "technical_notes", "prescribed_weight_kg", "weight_deviation_kg", "rpe_deviation")
-        self.entries.append({"id": 50 + len(self.entries), **dict(zip(cols, args, strict=True))})
+                "make_rate", "technical_notes", "prescribed_weight_kg", "weight_deviation_kg", "rpe_deviation",
+                "video_url")
+        self.entries.append({"id": 50 + len(self.entries), "sets": None, **dict(zip(cols, args, strict=True))})
         return self.entries[-1]["id"]
 
+    def _entry(self, tle_id):
+        return next(e for e in self.entries if e["id"] == tle_id)
+
     async def execute(self, sql, *args):
-        if "UPDATE training_log_exercises" in sql:
-            entry = next(e for e in self.entries if e["id"] == args[8])
-            entry.update(zip(("sets_completed", "reps_per_set", "weight_kg", "rpe", "make_rate", "technical_notes",
-                              "weight_deviation_kg", "rpe_deviation"), args, strict=False))
+        if "INSERT INTO training_log_sets" in sql:
+            tle_id, numbers, *columns = args
+            assert numbers == list(range(1, len(numbers) + 1))
+            self._entry(tle_id)["sets"] = [dict(zip(("weight_kg", "reps", "makes", "miss_type"), row, strict=True))
+                                           for row in zip(*columns, strict=True)]
+        elif "DELETE FROM training_log_sets" in sql:
+            self._entry(args[0])["sets"] = None
+        elif "UPDATE training_log_exercises" in sql:
+            self._entry(args[9]).update(zip(
+                ("sets_completed", "reps_per_set", "weight_kg", "rpe", "make_rate", "technical_notes",
+                 "weight_deviation_kg", "rpe_deviation", "video_url"), args, strict=False))
         elif "UPDATE training_logs" in sql:
             self.log.update(zip(("log_date", "overall_rpe", "session_duration_minutes", "bodyweight_kg",
                                  "sleep_quality", "stress_level", "athlete_notes"), args, strict=False))
@@ -115,7 +126,8 @@ def page():
             {"athlete_id": 1, "athlete_name": "T", "unit": unit, "bar_kg": 20}))
         return client, conn
 
-    async def write_max(conn, athlete_id, exercise_id, weight_kg, achieved, notes=None):
+    async def write_max(conn, athlete_id, exercise_id, weight_kg, achieved, notes=None, source="manual"):
+        assert source == "max_test"
         conn.maxes_written.append((weight_kg, achieved))
 
     with patch("web.routers.log_session.get_athlete_timezone", return_value="UTC"), \
@@ -426,6 +438,155 @@ def test_a_complex_shows_its_scheme_once(page):
     assert "4×(1+2)" in text and "complex 1+2" not in text
     client.post(URL, data={"session_exercise_id": "1", "as_prescribed": "1"})
     assert conn.entries[0]["reps_per_set"] == [3, 3, 3, 3]
+
+
+# ── FEAT-9: set by set ───────────────────────────────────────────────────────
+
+def _sets(*rows, **over):
+    """Form fields for (weight, reps, result[, made[, miss]]) rows, over the
+    whole-entry fields the page sends along."""
+    form = {"by_set": "1", "sets_completed": "4", "reps_per_set": "2,2,2,2", "weight_kg": "100", "makes": "", **over}
+    for n, row in enumerate(rows, 1):
+        form.update({f"set_{n}_{k}": v for k, v in zip(("weight", "reps", "result", "made", "miss"), row, strict=False)})
+    return form
+
+
+def _entry_numbers(entry):
+    return entry["sets_completed"], entry["reps_per_set"], entry["weight_kg"], entry["make_rate"]
+
+
+def test_the_row_offers_its_prescribed_sets_unticked(page):
+    client, _ = page([_exercise(1, "Snatch"), _exercise(2, "Back Squat", intensity_reference="back_squat")], unit="lb")
+    html = client.get("/log/1").text
+    assert html.count("data-set-row=") == 8 and not re.search(r'name="by_set"[^>]*checked', html)
+    assert re.search(r'id="ex-1-set_4_weight"[^>]*value="220"', html) and "Lost behind" in html
+    squat = html[html.index('id="ex-2"'):html.index('id="extra-exercises"')]
+    assert 'set_1_result"' in squat and "How?" not in squat                # a missed squat has no kind to pick
+    assert 'name="by_set"' not in html[html.index('id="extra-exercises"'):html.index('id="finish-session"')]
+    _check_label_targets(html, "/log/1")
+
+
+def test_logging_set_by_set_derives_the_row(page):
+    client, conn = page([_exercise(1, "Snatch")])
+    r = client.post(URL, data={"session_exercise_id": "1", "exercise_name": "Snatch", **_sets(
+        ("90", "2", "made"), ("100", "2", ""), ("105", "2", "missed", "", "forward"), ("110", "1", "missed", "", "behind"),
+        ("110", "1", "skipped"))})
+    entry = conn.entries[0]
+    assert _entry_numbers(entry) == (4, [2, 2, 2, 1], 105, pytest.approx(5 / 7))      # 105: one of its two was made
+    assert entry["weight_deviation_kg"] == 5
+    assert [(s["makes"], s["miss_type"]) for s in entry["sets"]] == [
+        (2, None), (None, None), (1, "forward"), (0, "behind")]
+    text = _words(r.text)
+    assert "top 105 kg" in text and "5/7 made" in text
+    assert "105 kg × 2 1/2 made (lost forward)" in text and "110 kg × 1 missed (lost behind)" in text
+    assert re.search(r'name="by_set"[^>]*checked', r.text)                 # Edit opens on the sets
+
+
+def test_a_tap_and_a_whole_entry_write_no_sets(page):
+    client, conn = page([_exercise(1, "Snatch"), _exercise(2, "Clean")])
+    client.post(URL, data={"session_exercise_id": "1", "as_prescribed": "1"})
+    form = _sets(("50", "1", "missed"))
+    del form["by_set"]                                                     # the rows are sent, the box is not ticked
+    client.post(URL, data={"session_exercise_id": "2", **form})
+    assert [e["sets"] for e in conn.entries] == [None, None]
+    assert _entry_numbers(conn.entries[1]) == (4, [2, 2, 2, 2], 100, None)
+
+
+def test_unmarked_sets_record_no_make_rate(page):
+    client, conn = page([_exercise(1, "Snatch")])
+    r = client.post(URL, data={"session_exercise_id": "1", **_sets(("100", "2", ""), ("95", "2", ""), makes="9")})
+    assert _entry_numbers(conn.entries[0]) == (2, [2, 2], 100, None)
+    assert "make rate wasn't saved" not in r.text                          # the hidden pair isn't read
+
+
+def test_editing_the_sets_derives_again_and_unticking_drops_them(page):
+    client, conn = page([_exercise(1, "Snatch")])
+    client.post(URL, data={"session_exercise_id": "1", **_sets(("100", "1", "made"), ("105", "1", "missed"))})
+    client.post("/log/10/exercise/50", data=_sets(("100", "1", "made"), ("105", "1", "made"), ("107", "1", "missed")))
+    assert _entry_numbers(conn.entries[0]) == (3, [1, 1, 1], 105, pytest.approx(2 / 3))
+    whole = {"sets_completed": "3", "reps_per_set": "1,1,1", "weight_kg": "105", "makes": "2", "attempts": "3"}
+    client.post("/log/10/exercise/50", data=whole)
+    assert conn.entries[0]["sets"] is None and conn.entries[0]["make_rate"] == pytest.approx(2 / 3)
+
+
+def test_sets_in_pounds_keep_their_kilos(page):
+    client, conn = page([_exercise(1, "Snatch")], unit="lb")
+    client.post(URL, data={"session_exercise_id": "1", **_sets(("220", "2", "made"), ("225", "1", "made"), unit="lb")})
+    assert [s["weight_kg"] for s in conn.entries[0]["sets"]] == [100, 102.1]
+    client.post("/log/10/exercise/50", data=_sets(("220", "2", "made"), ("225", "1", "made"), unit="lb"))
+    assert [s["weight_kg"] for s in conn.entries[0]["sets"]] == [100, 102.1] and conn.entries[0]["weight_kg"] == 102.1
+
+
+@pytest.mark.parametrize("rows, said", [
+    ([("100", "", "made")], "Set 1: enter its reps"), ([("1e9", "1", "")], "Set 1: that weight"),
+    ([("100", "2", "made"), ("100", "2", "missed", "2")], "Set 2: a missed set"),
+    ([("100", "1", "skipped"), ("", "", "")], "at least one set")])
+def test_sets_that_cannot_be_stored_are_refused_before_anything_is_written(page, rows, said):
+    client, conn = page([_exercise(1, "Snatch")])
+    r = client.post(URL, data={"session_exercise_id": "1", **_sets(*rows)}, headers={"HX-Request": "true"})
+    assert r.status_code == 422 and said in r.text and conn.log is None and not conn.entries
+
+
+def test_another_logs_entry_keeps_its_sets(page):
+    """update_exercise_log deletes sets by entry id, so it has to stop at an
+    entry that isn't in the log it was given."""
+    client, conn = page([_exercise(1, "Snatch")])
+    client.post(URL, data={"session_exercise_id": "1", **_sets(("100", "1", "made"))})
+    conn.log["id"] = 11                                                    # entry 50 belongs to log 10
+    found = conn.fetchrow
+
+    async def scoped(sql, *args):
+        return None if "FROM training_log_exercises" in sql and args[1] != 10 else await found(sql, *args)
+    conn.fetchrow = scoped
+    assert client.post("/log/11/exercise/50", data=_sets(("50", "1", "missed"))).status_code == 404
+    assert conn.entries[0]["sets"][0]["weight_kg"] == 100
+
+
+# ── FEAT-9: max attempts, attempt by attempt ─────────────────────────────────
+
+def test_max_attempts_start_unloaded(page):
+    client, _ = page(_max_day())
+    html = client.get("/log/1").text
+    assert html.count("data-set-row=") == 6 and 'name="needs_load"' in html
+    assert re.search(r'id="ex-1-set_1_weight"[^>]*value=""', html) and re.search(r'id="ex-1-set_1_reps"[^>]*value="1"', html)
+
+
+@pytest.mark.parametrize("attempts, weight, promoted", [
+    ([("100", "1", "made"), ("104", "1", "made"), ("108", "1", "missed", "", "forward"), ("", "1", "")], 104, [(104, TODAY)]),
+    ([("104", "1", "missed"), ("104", "1", "missed")], 104, []),            # nothing made, nothing promoted
+    ([("98", "1", "made"), ("104", "1", "missed")], 98, []),                # the made one is no PR
+    ([("100", "1", "made"), ("220", "1", "made")], 220, []),                # BUG-49 holds
+])
+def test_only_the_top_made_attempt_is_promoted(page, attempts, weight, promoted):
+    client, conn = page(_max_day(), current_max=Decimal("100.0"))
+    client.post(URL, data={"session_exercise_id": "1", "needs_load": "1", **_sets(*attempts)})
+    assert conn.entries[0]["weight_kg"] == weight and conn.maxes_written == promoted
+
+
+# ── FEAT-16: a video link ────────────────────────────────────────────────────
+
+def test_a_video_link_is_stored_and_shown_as_a_plain_link(page):
+    client, conn = page([_exercise(1, "Snatch")])
+    url = "https://example.com/v?a=1&b=2"
+    base = {"sets_completed": "4", "reps_per_set": "2,2,2,2", "weight_kg": "100"}
+    r = client.post(URL, data={"session_exercise_id": "1", **base, "video_url": f" {url} "})
+    assert conn.entries[0]["video_url"] == url
+    link = re.search(r'<a href="https://example.com[^>]*>', r.text)
+    assert link and 'rel="noopener noreferrer"' in link[0] and "a=1&amp;b=2" in link[0]
+    client.post("/log/10/exercise/50", data=base)                          # an older tab doesn't know the field
+    assert conn.entries[0]["video_url"] == url
+    client.post("/log/10/exercise/50", data={**base, "video_url": ""})
+    assert conn.entries[0]["video_url"] is None
+
+
+@pytest.mark.parametrize("url", [
+    "javascript:alert(1)", "data:text/html,x", "//example.com/v", "example.com/v", "https://", "https://a b.com/",
+    "https://youtube.com@evil.example/", "https://evil.example\\@youtube.com/", "https://[bad/", "https://e.com/" + "x" * 500])
+def test_a_link_that_is_no_web_address_is_refused(page, url):
+    client, conn = page([_exercise(1, "Snatch")])
+    r = client.post(URL, data={"session_exercise_id": "1", "sets_completed": "1", "video_url": url},
+                    headers={"HX-Request": "true"})
+    assert r.status_code == 422 and "video link" in r.text and not conn.entries
 
 
 # ── the CSP and the swap contract ────────────────────────────────────────────

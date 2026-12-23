@@ -210,7 +210,8 @@ def test_golden_pool_adds_the_penalised_ranking_for_session_shaped_queries():
     loader.similarity_search.return_value = []
     candidate_pool(loader, {"query": "s", "athlete_populations": ["masters"]})
     legs = [c.kwargs for c in loader.similarity_search.call_args_list]
-    assert len(legs) == 3 and legs[2]["athlete_populations"] == ["masters"] and legs[2]["hybrid"] is False
+    # first, so the pool's head is the ranking production returns
+    assert len(legs) == 3 and legs[0]["athlete_populations"] == ["masters"] and legs[0]["hybrid"] is False
     loader.reset_mock()
     candidate_pool(loader, {"query": "f"})
     assert loader.similarity_search.call_count == 2

@@ -224,7 +224,7 @@ SOURCE_FILES: dict[tuple[str, str | None], str] = {
     ("Phase-Specific Changes in Rate of Force Development and Muscle Morphology Throughout a Block "
      "Periodized Training Cycle in Weightlifters", None): "Suarez 2019 - ",
     ("How Do Master Weightlifters Train? A Transnational Study of Weightlifting Training Practices and "
-     "Concurrent Training", None): "Huebner 2022 - ",
+     "Concurrent Training", None): "Huebner 2022 - How do",     # a second Huebner 2022 paper is on disk (BUG-82)
     ("Weightlifting Overhead Pressing Derivatives: A Review of the Literature", None): "Soriano 2019 - ",
     ("Effects of Priming with Light vs. Heavy Loads on Weightlifting Performance", None): "Stavropoulos 2025 - ",
     ("Performance Development From Youth to Senior and Age of Peak Performance in Olympic Weightlifting", None):

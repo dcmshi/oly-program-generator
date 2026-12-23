@@ -10,7 +10,9 @@ style headings (`#`, `##`, …) with `\\n\\n` between paragraphs — what the
 classifier and chunker expect — renders each table as one block (caption line,
 then one tab-separated line per row, so the chunker sees a table and numbers
 stay attached to their row), keeps the text of formulas, and drops the
-reference list, author notes and figures (their captions are kept).
+reference list, author notes and figures (their captions are kept). Tables and
+figure captions kept in an article-level <floats-group> follow the body under
+"## Tables and Figures".
 
     python -m extractors.jats_extractor PMC8582352 "sources/research/Travis 2021 - taper.txt"
 """
@@ -194,6 +196,36 @@ def _walk(el: ET.Element, depth: int, out: list[str]) -> None:
             _walk(child, depth, out)
 
 
+def _float_keys(block: ET.Element) -> set[tuple[str, str]]:
+    """What identifies a table / figure within an article: its id and its label."""
+    label = block.find("label")
+    keys = {("id", block.get("id") or ""), ("label", _text(label).rstrip(".:").lower() if label is not None else "")}
+    return {k for k in keys if k[1]}
+
+
+def _floats(root: ET.Element, body: ET.Element | None, out: list[str]) -> None:
+    """Append the tables and figure captions of the article-level
+    <floats-group>, in document order, under their own heading. Some publishers'
+    files keep every table there and only cross-reference it from the body, so
+    walking the body alone lost them all (Hornsby 2017: 9 tables). One the body
+    also carries (same id or label) is not repeated."""
+    seen: set[tuple[str, str]] = set()
+    for el in body.iter() if body is not None else ():
+        if el.tag in ("table-wrap", "fig"):
+            seen |= _float_keys(el)
+    blocks: list[str] = []
+    for group in root.iter("floats-group"):
+        for block in _blocks(group):
+            keys = _float_keys(block)
+            if block.tag not in ("table-wrap", "fig") or keys & seen:
+                continue
+            seen |= keys
+            _render_block(block, blocks)
+    if blocks:
+        out.append("## Tables and Figures")
+        out.extend(blocks)
+
+
 def jats_to_text(xml: str) -> str:
     root = ET.fromstring(xml)
     for el in root.iter():                       # strip namespaces
@@ -210,6 +242,7 @@ def jats_to_text(xml: str) -> str:
     body = root.find(".//body")
     if body is not None:
         _walk(body, 2, out)
+    _floats(root, body, out)
     return "\n\n".join(out).strip() + "\n"
 
 

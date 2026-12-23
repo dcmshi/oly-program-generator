@@ -33,6 +33,7 @@ from principle_matcher import build_session_state, select_principles
 from program_audit import supersede_attempts
 from program_resume import ANCHOR_SCHEME_WAVES
 from retrieve import build_session_query, prewarm_session_queries, retrieve_session_context
+from run_trace import RunTrace
 from session_prompt import build_session_prompt
 from volume import session_comp_reps
 from weight_resolver import attach_source_chunk_ids, resolve_exercise_ids, resolve_weights
@@ -195,6 +196,8 @@ class GenerationRun:
     # FEAT-1: regenerate only these (week, day) slots — every other slot is
     # replayed when saved and skipped when not (None = generate every slot)
     generate_only: set[tuple[int, int]] | None = None
+    stage: str = "generate"                      # generation_log.stage of this run's attempts (FEAT-36)
+    trace: RunTrace = field(default_factory=RunTrace)   # step timings; main thread only
     # FEAT-1: per-slot request text for the prompt's dynamic tail
     session_notes: dict[tuple[int, int], str] = field(default_factory=dict)
     # FEAT-1: keep generated sessions in the outcome instead of inserting them;
@@ -526,6 +529,8 @@ def _replay_saved_session(week_target: WeekTarget, session_template: SessionTemp
         "exercises": saved["exercises"],
     })
     outcome.templates.append(session_template)
+    if saved.get("flagged"):            # still to be reviewed before activating (BUG-80)
+        outcome.flagged.append(f"W{week_target.week_number}D{session_template.day_number}")
 
 
 def _session_chunks(g: GenerationRun, week_target: WeekTarget, session_template: SessionTemplate) -> list[dict]:
@@ -686,6 +691,7 @@ def _generate_session(g: GenerationRun, conn, week_target: WeekTarget, session_t
             available_complexes=g.retrieval_context.available_complexes,
             session_rep_target=rep_target,
             deadline=g.deadline,   # BUG-7: no retry starts past it; the last call is timed out at it
+            stage=g.stage,
         )
     except BaseException:
         g.spend.abandon()
@@ -739,7 +745,7 @@ def save_session(conn, program_id: int, week_number: int, day_number: int, sessi
 # ── Replacing stored sessions (FEAT-1, GEN-2) ──────────────────
 
 def regenerate_slots(g: GenerationRun, conn, targets: Iterable[SlotRequest], saved: dict[tuple[int, int], dict], *,
-                     last_attempt: int, on_swap: Callable[[SlotResult], bool]) -> Iterator[SlotResult]:
+                     last_attempt: int, stage: str, on_swap: Callable[[SlotResult], bool]) -> Iterator[SlotResult]:
     """Regenerate stored sessions one at a time, in (week, day) order.
 
     Each slot is generated with its note in the prompt's dynamic tail and every
@@ -752,12 +758,14 @@ def regenerate_slots(g: GenerationRun, conn, targets: Iterable[SlotRequest], sav
     (BUG-34). This is a generator so the caller can stop paying: a slot is
     generated only when the next result is asked for.
 
+    `stage` is logged on the attempts: "repair" or "regenerate" (FEAT-36).
     `last_attempt` is the program's newest generation_log id before the round
     (`program_audit.last_attempt_id`): a slot's attempts up to it are superseded
     when the new session is kept, and those after it when it isn't — also when an
     error interrupts the slot, which is then re-raised with the old session still
     stored (BUG-32).
     """
+    g = dataclasses.replace(g, stage=stage)
     stored = dict(saved)
     templates = {t.day_number: t for t in g.program_plan.session_templates}
     for target in sorted(targets):

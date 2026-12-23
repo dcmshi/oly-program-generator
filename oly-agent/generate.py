@@ -35,6 +35,7 @@ from shared.llm import (
     message_text,
     response_cost,
     sampling_kwargs,
+    served_provider,
     thinking_kwargs,
     usage_tokens,
 )
@@ -253,12 +254,14 @@ class _AttemptUsage:
     cache_read: int = 0
     cache_creation: int = 0
     cost_usd: float = 0.0              # `response_cost`: the bill, else the estimate at the served tier
+    provider: str | None = None        # who served it (OpenRouter); None without a reply
+    duration_ms: int = 0               # the call's wall time, its own waits and re-sends included
 
     @classmethod
     def of(cls, response, model: str) -> "_AttemptUsage":
         tokens = usage_tokens(response.usage)
         return cls(tokens["input"], tokens["output"], tokens["cache_read"], tokens["cache_creation"],
-                   cost_usd=response_cost(response, model)[0])
+                   cost_usd=response_cost(response, model)[0], provider=served_provider(response))
 
 
 @dataclass
@@ -305,6 +308,7 @@ def _call_llm(client, *, spend_role: str = "generate", **request) -> _Reply:
     from anthropic import APIError
 
     used = _AttemptUsage()
+    started = time.perf_counter()
     try:
         response = create_message_with_retries(client, spend_role=spend_role, **request)
         # Usage before text (BUG-8): message_text raises LLMRefusal on a
@@ -315,6 +319,8 @@ def _call_llm(client, *, spend_role: str = "generate", **request) -> _Reply:
     except (APIError, TimeoutError, LLMErrorResponse, LLMRefusal,
             json.JSONDecodeError) as e:                    # the SDK lets a cut-off 200 body through as this
         return _Reply(used, error=e)
+    finally:
+        used.duration_ms = round((time.perf_counter() - started) * 1000)    # `used` is the reply's own object
 
 
 @dataclass
@@ -386,6 +392,7 @@ def generate_session_with_retries(
     available_complexes: list[dict] | None = None,
     session_rep_target: int | None = None,
     deadline: float | None = None,
+    stage: str = "generate",
 ) -> GenerationResult:
     """Generate one session with parse + validation retries.
 
@@ -410,6 +417,9 @@ def generate_session_with_retries(
     generation_log.retrieval_set on every attempt so retrieval can be audited
     per call (RAG-M5).
 
+    stage: what asked for the session (shared.schema_enums.GENERATION_STAGES),
+    recorded on every attempt with its call time and provider (FEAT-36).
+
     Each attempt's generation_log row is priced with that attempt's cache
     tokens, and carries validate_session's warnings in parsed_response
     (``_log_generation``).
@@ -421,7 +431,8 @@ def generate_session_with_retries(
         _log_generation(conn, program_id, week_number, day_number, attempt, settings.generation_model,
                         current_prompt, raw, exercises, used.input_tokens, used.output_tokens, status,
                         retrieval_set=retrieval_set, cache_read_tokens=used.cache_read,
-                        cache_creation_tokens=used.cache_creation, cost_usd=used.cost_usd, **kwargs)
+                        cache_creation_tokens=used.cache_creation, cost_usd=used.cost_usd,
+                        stage=stage, duration_ms=used.duration_ms, provider=used.provider, **kwargs)
 
     max_attempts = settings.max_generation_retries + settings.max_parse_retries
     current_prompt = prompt
@@ -612,7 +623,7 @@ def _log_generation(
     input_tokens, output_tokens, status,
     validation_errors=None, error_message=None, retrieval_set=None,
     cache_read_tokens=0, cache_creation_tokens=0, validation_warnings=None, cost_usd=0.0,
-    dosing_edits=None,
+    dosing_edits=None, stage=None, duration_ms=None, provider=None,
 ):
     """Insert a row into generation_log (incl. the labelled retrieval set — RAG-M5).
 
@@ -625,6 +636,8 @@ def _log_generation(
     when Step 5 didn't run on the attempt. The cache counts (PERF-5) are on
     every paid attempt, so the prompt-cache hit rate can be read back; a paid
     reply that didn't parse has only them. NULL: the call failed unpaid.
+    created_at is the clock, not the column's NOW(): that is the transaction's
+    start, which for the first session is before RETRIEVE (FEAT-36).
     """
     record: dict = {}
     if parsed is not None:             # an empty list too: its warnings and edits are kept (REFAC-31)
@@ -639,15 +652,16 @@ def _log_generation(
                 (program_id, week_number, day_number, attempt_number,
                  model, prompt_text, raw_response, parsed_response,
                  input_tokens, output_tokens, estimated_cost_usd, status,
-                 validation_errors, error_message, retrieval_set)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 validation_errors, error_message, stage, duration_ms, provider,
+                 retrieval_set, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())
             """,
             (
                 program_id, week_number, day_number, attempt,
                 model, prompt, raw_response,
                 parsed_response,
                 input_tokens, output_tokens, cost_usd, status,
-                validation_errors, error_message,
+                validation_errors, error_message, stage, duration_ms, provider,
                 json.dumps(retrieval_set, default=str) if retrieval_set is not None else None,
             ),
         )

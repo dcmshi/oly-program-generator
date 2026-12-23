@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import HTMLResponse
 from web.auth import get_current_athlete_id
 from web.deps import get_db
+from web.queries import max_history
 from web.queries.history import compute_history_summary, get_exercise_history, list_logged_exercises
 
 logger = logging.getLogger(__name__)
@@ -43,7 +44,8 @@ async def exercise_history(
 
     if not exercise:     # UX-23: the nav's History opens the list of logged exercises
         return templates.TemplateResponse(request, "history_index.html", {
-            "request": request, "exercises": await list_logged_exercises(conn, athlete_id)})
+            "request": request, "exercises": await list_logged_exercises(conn, athlete_id),
+            "timeline": await max_history.load_timeline(conn, athlete_id)})
 
     rows = await get_exercise_history(conn, athlete_id, exercise)
     summary = compute_history_summary(rows)

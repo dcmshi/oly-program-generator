@@ -65,6 +65,7 @@ from shared.exercise_aliases import (  # noqa: F401 — re-exported for import_p
     intensity_reference_for,
 )
 from shared.exercise_mapping import COMP_LIFT_REFS
+from shared.program_sql import DELETE_GRADES, psycopg, psycopg_params
 from shared.timeutil import today_in_tz
 
 logger = logging.getLogger(__name__)
@@ -373,6 +374,7 @@ def delete_import(conn, program_ids: list[int]) -> None:
         DELETE FROM training_logs WHERE session_id IN (
             SELECT id FROM program_sessions WHERE program_id = ANY(%s))
     """, (program_ids,))
+    execute(conn, psycopg(DELETE_GRADES), psycopg_params(program_ids, None))
     execute(conn, "DELETE FROM generated_programs WHERE id = ANY(%s)", (program_ids,))
 
 

@@ -96,6 +96,12 @@
               class="w-full flex items-center gap-2 px-3 py-2.5 text-sm text-ink-sec text-left hover:bg-paper-150">
         Export PDF
       </button>
+      {% if program.status == 'completed' %}
+      <a href="/program/{{ program.id }}/report" title="A printable summary of the block's results"
+         class="flex items-center gap-2 px-3 py-2.5 text-sm text-ink-sec hover:bg-paper-150">
+        Block report
+      </a>
+      {% endif %}
       {# SHARE-1: a self-contained page to send or keep — opens in any browser, no login #}
       <a href="/program/share.html?ids={{ program.id }}" title="Download a shareable page for this program"
          class="flex items-center gap-2 px-3 py-2.5 text-sm text-ink-sec hover:bg-paper-150">

@@ -109,6 +109,7 @@ AGENT_TESTS := \
 	tests/test_redose.py \
 	tests/test_units.py \
 	tests/test_competition_day.py \
+	tests/test_max_history.py \
 	tests/test_coach_labels.py \
 	tests/test_program_import.py \
 	tests/test_audit_repair.py \
@@ -123,6 +124,7 @@ AGENT_TESTS := \
 	tests/test_rationale_markers.py \
 	tests/test_web_routers.py \
 	tests/test_log_page.py \
+	tests/test_set_log.py \
 	tests/test_training_days.py \
 	tests/test_web_ux.py \
 	tests/test_web_queries.py \
@@ -135,12 +137,16 @@ AGENT_TESTS := \
 	tests/test_eval_harness.py \
 	tests/test_judge_v2.py \
 	tests/test_judge_holdout.py \
+	tests/test_eval_runs.py \
 	tests/test_model_baseline.py \
 	tests/test_openrouter_prices.py \
 	tests/test_coach.py \
 	tests/test_import_program_csv.py \
 	tests/test_import_program_md.py \
 	tests/test_coach_web.py \
+	tests/test_coach_roster.py \
+	tests/test_coach_presets.py \
+	tests/test_block_report.py \
 	tests/test_excerpt.py \
 	tests/test_checkpoint.py \
 	tests/test_demographics.py \
@@ -149,6 +155,7 @@ AGENT_TESTS := \
 	tests/test_eval_cli.py \
 	tests/test_complexes.py \
 	tests/test_strength_curve.py \
+	tests/test_lift_ratios.py \
 	tests/test_volume_tables.py \
 	tests/test_macrocycle.py \
 	tests/test_macrocycle_properties.py \
@@ -164,9 +171,14 @@ AGENT_TESTS := \
 	tests/test_web_adapt.py \
 	tests/test_web_sessions.py \
 	tests/test_web_jobs.py \
+	tests/test_usage.py \
 	tests/test_web_program_queries.py \
 	tests/test_web_health_export.py \
+	tests/test_account.py \
+	tests/test_program_calendar.py \
+	tests/test_plan_compare.py \
 	tests/test_web_sql.py \
+	tests/test_admin_trace.py \
 	tests/test_clock_boundaries.py \
 	tests/test_offline_eval.py \
 	tests/test_eval_resume.py
@@ -248,6 +260,8 @@ check:
 # DATABASE_URL at a throwaway one, migrated to head.
 DB_AGENT_TESTS := \
 	tests/test_web_sql.py \
+	tests/test_account.py \
+	tests/test_lift_ratios.py \
 	tests/test_exercise_aliases.py
 
 DB_INGESTION_TESTS := \

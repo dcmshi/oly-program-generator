@@ -86,7 +86,7 @@ Architecture review completed 2026-03-16. All 12 items resolved.
 |---|-------|------|--------|
 | S10 | ARQ `keep_result` TTL — job status returns "not found" after expiry | `oly-agent/web/worker.py` | ✅ Done (`keep_result=86400`; `job_owner` TTL matched) |
 | S11 | No DB `command_timeout` — runaway query holds asyncpg connection indefinitely | `oly-agent/web/async_db.py` | ✅ Done (30 s default; override with `DB_COMMAND_TIMEOUT` env var) |
-| S12 | `cost_limit_per_program` not per-user — global $1.00 cap | `shared/config.py` | ✅ Done (`cost_limit_usd` column on `athletes`; NULL falls back to global; migration `0002`) |
+| S12 | `cost_limit_per_program` not per-user — global $1.00 cap | `shared/config.py` | ✅ Done (`cost_limit_usd` column on `athletes`; NULL falls back to global; migration `0002`). Each login can also have a monthly budget across its paid jobs (`athletes.monthly_budget_usd`, migration `0031`, set on `/admin/usage`) |
 
 ### S9 — Backup procedure
 

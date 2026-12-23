@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% block title %}Compare two plans — Oly Agent{% endblock %}
+
+{# FEAT-33. A GET form: the comparison lives in the URL and changes nothing. #}
+{% block content %}
+<a href="/generate" class="text-sm text-ink-faint hover:text-ink-700">← Generate</a>
+<h1 class="text-2xl font-bold mt-1 mb-2">Compare two plans</h1>
+<p class="text-ink-muted text-sm mb-6">
+  See what a block would look like before you generate it. This is free: no AI call is made and nothing is saved.
+  Both start from your profile, maxes and last completed program.
+</p>
+
+<form method="get" action="/generate/compare" class="bg-paper border border-line rounded-xl p-5 shadow-sm mb-6">
+  <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+    {% for s in ['a', 'b'] %}
+    {% set f = form[s] %}
+    <fieldset class="border border-line rounded-xl p-4 space-y-3 text-sm min-w-0">
+      <legend class="font-semibold">Plan {{ s | upper }}</legend>
+      {% if errors[s] %}<p role="alert" class="text-red-700">{{ errors[s] | join(' ') }}</p>{% endif %}
+      <div>
+        <label class="field-label" for="{{ s }}_phase">Phase</label>
+        <select name="{{ s }}_phase" id="{{ s }}_phase" class="field w-full">
+          <option value="">Auto (from goal and history)</option>
+          {% for p in phases %}<option value="{{ p }}" {% if f.phase == p %}selected{% endif %}>{{ p | phase_label }}</option>{% endfor %}
+        </select>
+      </div>
+      <div>
+        <label class="field-label" for="{{ s }}_weeks">Block length (weeks)</label>
+        <input type="number" name="{{ s }}_weeks" id="{{ s }}_weeks" min="{{ bounds_weeks[0] }}" max="{{ bounds_weeks[1] }}" step="1"
+               placeholder="auto" value="{{ f.weeks }}" class="field w-28">
+      </div>
+      <div>
+        <label class="field-label" for="{{ s }}_sessions">Days a week</label>
+        <input type="number" name="{{ s }}_sessions" id="{{ s }}_sessions" min="{{ bounds_sessions[0] }}" max="{{ bounds_sessions[1] }}" step="1"
+               value="{{ f.sessions }}" class="field w-28">
+      </div>
+      <div>
+        <label class="field-label" for="{{ s }}_volume_table">Volume table</label>
+        <select name="{{ s }}_volume_table" id="{{ s }}_volume_table" class="field w-full">
+          {% for value, label in volume_tables.items() %}<option value="{{ value }}" {% if f.volume_table == value %}selected{% endif %}>{{ label }}</option>{% endfor %}
+        </select>
+      </div>
+      <div>
+        <label class="field-label" for="{{ s }}_cap">Intensity cap (% of max)</label>
+        <input type="number" name="{{ s }}_cap" id="{{ s }}_cap" min="{{ bounds_cap[0] }}" max="{{ bounds_cap[1] }}" step="1"
+               placeholder="none" value="{{ f.cap }}" class="field w-28">
+      </div>
+      <div>
+        <label class="field-label" for="{{ s }}_meet">Meet date</label>
+        <input type="date" name="{{ s }}_meet" id="{{ s }}_meet" value="{{ f.meet }}" class="field w-full">
+        <p class="text-xs text-ink-faint mt-1">Blank uses the date on your goal, if it has one.</p>
+      </div>
+      <label class="flex items-center gap-2 cursor-pointer">
+        <input type="checkbox" name="{{ s }}_macrocycle" class="rounded" {% if f.macrocycle == 'on' %}checked{% endif %}>
+        <span>Plan a macrocycle <span class="text-xs text-ink-faint">({{ macrocycle_hint }})</span></span>
+      </label>
+    </fieldset>
+    {% endfor %}
+  </div>
+  <button type="submit" class="btn-primary mt-4">Compare</button>
+</form>
+
+{% if result %}
+{% macro mark(differs) %}{% if differs %}<span class="text-xs font-medium text-amber-700 whitespace-nowrap">≠ differs</span>{% endif %}{% endmacro %}
+<section aria-label="Comparison" class="space-y-4 text-sm">
+  {% if result.same %}
+  <p role="status" class="bg-paper-100 border border-line rounded-xl p-4">These options give the same plan.</p>
+  {% endif %}
+  {% for s in ['A', 'B'] %}{% for note in plans[loop.index0].notes %}
+  <p class="text-xs text-amber-700">Plan {{ s }}: {{ note }}</p>
+  {% endfor %}{% endfor %}
+
+  <div class="bg-paper border border-line rounded-xl p-5 shadow-sm overflow-x-auto">
+    <table class="w-full text-left">
+      <caption class="text-left font-semibold mb-2">Overview</caption>
+      <thead><tr class="text-xs text-ink-muted border-b border-line">
+        <td></td><th scope="col" class="py-1.5 pr-3 font-medium">Plan A</th><th scope="col" class="py-1.5 pr-3 font-medium">Plan B</th><td></td>
+      </tr></thead>
+      <tbody>
+        {% for r in result.facts %}
+        <tr class="border-b border-line-light">
+          <th scope="row" class="py-1.5 pr-3 font-normal text-ink-muted">{{ r.label }}</th>
+          <td class="py-1.5 pr-3">{{ r.a }}</td><td class="py-1.5 pr-3">{{ r.b }}</td><td class="py-1.5">{{ mark(r.differs) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {% macro week(w) %}{% if w %}{{ w.phase }}{% if w.deload %}, deload{% endif %}<br><span class="tabular-nums">{{ w.intensity }} · {{ w.reps }} reps</span>{% else %}—{% endif %}{% endmacro %}
+  <div class="bg-paper border border-line rounded-xl p-5 shadow-sm overflow-x-auto">
+    <table class="w-full text-left">
+      <caption class="text-left font-semibold mb-2">Week by week
+        <span class="block text-xs font-normal text-ink-muted">Intensity range and planned reps on the competition lifts</span></caption>
+      <thead><tr class="text-xs text-ink-muted border-b border-line">
+        <th scope="col" class="py-1.5 pr-3 font-medium">Week</th><th scope="col" class="py-1.5 pr-3 font-medium">Plan A</th><th scope="col" class="py-1.5 pr-3 font-medium">Plan B</th><th scope="col" class="py-1.5 font-medium">Differs in</th>
+      </tr></thead>
+      <tbody>
+        {% for r in result.weeks %}
+        <tr class="border-b border-line-light">
+          <th scope="row" class="py-1.5 pr-3 font-medium">{{ r.week }}</th>
+          <td class="py-1.5 pr-3">{{ week(r.a) }}</td><td class="py-1.5 pr-3">{{ week(r.b) }}</td>
+          <td class="py-1.5 text-xs font-medium text-amber-700">{{ r.differs | join(', ') }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="bg-paper border border-line rounded-xl p-5 shadow-sm overflow-x-auto">
+    <table class="w-full text-left">
+      <caption class="text-left font-semibold mb-2">Each week's days</caption>
+      <thead><tr class="text-xs text-ink-muted border-b border-line">
+        <th scope="col" class="py-1.5 pr-3 font-medium">Day</th><th scope="col" class="py-1.5 pr-3 font-medium">Plan A</th><th scope="col" class="py-1.5 pr-3 font-medium">Plan B</th><td></td>
+      </tr></thead>
+      <tbody>
+        {% for r in result.days %}
+        <tr class="border-b border-line-light">
+          <th scope="row" class="py-1.5 pr-3 font-medium">{{ r.day }}</th>
+          <td class="py-1.5 pr-3">{{ r.a or '—' }}</td><td class="py-1.5 pr-3">{{ r.b or '—' }}</td><td class="py-1.5">{{ mark(r.differs) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <p class="text-ink-muted">To generate one of them, enter its options on the <a href="/generate" class="link">Generate page</a>.
+    The volume table is a training preference on <a href="/profile" class="link">your profile</a>.</p>
+</section>
+{% endif %}
+{% endblock %}

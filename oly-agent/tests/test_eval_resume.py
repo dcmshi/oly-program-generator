@@ -43,19 +43,26 @@ class Grader:
     paid for and stops the run at the `stop_at`-th."""
     stop_at: int | None = None
     unanswered: frozenset[str] = frozenset()       # queries whose every batch failed: {} comes back
+    ungraded: frozenset[int] = frozenset()         # passages whose batch failed: left out of the reply
+    usd: float = 0.0                               # what each v2 call costs
     paid: list[str] = field(default_factory=list)
+    graded: list[int] = field(default_factory=list)
 
-    def _pay(self, query):
+    def _pay(self, query, candidates):
         if self.stop_at is not None and len(self.paid) >= self.stop_at:
             raise LLMRunStop("402 no credit")
         self.paid.append(query)
+        self.graded += [c["id"] for c in candidates]
+        return [c for c in candidates if c["id"] not in self.ungraded]
 
     def v1(self, client, model, query, candidates, **kw):
-        self._pay(query)
+        candidates = self._pay(query, candidates)
         return {} if query in self.unanswered else {c["id"]: c["id"] % 3 for c in candidates}
 
-    def v2(self, client, model, query, candidates, **kw):
-        self._pay(query)
+    def v2(self, client, model, query, candidates, cost=None, **kw):
+        candidates = self._pay(query, candidates)
+        if cost is not None:
+            cost.usd += self.usd
         if query in self.unanswered:
             return {}
         return {c["id"]: PassageJudgment(id=c["id"], rationale="r", topic=2, actionable=2, context_fit=1,
@@ -247,6 +254,42 @@ def test_a_finished_run_with_an_ungraded_query_can_still_be_resumed(harness):
     grader = Grader()
     assert harness.run(grader, "--resume") == 0
     assert set(grader.paid) == {missing} and not harness.partial.exists()
+
+
+def test_a_partly_graded_query_is_not_done_and_only_the_rest_is_paid_for(harness):
+    """BUG-81: one batch of fault:b failed. The run says so and keeps the partial;
+    a resume sends passage 4 alone and ends with the file a clean run writes."""
+    assert harness.run(Grader(ungraded=frozenset({4}))) == 1
+    assert harness.partial.exists()
+    still_failing = Grader(ungraded=frozenset({4}))                  # and a resume that fails again loses nothing
+    assert harness.run(still_failing, "--resume") == 1
+    grader = Grader()
+    assert harness.run(grader, "--resume") == 0
+    assert set(still_failing.graded) == set(grader.graded) == {4}
+    assert not harness.partial.exists()
+    resumed = _results(harness, grader)
+    harness.out.unlink(missing_ok=True)
+    assert harness.run(Grader()) == 0
+    assert _results(harness, grader) == resumed
+
+
+@pytest.mark.parametrize("make", [_v2_check, _holdout_build], ids=["v2_check", "holdout_build"])
+def test_stopping_on_max_usd_keeps_the_partial(make, tmp_path):
+    """BUG-81: the stop used to end in finish(), which deleted what had been paid for."""
+    h = make(tmp_path)
+    first = Grader(usd=1.0)
+    assert h.run(first, "--max-usd", "0.5") == 1                    # the first query spends past the limit
+    assert len(first.paid) == 1 and h.partial.exists()
+    second = Grader(usd=1.0)
+    assert h.run(second, "--resume", "--max-usd", "0.5") == 1       # each leg has its own limit
+    assert len(second.paid) == 1
+    data = json.loads(h.out.read_text(encoding="utf-8"))
+    done = data["judged"] if make is _v2_check else data["pairs"]
+    assert sum(bool(v) for v in done.values()) == 2                 # both legs' queries are in the report
+    third = Grader()
+    assert h.run(third, "--resume") == 0
+    assert sorted(first.paid + second.paid + third.paid) == sorted(f"text of {q}" for q in QUERIES)
+    assert not h.partial.exists()
 
 
 def test_golden_build_refuses_a_partial_from_another_embedding_model(tmp_path, monkeypatch):

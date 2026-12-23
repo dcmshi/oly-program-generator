@@ -9,6 +9,21 @@ from web.formparse import MAX_REASONABLE_FLOAT, parse_text
 from web.formparse import parse_float as _float  # noqa: F401 (WEB-L4)
 from web.formparse import parse_int as _int
 from web.options import FIELD_BOUNDS, LOG_MAKE_RATE_PCT_RANGE, LOG_RPE_RANGE, MAX_KG, MAX_LOG_SETS
+from web.set_log import (
+    MAX_ATTEMPT_ROWS,
+    MAX_SET_ROWS,
+    LoggedSet,
+    blank_rows,
+    entered_sets,
+    entered_video_url,
+    made_of,
+    make_rate,
+    miss_options,
+    set_rows,
+    stored_sets,
+    top_weight,
+    whole_entry_sets,
+)
 from web.units import entered_kg, shown_weight
 
 from shared.constants import EXERCISE_NAME_MAX_CHARS, LB_PER_KG, MAX_LOG_BACKFILL_DAYS
@@ -19,6 +34,15 @@ from shared.exercise_mapping import is_competition_lift, is_warmup_set, lift_fam
 # as kilos is 2.2× — so it is logged but not promoted. The maxes form still
 # takes it from an athlete who means it.
 MAX_PROMOTION_RATIO = 1.25
+
+# An entry's per-set rows (FEAT-9) as a `sets` column: a JSON list in set order,
+# NULL when it was logged as a whole. For any query whose training_log_exercises
+# is aliased `tle`; `web.set_log.stored_sets` reads it.
+SETS_COLUMN = """(
+            SELECT json_agg(json_build_object('weight_kg', s.weight_kg, 'reps', s.reps, 'makes', s.makes,
+                                              'miss_type', s.miss_type) ORDER BY s.set_number)
+            FROM training_log_sets s WHERE s.log_exercise_id = tle.id
+        ) AS sets"""
 
 
 def _bounded(v, bounds) -> float | None:
@@ -71,6 +95,20 @@ def _entered_make_rate(form: dict, reps: list[int], stored: dict | None = None) 
 def _entered_weight(form: dict, *shown_kg) -> float | None:
     """The form's load in kg: `weight_kg` is in the form's `unit` (UX-28)."""
     return _weight(entered_kg(_weight(form.get("weight_kg")), form.get("unit"), *shown_kg))
+
+
+def _entered_numbers(form: dict, sets: list[LoggedSet] | None, *shown_kg, stored: dict | None = None) -> tuple:
+    """(sets_completed, reps_per_set, weight_kg, make_rate) for the exercise row:
+    derived from its sets when it was logged set by set, else as typed.
+
+    sets_completed and weight_kg are NOT NULL — a blank Sets or Weight field
+    (bodyweight accessory) must default, not 500 on the constraint (WEB-M5).
+    Weight 0 = unloaded; sets default to the number of rep entries."""
+    if sets:
+        return len(sets), [s.reps for s in sets], top_weight(sets), make_rate(sets)
+    reps = _parse_reps(form.get("reps_per_set"))
+    return (_sets(form.get("sets_completed")) or len(reps) or 1, reps or None,
+            _entered_weight(form, *shown_kg) or 0.0, _entered_make_rate(form, reps, stored))
 
 
 def _weight(v) -> float | None:
@@ -180,11 +218,12 @@ async def get_exercise_log_entry(conn, tle_id: int, log_id: int) -> dict | None:
     from web.async_db import async_fetch_one
     return await async_fetch_one(
         conn,
-        """
+        f"""
         SELECT id, session_exercise_id, exercise_name, sets_completed,
                reps_per_set, weight_kg, rpe, make_rate, technical_notes,
-               prescribed_weight_kg, weight_deviation_kg, rpe_deviation
-        FROM training_log_exercises
+               prescribed_weight_kg, weight_deviation_kg, rpe_deviation, video_url,
+               {SETS_COLUMN}
+        FROM training_log_exercises tle
         WHERE id = $1 AND log_id = $2
         """,
         tle_id, log_id,
@@ -195,26 +234,33 @@ async def update_exercise_log(conn, tle_id: int, form: dict, log_id: int):
     """Update a training_log_exercises row from form values, recomputing deviations.
 
     Scoped by log_id so a tle_id belonging to another athlete's log cannot be modified.
+    The per-set rows are replaced with the form's: an entry saved as a whole has
+    none. A form without the video field (an older tab) leaves the link alone.
     """
     from web.async_db import async_execute, async_fetch_one
 
     rpe = _rpe(form.get("rpe"))
-    reps_per_set = _parse_reps(form.get("reps_per_set"))
 
     # Fetch stored prescribed values to recompute deviations
     existing = await async_fetch_one(
         conn,
-        """
-        SELECT prescribed_weight_kg, session_exercise_id, weight_kg, make_rate, reps_per_set
-        FROM training_log_exercises WHERE id = $1 AND log_id = $2
+        f"""
+        SELECT exercise_name, prescribed_weight_kg, session_exercise_id, weight_kg, make_rate, reps_per_set, video_url,
+               {SETS_COLUMN}
+        FROM training_log_exercises tle WHERE id = $1 AND log_id = $2
         """,
         tle_id, log_id,
     )
-    prescribed_weight = float(existing["prescribed_weight_kg"]) if existing and existing["prescribed_weight_kg"] else None
-    weight_kg = _entered_weight(form, (existing or {}).get("weight_kg"), prescribed_weight)
-    make_rate = _entered_make_rate(form, reps_per_set, existing)
+    if not existing:
+        return              # removed, or another log's: its sets must not be touched either
+    prescribed_weight = float(existing["prescribed_weight_kg"]) if existing["prescribed_weight_kg"] else None
+    shown_kg = (*(s.weight_kg for s in stored_sets(existing)), existing["weight_kg"], prescribed_weight)
+    sets = entered_sets(form, existing["exercise_name"], *shown_kg)
+    video_url = entered_video_url(form) if "video_url" in form else existing["video_url"]
+    sets_completed, reps_per_set, weight_kg, rate = _entered_numbers(
+        form, sets, existing["weight_kg"], prescribed_weight, stored=existing)
     prescribed_rpe = None
-    if existing and existing["session_exercise_id"]:
+    if existing["session_exercise_id"]:
         se = await async_fetch_one(
             conn,
             "SELECT rpe_target FROM session_exercises WHERE id = $1",
@@ -226,26 +272,40 @@ async def update_exercise_log(conn, tle_id: int, form: dict, log_id: int):
     weight_deviation = round(weight_kg - prescribed_weight, 2) if (weight_kg and prescribed_weight) else None
     rpe_deviation = round(rpe - prescribed_rpe, 1) if (rpe and prescribed_rpe) else None
 
-    # NOT NULL columns — same defaults as create_exercise_log (WEB-M5)
-    sets_completed = _sets(form.get("sets_completed")) or (len(reps_per_set) if reps_per_set else 1)
-    if weight_kg is None:
-        weight_kg = 0.0
-
     await async_execute(
         conn,
         """
         UPDATE training_log_exercises
         SET sets_completed = $1, reps_per_set = $2, weight_kg = $3, rpe = $4,
             make_rate = $5, technical_notes = $6,
-            weight_deviation_kg = $7, rpe_deviation = $8
-        WHERE id = $9 AND log_id = $10
+            weight_deviation_kg = $7, rpe_deviation = $8, video_url = $9
+        WHERE id = $10 AND log_id = $11
         """,
         sets_completed,
-        reps_per_set or None,
-        weight_kg, rpe, make_rate,
+        reps_per_set,
+        weight_kg, rpe, rate,
         form.get("technical_notes") or None,
-        weight_deviation, rpe_deviation,
+        weight_deviation, rpe_deviation, video_url,
         tle_id, log_id,
+    )
+    # after the UPDATE, whose row lock makes a double submit wait its turn
+    await async_execute(conn, "DELETE FROM training_log_sets WHERE log_exercise_id = $1", tle_id)
+    if sets:
+        await insert_sets(conn, tle_id, sets)
+
+
+async def insert_sets(conn, tle_id: int, sets: list[LoggedSet]):
+    """Store an entry's sets, numbered in order. The caller owns the entry."""
+    from web.async_db import async_execute
+    await async_execute(
+        conn,
+        """
+        INSERT INTO training_log_sets (log_exercise_id, set_number, weight_kg, reps, makes, miss_type)
+        SELECT $1, n, weight_kg, reps, makes, miss::miss_type
+        FROM unnest($2::int[], $3::numeric[], $4::int[], $5::int[], $6::text[]) AS t(n, weight_kg, reps, makes, miss)
+        """,
+        tle_id, list(range(1, len(sets) + 1)), [s.weight_kg for s in sets], [s.reps for s in sets],
+        [s.makes for s in sets], [s.miss_type for s in sets],
     )
 
 
@@ -284,11 +344,12 @@ async def get_logged_exercises(conn, log_id: int) -> list[dict]:
     from web.async_db import async_fetch_all
     return await async_fetch_all(
         conn,
-        """
+        f"""
         SELECT id, session_exercise_id, exercise_name, sets_completed,
                reps_per_set, weight_kg, rpe, make_rate, technical_notes,
-               prescribed_weight_kg, weight_deviation_kg, rpe_deviation
-        FROM training_log_exercises
+               prescribed_weight_kg, weight_deviation_kg, rpe_deviation, video_url,
+               {SETS_COLUMN}
+        FROM training_log_exercises tle
         WHERE log_id = $1
         ORDER BY id
         """,
@@ -392,7 +453,7 @@ async def maybe_promote_max(
     if plausible:
         await _write_athlete_max(
             conn, athlete_id, exercise_id, weight_kg, log_date,
-            notes="Auto-promoted from max testing session",
+            notes="Auto-promoted from max testing session", source="max_test",
         )
     return MaxAttempt(se.get("exercise_name") or "this lift", weight_kg, reference, plausible, first=not current)
 
@@ -439,24 +500,34 @@ def prescribed_form(ex: dict) -> dict[str, str]:
     }
 
 
-def blank_fields(unit: str) -> dict[str, str]:
-    """The extra-exercise form's values, and the keys every other form has."""
+def blank_fields(unit: str) -> dict:
+    """The extra-exercise form's values, and the keys every other form has. It has
+    no `sets`, so it asks for no set by set: log the extra, then edit it."""
     return {"unit": unit, **dict.fromkeys(
-        ("sets_completed", "reps_per_set", "weight_kg", "rpe", "makes", "attempts", "notes"), "")}
+        ("sets_completed", "reps_per_set", "weight_kg", "rpe", "makes", "attempts", "notes", "video_url"), ""),
+        "by_set": False, "needs_load": False, "sets": [], "miss_options": []}
 
 
-def prescription_fields(ex: dict, unit: str) -> dict[str, str]:
+def prescription_fields(ex: dict, unit: str) -> dict:
     """The Edit form's starting values for an exercise not logged yet. RPE starts
-    blank, or saving a changed weight would store the target as the athlete's."""
+    blank, or saving a changed weight would store the target as the athlete's. A
+    max attempt's set rows start without a load: only the attempts taken count."""
     weight = ex.get("absolute_weight_kg")
-    return {**blank_fields(unit), **prescribed_form(ex),
-            "weight_kg": _number(shown_weight(weight, unit)) if weight else ""}
+    whole = prescribed_form(ex)
+    attempts = bool(ex.get("is_max_attempt"))
+    rows = (blank_rows(max(MAX_ATTEMPT_ROWS, min(int(ex["sets"]), MAX_SET_ROWS))) if attempts else
+            set_rows(whole_entry_sets(ex["sets"], _parse_reps(whole["reps_per_set"]), weight), unit))
+    return {**blank_fields(unit), **whole,
+            "weight_kg": _number(shown_weight(weight, unit)) if weight else "",
+            "needs_load": attempts, "sets": rows, "miss_options": miss_options(ex["exercise_name"])}
 
 
-def entry_fields(tle: dict, unit: str) -> dict[str, str]:
+def entry_fields(tle: dict, unit: str) -> dict:
     """The Edit form's starting values for a logged entry."""
-    makes = shown_makes(tle.get("make_rate"), tle.get("reps_per_set"))
+    logged = stored_sets(tle)
+    makes = made_of(logged) if logged else shown_makes(tle.get("make_rate"), tle.get("reps_per_set"))
     weight = tle.get("weight_kg")
+    sets = logged or whole_entry_sets(tle.get("sets_completed"), tle.get("reps_per_set"), weight, tle.get("make_rate"))
     return {
         "unit": unit,
         "sets_completed": str(tle.get("sets_completed") or ""),
@@ -466,6 +537,11 @@ def entry_fields(tle: dict, unit: str) -> dict[str, str]:
         "makes": str(makes[0]) if makes else "",
         "attempts": str(makes[1]) if makes else "",
         "notes": tle.get("technical_notes") or "",
+        "video_url": tle.get("video_url") or "",
+        "by_set": bool(logged),
+        "needs_load": False,
+        "sets": set_rows(sets, unit),
+        "miss_options": miss_options(tle.get("exercise_name")),
     }
 
 
@@ -507,7 +583,7 @@ def shown_bodyweight(log: dict | None, unit: str) -> str:
 
 
 def entry_view(tle: dict, unit: str) -> dict:
-    return {**tle, "fields": entry_fields(tle, unit)}
+    return {**tle, "sets": stored_sets(tle), "video_url": tle.get("video_url"), "fields": entry_fields(tle, unit)}
 
 
 def log_view(session: dict | None, logged: list[dict], unit: str) -> dict:
@@ -564,7 +640,8 @@ async def update_session_log(conn, log_id: int, form: dict, today: date | None =
 
 
 async def create_exercise_log(conn, log_id: int, form: dict) -> int:
-    """Insert a new training_log_exercises row. Returns the new row id."""
+    """Insert a new training_log_exercises row, with its sets when the form logs
+    them one by one. Returns the new row id."""
     from web.async_db import async_execute_returning, async_fetch_one
 
     se_id = _int(form.get("session_exercise_id"))
@@ -590,39 +667,32 @@ async def create_exercise_log(conn, log_id: int, form: dict) -> int:
                                default="Unnamed exercise")
     rpe = _rpe(form.get("rpe"))
     prescribed_weight = _weight(form.get("prescribed_weight_kg"))    # always kg, whatever the form's unit
-    weight_kg = _entered_weight(form, prescribed_weight)
+    sets = entered_sets(form, exercise_name, prescribed_weight)
+    sets_completed, reps_per_set, weight_kg, rate = _entered_numbers(form, sets, prescribed_weight)
     # a hidden field the client fills — bounded like rpe, or the deviation
     # overflows rpe_deviation NUMERIC(3,1)
     prescribed_rpe = _rpe(form.get("prescribed_rpe"))
 
-    reps_per_set = _parse_reps(form.get("reps_per_set"))
-
-    make_rate = _entered_make_rate(form, reps_per_set)
-
     weight_deviation = round(weight_kg - prescribed_weight, 2) if (weight_kg and prescribed_weight) else None
     rpe_deviation = round(rpe - prescribed_rpe, 1) if (rpe and prescribed_rpe) else None
 
-    # Both columns are NOT NULL — a blank Sets or Weight field (bodyweight
-    # accessory) must default, not 500 on the constraint (WEB-M5). Weight 0 =
-    # unloaded; sets default to the number of rep entries when present.
-    sets_completed = _sets(form.get("sets_completed")) or (len(reps_per_set) if reps_per_set else 1)
-    if weight_kg is None:
-        weight_kg = 0.0
-
-    return await async_execute_returning(
+    tle_id = await async_execute_returning(
         conn,
         """
         INSERT INTO training_log_exercises
             (log_id, session_exercise_id, exercise_name, sets_completed,
              reps_per_set, weight_kg, rpe, make_rate, technical_notes,
-             prescribed_weight_kg, weight_deviation_kg, rpe_deviation)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             prescribed_weight_kg, weight_deviation_kg, rpe_deviation, video_url)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
         RETURNING id
         """,
         log_id, se_id, exercise_name,
         sets_completed,
-        reps_per_set or None,
-        weight_kg, rpe, make_rate,
+        reps_per_set,
+        weight_kg, rpe, rate,
         form.get("technical_notes") or None,
-        prescribed_weight, weight_deviation, rpe_deviation,
+        prescribed_weight, weight_deviation, rpe_deviation, entered_video_url(form),
     )
+    if sets:
+        await insert_sets(conn, tle_id, sets)
+    return tle_id

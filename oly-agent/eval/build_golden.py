@@ -106,11 +106,15 @@ def candidate_pool(loader, query: dict, n: int = CANDIDATES_PER_RETRIEVER) -> li
     graded (AUD-3). A query with `athlete_populations` (session-shaped, RAGX-7)
     adds the dense top-n under the population-source penalty production
     applies, so the chunks that move up when population sources move down are
-    graded too."""
+    graded too.
+
+    The leg production runs comes first, so the pool's head is the ranking
+    `run_eval` scores; it is stored as the query's `ranking`, which the offline
+    gate replays (tools/record_eval_fixture.py)."""
     pool: dict[int, dict] = {}
     legs: list[dict] = [{"hybrid": False}, {"hybrid": True, "lexical_weight": 1.0}]
     if query.get("athlete_populations") is not None:
-        legs.append({"hybrid": False, "athlete_populations": query["athlete_populations"]})
+        legs.insert(0, {"hybrid": False, "athlete_populations": query["athlete_populations"]})
     for leg in legs:
         for r in loader.similarity_search(
             query=query["query"], top_k=n, min_similarity=VECTOR_SEARCH_MIN_SIMILARITY,
@@ -251,6 +255,8 @@ def main(argv=None) -> int:
                 continue
             pool = candidate_pool(loader, q)
             prior = base.get(q["id"], {})
+            if checkpoint is not None:               # BUG-81: the batches an earlier leg did pay for
+                prior = checkpoint.partial(q["id"], prior)
             new = [c for c in pool if str(c["id"]) not in prior.get("grades", {})]
             if args.dry_run:
                 print(f"{q['id']:44s} pool={len(pool):3d} ungraded={len(new):3d}  {q['query'][:60]}")
@@ -270,11 +276,12 @@ def main(argv=None) -> int:
             row["grades"] = grades
             row["snippets"] = {**prior.get("snippets", {}),
                                **{str(c["id"]): str(c.get("raw_content", ""))[:160] for c in pool}}
+            row["ranking"] = [c["id"] for c in pool[:CANDIDATES_PER_RETRIEVER]]     # `snippets` loses it on --extend
             graded.append(row)
-            if new_grades or not new:
+            if all(str(c["id"]) in grades for c in new):
                 checkpoint.put(q["id"], row)
-            else:                                    # every batch failed: --resume asks again
-                checkpoint.failed(q["id"])
+            else:                                    # a batch failed: --resume asks for the rest (BUG-81)
+                checkpoint.failed(q["id"], row)
             n2 = sum(1 for g in grades.values() if g == 2)
             print(f"{q['id']:44s} pool={len(pool):3d} graded={len(grades):3d} grade2={n2:2d}"
                   + (f"  ${cost.usd:.3f}" if cost is not None else ""))

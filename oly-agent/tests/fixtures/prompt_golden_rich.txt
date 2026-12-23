@@ -37,9 +37,9 @@ Injuries: left wrist
   snatch: 115.0kg  ← target
 
 ## Lift Ratios (structural balance indicators)
-  Sn/C&J: 82% (target 77–83%) ✓ on target
-  Sn/BS: 61% (target 60–67%) ✓ on target
-  C&J/BS: 74% (target 75–82%) ↓ below target — consider structural work
+  Snatch / C&J: 82% (typical 78%–83%) ✓ in range
+  Snatch / Back Squat: 61% (typical 60%–65%) ✓ in range
+  Back Squat / C&J: 136% (typical 125%–135%) ↑ above range
 
 ## Previous Program
   Phase: accumulation (5 weeks)

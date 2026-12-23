@@ -13,11 +13,12 @@ import asyncio
 import importlib
 import inspect
 import re
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from web.set_log import LoggedSet
 
 pytestmark = pytest.mark.live_db
 
@@ -29,6 +30,10 @@ PROFILE = {"name": "T", "level": "advanced", "username": "nobody-here", "lift_em
            "goal": "competition", "competition_date": "2026-06-01", "target_snatch_kg": "100"}
 LOG = {"log_date": "2026-03-01", "overall_rpe": "8", "notes": "n", "exercise_name": "Snatch", "sets_completed": "3",
        "reps_per_set": "2,2,2", "weight_kg": "80", "rpe": "8", "make_rate": "1.0"}
+MEET = {"meet_date": date(2026, 3, 1), "name": "Open", "bodyweight_kg": 80.0, "weight_class": "81", "notes": None,
+        "target_snatch_kg": None, "target_cj_kg": 100.0, "target_total_kg": None,
+        **{f"{lift}_{n}_{part}": value for lift in ("snatch", "cj") for n in (1, 2, 3)
+           for part, value in (("kg", 70.0 + n), ("made", n < 3))}}
 
 # What each parameter name is given. A function with a required parameter not
 # listed here fails its test, so a new query can't be left out unnoticed.
@@ -42,7 +47,10 @@ ARGUMENTS = {
     "today": date(2026, 3, 1), "log_date": date(2026, 3, 1), "make_rate": 1.0,
     "password_hash": "x", "new_hash": "x", "notes": "n", "note": "n", "form": LOG, "data": PROFILE,
     "sessions_per_week": 4, "version": 0, "bodyweight_kg": 80.0, "biological_sex": None, "program_ids": [NOBODY],
-    "shown_a_left": True, "goal_type": "general_strength",
+    "shown_a_left": True, "attempt_id": NOBODY, "goal_type": "general_strength",
+    "since": datetime(2026, 3, 1, tzinfo=UTC), "tz_name": "America/Toronto", "budget_usd": 5.0,
+    "athlete_ids": [NOBODY], "constraints": {"intensity_cap": 85}, "preset_id": NOBODY,
+    "exercise_id": NOBODY, "set_on": date(2026, 3, 1), "source": "manual", "lifts": ["Snatch"], "result_id": NOBODY,
 }
 
 
@@ -77,19 +85,23 @@ class PreparedOnly:
         return "OK"
 
 
-MODULES = ("adapt", "admin", "coach", "dashboard", "export", "history", "labels", "log_session", "profile",
-           "program", "session_edit", "setup", "share")
+MODULES = ("account", "adapt", "admin", "coach", "competition", "dashboard", "eval_runs", "export", "history", "labels",
+           "log_session", "max_history", "profile", "program", "session_edit", "setup", "share", "trace", "usage")
 # They open their own psycopg2 connection and write (feedback / macrocycle).
 SYNC = {"program.complete_program", "program.advance_macrocycle"}
 # Arguments the table above can't express.
 SPECIAL = {
+    "account.existing_tables": {"tables": ["athletes", "not_a_table"]},
     "labels.save_label": {"criteria": {"overall": "a"}},
+    "log_session.insert_sets": {"sets": [LoggedSet(80.0, 2, 1, "forward"), LoggedSet(80.0, 2)]},
     "session_edit.apply_swap": {
         "row": {"id": NOBODY, "exercise_name": "Snatch", "intensity_reference": "snatch", "intensity_pct": 80,
                 "absolute_weight_kg": 80}, "new_name": "Power Snatch", "maxes": {"snatch": 100.0}},
     # in test_postgres_accepts_a_redose
     "adapt.apply_changes": None, "adapt.record": None, "adapt.preview": None,
     "setup.create_maxes": {"name_weight_pairs": [("Snatch", 100.0)]},
+    "eval_runs.dashboard": {"baseline": None},
+    "competition.save_result": {"data": MEET}, "competition.apply_to_maxes": {"data": MEET},
 }
 
 
@@ -183,6 +195,23 @@ def test_postgres_accepts_a_redose(ask_postgres):
         await adapt.record(conn, NOBODY, [change], adaptation=cut, through_log_id=3)
         await adapt.record(conn, NOBODY, [change])
     assert len(ask_postgres(call)) >= 4
+
+
+def test_postgres_accepts_an_entry_logged_set_by_set(ask_postgres):
+    """update_exercise_log stops at an entry it can't find, so nobody's id alone
+    never reaches its UPDATE and the sets (FEAT-9)."""
+    from web.queries import log_session
+    stored = {"exercise_name": "Snatch", "prescribed_weight_kg": 80, "session_exercise_id": None, "weight_kg": 80,
+              "make_rate": None, "reps_per_set": [2], "video_url": None, "sets": None}
+    form = {**LOG, "by_set": "1", "set_1_weight": "82.5", "set_1_reps": "2", "set_1_result": "missed",
+            "set_1_miss": "forward", "video_url": "https://example.com/v"}
+
+    async def call(conn):
+        with patch("web.async_db.async_fetch_one", return_value=stored):
+            await log_session.update_exercise_log(conn, NOBODY, form, NOBODY)
+        await log_session.create_exercise_log(conn, NOBODY, form)
+    sent = ask_postgres(call)
+    assert sum("INSERT INTO training_log_sets" in sql for sql in sent) == 2 and len(sent) == 5
 
 
 def test_postgres_accepts_deletion_and_activation(ask_postgres):

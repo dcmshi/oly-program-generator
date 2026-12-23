@@ -2,19 +2,73 @@
    row's Edit form, a logged entry's and the extra-exercise form. `f` holds the
    starting values (queries/log_session: prescription_fields, entry_fields) and
    `pid` keeps the ids of repeated forms apart. The load is in the viewer's unit;
-   the hidden `unit` tells the server which one that was (UX-28). #}
+   the hidden `unit` tells the server which one that was (UX-28).
+
+   FEAT-9: "Log set by set" swaps the [data-whole-entry] fields for one
+   [data-set-row] per set. input.css does the showing and hiding, so it works in
+   anything htmx swaps in; without :has() everything shows and the tick decides
+   what the server reads (web/set_log.py). #}
 <input type="hidden" name="unit" value="{{ f.unit }}">
-<div>
+{% if f.sets %}
+{% if f.needs_load %}<input type="hidden" name="needs_load" value="1">{% endif %}
+<div class="col-span-2 sm:col-span-3">
+  <label for="{{ pid }}-by-set" class="inline-flex items-center gap-2 py-1 text-sm text-ink-700">
+    <input type="checkbox" name="by_set" id="{{ pid }}-by-set" value="1" class="rounded"{% if f.by_set %} checked{% endif %}>
+    Log set by set
+  </label>
+</div>
+<div data-by-set class="col-span-2 sm:col-span-3">
+  <p class="text-xs text-ink-muted mb-2">Mark the misses: once one set is marked, the others count as made.</p>
+  <div data-set-rows class="space-y-2">
+    {% for s in f.sets %}
+    {% set sid = pid ~ '-set_' ~ loop.index %}
+    {% set key = 'set_' ~ loop.index %}
+    <div data-set-row="{{ loop.index }}" role="group" aria-label="Set {{ loop.index }}" class="border border-line-light rounded-lg p-2">
+      <div class="flex items-center gap-2">
+        <input type="number" name="{{ key }}_weight" id="{{ sid }}_weight" inputmode="decimal" min="0" step="any" placeholder="{{ f.unit }}"
+               aria-label="Set {{ loop.index }} weight ({{ f.unit }})" value="{{ s.weight }}" class="field w-20 shrink-0 sm:w-full sm:shrink min-w-0">
+        <span class="text-sm text-ink-muted" aria-hidden="true">×</span>
+        <input type="number" name="{{ key }}_reps" id="{{ sid }}_reps" inputmode="numeric" min="1" max="999" placeholder="reps"
+               aria-label="Set {{ loop.index }} reps" value="{{ s.reps }}" class="field w-20 shrink-0 sm:w-full sm:shrink min-w-0">
+        <select name="{{ key }}_result" id="{{ sid }}_result" aria-label="Set {{ loop.index }} result" class="field w-full min-w-0">
+          <option value="">Not marked</option>
+          <option value="made"{% if s.result == 'made' %} selected{% endif %}>Made</option>
+          <option value="missed"{% if s.result == 'missed' %} selected{% endif %}>Missed</option>
+          <option value="skipped">Not done</option>
+        </select>
+      </div>
+      <div data-miss class="mt-2">
+        <div class="flex items-center gap-2">
+          <input type="number" name="{{ key }}_made" id="{{ sid }}_made" inputmode="numeric" min="0" max="998" placeholder="reps made"
+                 aria-label="Set {{ loop.index }} reps made; blank means all but one" value="{{ s.made }}" class="field w-full min-w-0">
+          {% if f.miss_options %}
+          <select name="{{ key }}_miss" id="{{ sid }}_miss" aria-label="Set {{ loop.index }} kind of miss" class="field w-full min-w-0">
+            <option value="">How? (optional)</option>
+            {% for value, label in f.miss_options %}
+            <option value="{{ value }}"{% if s.miss == value %} selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  <button type="button" class="btn-secondary btn-sm mt-2" data-add-set>+ Add a set</button>
+</div>
+{% endif %}
+<div data-whole-entry>
   <label for="{{ pid }}-sets" class="field-label">Sets</label>
-  <input type="number" name="sets_completed" id="{{ pid }}-sets" inputmode="numeric" min="1" max="999" required
+  {# not required where it can be hidden: the browser would refuse the form without saying why #}
+  <input type="number" name="sets_completed" id="{{ pid }}-sets" inputmode="numeric" min="1" max="999"{% if not f.sets %} required{% endif %}
          value="{{ f.sets_completed }}" class="field w-full">
 </div>
-<div>
+<div data-whole-entry>
   <label for="{{ pid }}-reps" class="field-label">Reps per set</label>
   <input type="text" name="reps_per_set" id="{{ pid }}-reps" placeholder="3,3,3"
          value="{{ f.reps_per_set }}" class="field w-full">
 </div>
-<div>
+<div data-whole-entry>
   <label for="{{ pid }}-weight" class="field-label">Weight ({{ f.unit }})</label>
   <input type="number" name="weight_kg" id="{{ pid }}-weight" inputmode="decimal" min="0" step="any"
          value="{{ f.weight_kg }}" class="field w-full">
@@ -24,7 +78,7 @@
   <input type="number" name="rpe" id="{{ pid }}-rpe" inputmode="decimal" min="1" max="10" step="0.5"
          value="{{ f.rpe }}" class="field w-full">
 </div>
-<div>
+<div data-whole-entry>
   {# UX-43: blank "made" stores no make rate; blank "of" means the reps above #}
   <label for="{{ pid }}-makes" class="field-label">Lifts made (optional)</label>
   <div class="flex items-center gap-2">
@@ -39,4 +93,9 @@
   <label for="{{ pid }}-notes" class="field-label">Notes (optional)</label>
   <input type="text" name="technical_notes" id="{{ pid }}-notes" placeholder="e.g. missed jerk catch"
          value="{{ f.notes }}" class="field w-full">
+</div>
+<div class="col-span-2 sm:col-span-3">
+  <label for="{{ pid }}-video" class="field-label">Video link (optional)</label>
+  <input type="url" name="video_url" id="{{ pid }}-video" inputmode="url" maxlength="500" placeholder="https://…" pattern="https?://.+"
+         title="A web address starting with https://" value="{{ f.video_url }}" class="field w-full">
 </div>

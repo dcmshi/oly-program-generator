@@ -3,7 +3,7 @@
 <form hx-post="/program/{{ program_id }}/exercise/{{ row.id }}/swap" class="flex flex-wrap items-center gap-2 mt-1">
   <label for="swap-{{ row.id }}" class="text-xs text-ink-muted">Swap {{ row.exercise_name }} for</label>
   <select id="swap-{{ row.id }}" name="exercise_name"
-          class="text-xs border border-line rounded px-2 py-1 bg-paper max-w-[14rem]">
+          class="text-xs border border-line rounded px-2 py-1 bg-paper w-full sm:w-auto max-w-[14rem]">
     {% for name in options %}<option value="{{ name }}">{{ name }}</option>{% endfor %}
   </select>
   <button type="submit" class="btn-primary btn-sm">Swap</button>
