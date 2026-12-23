@@ -4,6 +4,7 @@
     python tasks.py                  # list the targets
     python tasks.py test             # = make test
     python tasks.py lint typecheck   # several, stopping at the first failure
+    python tasks.py restore FILE=backups/x.dump CONFIRM=yes   # NAME=value, as with make
 
 `make` isn't on PATH on the Windows dev machine, so the test lists and pinned
 tool versions were copied out of the Makefile by hand for every run. This reads
@@ -169,9 +170,25 @@ def run_target(name: str, variables: dict[str, str], targets: dict[str, Target],
     return 0
 
 
+def split_overrides(argv: list[str]) -> tuple[list[str], dict[str, str]]:
+    """(targets, {variable: value}) from `restore FILE=x`. A value is taken as it
+    is: `$` isn't expanded, and a Windows path keeps its backslashes through shlex."""
+    names, overrides = [], {}
+    for arg in argv:
+        if m := re.match(r"([A-Za-z_]\w*)=(.*)$", arg, re.S):
+            overrides[m.group(1)] = m.group(2).replace("$", "$$").replace("\\", "\\\\")
+        else:
+            names.append(arg)
+    return names, overrides
+
+
 def main(argv: list[str] | None = None) -> int:
-    names = sys.argv[1:] if argv is None else argv
+    names, overrides = split_overrides(sys.argv[1:] if argv is None else argv)
     variables, targets = parse_makefile((ROOT / "Makefile").read_text(encoding="utf-8"))
+    if unknown := [n for n in overrides if n not in variables]:
+        print(f"tasks.py: the Makefile has no variable {', '.join(unknown)}", file=sys.stderr)
+        return 2
+    variables.update(overrides)
     if not names or names[0] in ("-h", "--help", "help"):
         print("usage: python tasks.py TARGET [TARGET ...]\n\ntargets (from the Makefile):")
         print("\n".join(f"  {t}" for t in targets if t not in REFUSED and t not in HIDDEN))

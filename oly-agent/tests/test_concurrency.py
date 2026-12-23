@@ -9,8 +9,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from orchestrator import _SpendGuard
 from retrieve import ContextDiversityState, compose_session_context, context_state_for
+from week_scheduler import SpendGuard
 
 from shared import spend
 
@@ -35,7 +35,7 @@ def _run_threads(n: int, fn) -> list:
         return list(pool.map(go, range(n)))
 
 
-# ── _SpendGuard ──────────────────────────────────────────────────────────────
+# ── SpendGuard ──────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("workers", [1, 2, 8])
 def test_guard_admits_the_same_sessions_at_any_concurrency(workers):
@@ -43,7 +43,7 @@ def test_guard_admits_the_same_sessions_at_any_concurrency(workers):
     interleaving, so N workers get exactly the sequential number of sessions:
     the overshoot is one session, never one per worker."""
     cost, limit = 0.25, 10.0                        # exact in binary: no rounding at the limit
-    guard = _SpendGuard(limit)
+    guard = SpendGuard(limit)
     assert guard.try_start()                        # the first session runs alone, as week 1 does
     guard.finish(cost)
 
@@ -59,7 +59,7 @@ def test_guard_admits_the_same_sessions_at_any_concurrency(workers):
 
 
 def test_guard_counts_sessions_in_flight():
-    guard = _SpendGuard(1.0)
+    guard = SpendGuard(1.0)
     assert guard.try_start()
     guard.finish(0.4)
     assert guard.try_start() and guard.try_start()   # 0.4, then 0.4 + 0.4
@@ -72,7 +72,7 @@ def test_guard_alone_is_the_sequential_rule():
     rng = random.Random(17)
     for _ in range(200):
         limit, guard, spent = rng.uniform(0, 5), None, 0.0
-        guard = _SpendGuard(limit)
+        guard = SpendGuard(limit)
         if rng.random() < 0.5:                       # a resumed draft's earlier spend counts
             spent = rng.uniform(0, 3)
             guard.preload(spent, rng.randint(1, 8))
@@ -88,7 +88,7 @@ def test_guard_alone_is_the_sequential_rule():
 
 
 def test_guard_stop_latches_for_every_thread():
-    guard = _SpendGuard(100.0)
+    guard = SpendGuard(100.0)
     assert not guard.stopped()
     _run_threads(4, lambda i: guard.stop() if i == 0 else None)
     assert all(_run_threads(4, lambda _: guard.stopped()))

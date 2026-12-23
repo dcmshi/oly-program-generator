@@ -9,12 +9,12 @@ Handles:
 - Similarity search with pre-filtering for the downstream agent
 """
 
-import hashlib
 import logging
 import re
 import threading
 from collections import OrderedDict
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
+from contextlib import closing
 from typing import Any
 
 import psycopg2
@@ -37,6 +37,7 @@ from shared.constants import (
     VECTOR_SEARCH_CANDIDATE_MULTIPLIER,
     VECTOR_SEARCH_MIN_CANDIDATES,
 )
+from shared.hashing import content_hash
 
 logger = logging.getLogger(__name__)
 
@@ -99,11 +100,11 @@ class VectorLoader:
         return {content_hash: new id}. Ids are matched by hash (UNIQUE), because
         Postgres doesn't promise the order of RETURNING."""
         params: list[Any] = []
-        for chunk, content_hash, embedding in rows:
+        for chunk, digest, embedding in rows:
             params += [
                 chunk.content,
                 chunk.raw_content,
-                content_hash,
+                digest,
                 embedding,
                 source_id,
                 # VARCHAR(300): a long heading line that matched a section-break
@@ -131,7 +132,7 @@ class VectorLoader:
             """,
             params,
         )
-        ids = {content_hash: chunk_id for chunk_id, content_hash in cursor.fetchall()}
+        ids = {digest: chunk_id for chunk_id, digest in cursor.fetchall()}
         missing = [h for _c, h, _e in rows if h not in ids]
         if missing:
             raise RuntimeError(f"INSERT INTO knowledge_chunks returned no id for {len(missing)} of {len(rows)} rows")
@@ -150,13 +151,38 @@ class VectorLoader:
         new_chunks: list[tuple[Chunk, str]] = []  # (chunk, content_hash)
         seen_in_batch: set[str] = set()
         skipped = 0
-        for chunk, content_hash in zip(chunks, hashes, strict=True):
-            if content_hash in existing or content_hash in seen_in_batch:
+        for chunk, digest in zip(chunks, hashes, strict=True):
+            if digest in existing or digest in seen_in_batch:
                 skipped += 1
             else:
-                seen_in_batch.add(content_hash)
-                new_chunks.append((chunk, content_hash))
+                seen_in_batch.add(digest)
+                new_chunks.append((chunk, digest))
         return new_chunks, skipped
+
+    @staticmethod
+    def _stored_ids(cursor, hashes: list[str]) -> dict[str, int]:
+        """{content_hash: id} of the hashes already in knowledge_chunks — one
+        round trip, not one SELECT per chunk."""
+        if not hashes:
+            return {}
+        cursor.execute("SELECT content_hash, id FROM knowledge_chunks WHERE content_hash = ANY(%s)", (hashes,))
+        return {row[0]: row[1] for row in cursor.fetchall()}
+
+    def embed_new_chunks(self, chunks: list[Chunk]) -> dict[str, list[float]]:
+        """{content_hash: vector} for the chunks `load_chunks` would store.
+
+        For a caller holding the chunks of several sections: embed them together,
+        then pass the result to each section's `load_chunks(vectors=…)`, so many
+        small sections share one API call (PERF-19). Stores nothing."""
+        hashes = [content_hash(c.raw_content) for c in chunks]
+        with closing(self.conn.cursor()) as cursor:
+            existing = set(self._stored_ids(cursor, hashes))
+        new, _skipped = self._partition_new_chunks(chunks, hashes, existing)
+        new = [(chunk, h) for chunk, h in new if chunk.content.strip()]
+        if not new:
+            return {}
+        vectors = self._embed_batch(cap_embedding_inputs([chunk.content for chunk, _ in new]))
+        return {h: vec for (_chunk, h), vec in zip(new, vectors, strict=True)}
 
     def load_chunks(
         self,
@@ -164,6 +190,7 @@ class VectorLoader:
         source_id: int,
         run_id: int | None = None,
         structured_loader=None,
+        vectors: Mapping[str, list[float]] | None = None,
     ) -> int:
         """Embed and store chunks in pgvector.
 
@@ -176,6 +203,8 @@ class VectorLoader:
             source_id: FK to the sources table.
             run_id: Optional ingestion run ID for chunk logging/rollback support.
             structured_loader: Required if run_id is provided (used to log chunks).
+            vectors: Embeddings already computed by `embed_new_chunks`, by content
+                hash; a chunk missing there is embedded here.
 
         Returns:
             Number of chunks loaded (excludes duplicates).
@@ -190,14 +219,8 @@ class VectorLoader:
         # a local set so two identical chunks WITHIN this call don't both pass the
         # DB check and then collide on the UNIQUE(content_hash) INSERT after
         # embeddings were already paid for (I-M9).
-        hashes = [hashlib.sha256(c.raw_content.encode()).hexdigest() for c in chunks]
-        existing_ids: dict[str, int] = {}
-        if hashes:
-            cursor.execute(
-                "SELECT content_hash, id FROM knowledge_chunks WHERE content_hash = ANY(%s)",
-                (hashes,),
-            )
-            existing_ids = {row[0]: row[1] for row in cursor.fetchall()}
+        hashes = [content_hash(c.raw_content) for c in chunks]
+        existing_ids = self._stored_ids(cursor, hashes)
         existing = set(existing_ids)
 
         new_chunks, skipped = self._partition_new_chunks(chunks, hashes, existing)
@@ -231,12 +254,16 @@ class VectorLoader:
             return 0
 
         # Step 2: Batch embed all new chunks (capped at the model's input limit).
-        all_embeddings = self._embed_batch(cap_embedding_inputs([chunk.content for chunk, _ in new_chunks]))
+        known = dict(vectors or {})
+        missing = [(chunk, h) for chunk, h in new_chunks if h not in known]
+        if missing:
+            fresh = self._embed_batch(cap_embedding_inputs([chunk.content for chunk, _ in missing]))
+            known.update(zip((h for _chunk, h in missing), fresh, strict=True))
 
         # Step 3: Insert chunks with their embeddings, one statement per commit
         # batch (PERF-24). The log rows go in after the commit: they are written on
         # the structured loader's connection, which can't see the FK target before.
-        rows = [(chunk, h, vec) for (chunk, h), vec in zip(new_chunks, all_embeddings, strict=True)]
+        rows = [(chunk, h, known[h]) for chunk, h in new_chunks]
         for start in range(0, len(rows), self.batch_size):
             batch = rows[start:start + self.batch_size]
             ids = self._insert_chunks(cursor, batch, source_id)
@@ -287,12 +314,35 @@ class VectorLoader:
                 _QUERY_CACHE.move_to_end(key)
                 return cached
         vector = self.embedder.embed_query(text)
+        self._cache_query_vector(key, vector)
+        return vector
+
+    def _cache_query_vector(self, key: tuple[str, str, int, str], vector: list[float]) -> None:
         with _QUERY_CACHE_LOCK:
             _QUERY_CACHE[key] = vector
             _QUERY_CACHE.move_to_end(key)
             while len(_QUERY_CACHE) > self._QUERY_CACHE_MAX:
                 _QUERY_CACHE.popitem(last=False)
-        return vector
+
+    def warm_query_cache(self, texts: list[str]) -> int:
+        """Embed the texts `_embed` has no vector for in one `embed_documents`
+        call and cache them (PERF-4); returns how many were embedded. A provider
+        with its own query encoding (`embed_query` overridden: the local
+        models' query instruction) is left alone — a document vector is not its
+        query vector."""
+        from loaders.embedders import Embedder
+
+        if type(self.embedder).embed_query is not Embedder.embed_query:
+            return 0
+        keys = {t: (self.embedder.provider, self.embedder.model_name, self.embedder.dim, t) for t in texts}
+        with _QUERY_CACHE_LOCK:
+            missing = [t for t, key in keys.items() if key not in _QUERY_CACHE]
+        missing = missing[:self._QUERY_CACHE_MAX]        # more would evict each other
+        if not missing:
+            return 0
+        for text, vector in zip(missing, self.embedder.embed_documents(missing), strict=True):
+            self._cache_query_vector(keys[text], vector)
+        return len(missing)
 
     def _apply_hnsw_query_settings(self, cursor) -> None:
         """Set the HNSW scan knobs for the current transaction (RAG-H5).

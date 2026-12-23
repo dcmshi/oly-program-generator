@@ -32,7 +32,7 @@ def _with_conn(fn, *args, **kwargs):
     try:
         return fn(conn, *args, **kwargs)
     except (psycopg2.DataError, psycopg2.IntegrityError) as e:
-        # A value `pi._check_storable` doesn't know about: the file's fault, so
+        # A value `pi.check_storable` doesn't know about: the file's fault, so
         # the import page says so (BUG-43). Anything else (the database is
         # down, a broken query) isn't, and stays a logged 500.
         conn.rollback()

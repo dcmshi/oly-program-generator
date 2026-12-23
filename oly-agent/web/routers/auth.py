@@ -5,10 +5,14 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+from web import login_throttle
 from web.async_db import async_fetch_one, get_async_pool
-from web.auth import verify_password
+from web.auth import SESSION_VERSION_KEY, verify_password
 from web.deps import get_db, get_settings, limiter
+from web.queries.profile import end_sessions
 from web.queries.setup import any_login_exists
+
+from shared.constants import LOGIN_FAILURE_WINDOW_SECONDS
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -28,6 +32,10 @@ _LOGIN_ERROR_MESSAGES = {
     "logged_out": "You have been signed out.",
     "signup_closed": "New accounts are closed on this server. Ask its owner for one.",
 }
+
+
+_THROTTLED_MESSAGE = ("Too many failed sign-ins for this username. "
+                      f"Try again in {LOGIN_FAILURE_WINDOW_SECONDS // 60} minutes.")
 
 
 async def _signup_open() -> bool:
@@ -64,24 +72,36 @@ async def login_submit(
     conn=Depends(get_db),
 ):
     from web.app import templates
+    username = username.strip()
+    if await login_throttle.is_throttled(username):
+        logger.warning("Login refused — too many failures for one username")
+        return templates.TemplateResponse(request,
+            "login.html",
+            {"request": request, "error": _THROTTLED_MESSAGE, "signup_open": await _signup_open()},
+            status_code=429,
+        )
     row = await async_fetch_one(
         conn,
-        "SELECT id, name, password_hash, is_admin, exercise_preferences FROM athletes WHERE username = $1",
-        username.strip(),
+        "SELECT id, name, password_hash, is_admin, session_version, exercise_preferences "
+        "FROM athletes WHERE username = $1",
+        username,
     )
     # bcrypt takes ~160 ms: off the event loop (PERF-10)
     valid = await asyncio.to_thread(verify_password, password, row["password_hash"] if row else _TIMING_DUMMY_HASH)
     if not valid or not row:
         logger.warning("Failed login attempt — invalid credentials")
+        await login_throttle.record_failure(username)
         return templates.TemplateResponse(request,
             "login.html",
             {"request": request, "error": "Invalid username or password", "signup_open": await _signup_open()},
             status_code=401,
         )
+    await login_throttle.clear_failures(username)
     request.session.clear()   # a fresh login never inherits a previous user's state (COACH-2 acting)
     request.session["athlete_id"] = row["id"]
     request.session["athlete_name"] = row["name"]
     request.session["is_admin"] = bool(row["is_admin"])
+    request.session[SESSION_VERSION_KEY] = row["session_version"]
     from web.units import unit_prefs  # UX-5: the login's display unit / bar
     unit, bar = unit_prefs(((row.get("exercise_preferences") if isinstance(row, dict) else None) or {}).get("prefs"))
     request.session["unit"], request.session["bar_kg"] = unit, bar
@@ -91,7 +111,17 @@ async def login_submit(
 
 @router.post("/logout")
 async def logout(request: Request):
+    """Ends every session of the account, not only this browser's (SEC-1). The
+    session is cleared even when the database can't be reached; a session that
+    was already revoked ends nothing."""
     athlete_name = request.session.get("athlete_name", "unknown")
+    account_id = request.session.get("athlete_id")
+    if account_id:
+        try:
+            async with get_async_pool().acquire() as conn:
+                await end_sessions(conn, int(account_id), int(request.session.get(SESSION_VERSION_KEY) or 0))
+        except Exception as e:
+            logger.error(f"Logout of account {account_id}: its other sessions could not be ended: {e}")
     request.session.clear()
     logger.info(f"Logout: {athlete_name}")
     return RedirectResponse("/login", status_code=303)

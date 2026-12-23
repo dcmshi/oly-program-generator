@@ -48,9 +48,7 @@ from shared.db import execute, fetch_all, get_connection
 from shared.llm import (
     EFFORT_LEVELS,
     THINKING_MODES,
-    billed_cost,
-    estimate_cost,
-    served_tier,
+    response_cost,
     thinking_kwargs,
     usage_tokens,
 )
@@ -151,18 +149,12 @@ class CallRecorder:
                 raise
             elapsed = time.perf_counter() - t0
             usage = usage_tokens(getattr(response, "usage", None))
-            billed = billed_cost(getattr(response, "usage", None))   # OpenRouter's bill, else list price
             self.calls.append(CallRecord(
                 role=role, model=model, elapsed_s=elapsed,
                 input_tokens=usage["input"], output_tokens=usage["output"],
                 cache_read_tokens=usage["cache_read"], cache_creation_tokens=usage["cache_creation"],
                 stop_reason=getattr(response, "stop_reason", None),
-                cost_usd=billed if billed is not None else estimate_cost(
-                    usage["input"], usage["output"], model,
-                    cache_read_tokens=usage["cache_read"],
-                    cache_creation_tokens=usage["cache_creation"],
-                    service_tier=served_tier(getattr(response, "usage", None)),
-                ),
+                cost_usd=response_cost(response, model)[0],
             ))
             return response
         return _recorded

@@ -3,21 +3,19 @@
 Resuming a stopped generation (RESUME-1), split out of orchestrator.py
 (REFAC-1): the plan snapshot stored in `generation_params.resume`, reading it
 back, and reopening the draft (keep the saved sessions, delete the empty ones,
-total the spend so far). The orchestrator re-exports these under their old
-underscored names.
+total the spend so far).
 """
 
 import dataclasses
 import json
 import logging
 from dataclasses import asdict
-from decimal import Decimal
 
 from max_test import MAX_TEST_LABEL
 from models import ProgramPlan, SessionTemplate, WeekTarget
 from program_audit import attach_complex_definitions
 
-from shared.db import execute, fetch_all
+from shared.db import execute, fetch_all, plain_row
 
 logger = logging.getLogger(__name__)
 
@@ -93,8 +91,7 @@ def load_saved_sessions(conn, program_id: int) -> tuple[dict, dict | None, list[
     by_session: dict[int, list[dict]] = {}
     for ex in exercises:
         by_session.setdefault(ex["session_id"], []).append(
-            {k: (float(v) if isinstance(v, Decimal) else v)     # numeric columns arrive as Decimal
-             for k, v in ex.items() if k not in ("id", "session_id", "created_at")})
+            plain_row({k: v for k, v in ex.items() if k not in ("id", "session_id", "created_at")}))
     attach_complex_definitions(conn, [ex for exs in by_session.values() for ex in exs], fetch=fetch_all)
     saved: dict[tuple[int, int], dict] = {}
     max_test, empty = None, []

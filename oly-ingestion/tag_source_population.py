@@ -23,6 +23,7 @@ from pathlib import Path
 import psycopg2
 
 sys.path.insert(0, str(Path(__file__).parent))
+from cli_mode import print_mode
 from config import Settings
 from processors.source_profiles import infer_source_population
 
@@ -41,6 +42,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--apply", action="store_true", help="write the changes (default: dry run)")
     args = parser.parse_args(argv)
+    print_mode(args.apply, "sources.population", how="--apply to write")
     conn = psycopg2.connect(Settings().database_url)
     try:
         cur = conn.cursor()

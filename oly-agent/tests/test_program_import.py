@@ -214,6 +214,20 @@ def test_the_limits_themselves_import():
     assert pi.csvi._to_int("1e999") is None
 
 
+def test_the_clis_refuse_it_before_opening_a_connection(tmp_path):
+    """BUG-43: they used to stop on the database's constraint error."""
+    import import_program_csv
+    import import_program_md
+    md, sheet = tmp_path / "long.md", tmp_path / "long.csv"
+    md.write_text(_md("Back Squat 75% 4x5", weeks=17), encoding="utf-8")
+    header, rest = CSV.split("Week 1 - BASE\n")
+    sheet.write_text(header + "".join(f"Week {n} - BASE\n{rest}" for n in range(1, 18)), encoding="utf-8")
+    for module, path in ((import_program_md, md), (import_program_csv, sheet)):
+        with patch.object(module, "get_connection") as connect, pytest.raises(SystemExit, match="17 weeks"):
+            module.main(["--file", str(path), "--athlete-id", "1"])
+        assert not connect.called
+
+
 def test_a_nul_in_the_program_name_is_refused():
     with pytest.raises(pi.ImportRefused, match="program name"):
         pi.import_program(MagicMock(), 1, "md", MD, "f.md", name="a" + chr(0), phase="accumulation")

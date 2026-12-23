@@ -27,6 +27,8 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+from shared.llm_models import billed_cost, response_cost, usage_tokens
+
 logger = logging.getLogger(__name__)
 
 UNLABELLED_ROLE = "unlabelled"
@@ -154,6 +156,22 @@ def add(**entry) -> None:
             logger.warning(f"spend ledger: could not record {entry.get('kind')} / {entry.get('role')}: {e}")
 
 
+def record_spend(role: str | None, model: str | None, response, *, batch: bool = False) -> None:
+    """One LLM response (COST-2): its tokens, and USD from `response_cost`.
+    A no-op when no ledger is open; never raises."""
+    if not recording() or getattr(response, "usage", None) is None:
+        return
+    try:
+        tokens = usage_tokens(response.usage)
+        usd, billed = response_cost(response, model, batch=batch)
+        add(kind="llm", role=role, model=model, usd=usd,
+            input_tokens=tokens["input"], output_tokens=tokens["output"],
+            cache_read_tokens=tokens["cache_read"], cache_creation_tokens=tokens["cache_creation"],
+            estimated=not billed)
+    except Exception as e:  # noqa: BLE001 — bookkeeping never fails a billed call
+        logger.warning(f"spend ledger: could not record a {role or 'unlabelled'} call: {e}")
+
+
 def record_embedding(model: str | None, usage, *, role: str = "embed") -> None:
     """One embeddings response (`usage.prompt_tokens` / `total_tokens`, and
     `cost` when an OpenRouter-style endpoint bills it)."""
@@ -165,10 +183,9 @@ def record_embedding(model: str | None, usage, *, role: str = "embed") -> None:
         if isinstance(value, int) and not isinstance(value, bool):
             tokens = value
             break
-    extra = getattr(usage, "model_extra", None)
-    billed = extra.get("cost") if isinstance(extra, dict) else None
-    if isinstance(billed, (int, float)) and not isinstance(billed, bool):
-        add(kind="embedding", role=role, model=model, usd=float(billed), input_tokens=tokens)
+    billed = billed_cost(usage)
+    if billed is not None:
+        add(kind="embedding", role=role, model=model, usd=billed, input_tokens=tokens)
         return
     rate = EMBEDDING_PRICING_PER_MTOK.get(model or "")
     add(kind="embedding", role=role, model=model, usd=tokens * (rate or 0.0) / 1_000_000,

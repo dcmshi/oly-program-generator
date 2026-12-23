@@ -38,6 +38,12 @@ EXCERPT_MIN_TERM_CHARS: int = 3        # shorter tokens are not query terms
 EXCERPT_GAP_MARKER: str = " … "        # joins non-adjacent excerpt pieces
 MAX_PRINCIPLES_IN_PROMPT: int = 8   # max active principles sent to LLM
 MAX_RECENT_LOGS_IN_PROMPT: int = 10  # recent training entries shown in prompt
+RECENT_LOG_DAYS: int = 14            # how far back ASSESS reads training logs (the prompt's Recent Training)
+# Fault-exercise lookup (retrieve): one query per family, ≤ this many rows each.
+# jerk + squat too: the jerk fault dip_forward is addressed only by jerk-family
+# exercises, and squat correctives never surfaced without it (audit5-M3).
+FAULT_EXERCISE_FAMILIES: tuple[str, ...] = ("snatch", "clean", "jerk", "squat")
+FAULT_EXERCISES_PER_FAMILY: int = 10
 # Previous Program block (DOG-1e): most-used exercises and last-week top sets
 # summarised from the completed program's session_exercises rows.
 MAX_PREVIOUS_PROGRAM_EXERCISES: int = 8
@@ -115,14 +121,31 @@ BLOCK_WEEKS_DEFAULT_BY_LEVEL: dict[str, dict[str, int]] = {
 # of the level's default length, with a general-prep opener on long plans.
 # Shorter than the minimum is a single block, not a macrocycle.
 MACROCYCLE_WEEKS_MIN: int = 6
+# plan._select_phase_and_duration (REFAC-46; audited in docs/PROGRAMMING_ASSUMPTIONS.md).
+# A meet at least this many whole weeks out gets that phase; nearer than the
+# last one is realization, up to MEET_REALIZATION_WEEKS_MAX weeks long.
+MEET_ACCUMULATION_MIN_WEEKS: int = 8
+MEET_INTENSIFICATION_MIN_WEEKS: int = 4
+MEET_REALIZATION_WEEKS_MAX: int = 3
+BLOCK_WEEKS_FALLBACK: int = 4            # when neither the phase profile nor the goal names a length
+# A first program without a meet: goal → (phase, weeks). Anything else starts at accumulation.
+GOAL_START_PHASES: dict[str, tuple[str, int]] = {
+    "general_strength": ("accumulation",    4),
+    "technique_focus":  ("accumulation",    4),
+    "pr_attempt":       ("intensification", 4),
+    "work_capacity":    ("general_prep",    5),
+    "return_to_sport":  ("general_prep",    3),
+    "competition_prep": ("intensification", 4),
+}
 MACROCYCLE_WEEKS_MAX: int = 52
 MACROCYCLE_WEEKS_DEFAULT: int = 12
 MACROCYCLE_GENERAL_PREP_MIN_WEEKS: int = 16
 
 # ── Training preferences (PLAN-2 §1.4, §3.4, §3.5, §3.8) ─────────
 # Stored under athletes.exercise_preferences["prefs"] (JSONB; "avoid" lives
-# beside it). Read by plan.py (deload cadence), generate.py (warm-up and deload
-# rules in the prompt) and orchestrator.py (max-test session).
+# beside it). Read through prefs.training_preferences by plan.py (deload cadence,
+# volume table), session_prompt.py (warm-up and deload rules) and orchestrator.py
+# (max-test session).
 TRAINING_PREFERENCE_OPTIONS: dict[str, tuple[str, ...]] = {
     "warmups":      ("prescribed", "own"),               # program writes 2–3 warm-up sets / athlete warms up alone
     "deload_style": ("volume", "intensity", "none"),     # last week: cut sets, cut load, or no deload week
@@ -231,6 +254,8 @@ OUTCOME_MAKE_RATE_FULL_MISS: float = 0.25         # 0.75 → 0.50
 OUTCOME_VOLUME_STEP_RPE: float = 0.05             # volume −5 % at RPE deviation 2.0 or more
 OUTCOME_RPE_FULL_MISS: float = 1.0                # 1.0 → 2.0
 OUTCOME_INTENSITY_BOOST_EXCELLENT: float = 2.0    # flat +2 pts
+OUTCOME_VOLUME_MODIFIER_FLOOR: float = 0.4        # the nudges never take a week's volume_modifier below this
+OUTCOME_FEEDBACK_NOTES_MAX: int = 5               # newest athlete notes joined into outcome_summary.athlete_feedback
 
 # ── Trend detection (feedback._compute_trend) ───────────────────
 # Half-average difference needed to call a sequence ascending/descending.
@@ -238,6 +263,8 @@ OUTCOME_INTENSITY_BOOST_EXCELLENT: float = 2.0    # flat +2 pts
 # need a much smaller threshold or every real decline reads as "stable".
 RPE_TREND_THRESHOLD: float = 0.5          # for RPE-deviation sequences
 MAKE_RATE_TREND_THRESHOLD: float = 0.07   # for make-rate (0-1) sequences
+TREND_WINDOW: int = 6                     # the last N logged entries a trend is read from
+TREND_MIN_VALUES: int = 3                 # fewer than this is "stable"
 
 # ── pgvector HNSW query settings ────────────────────────────────
 # A filtered HNSW scan collects ef_search candidates and only THEN applies the
@@ -424,6 +451,15 @@ WEEK_BOUNDARY_FLUSH_FRACTION: float = 0.7
 # header repeated in each piece (chunker._split_table, RAGX-4).
 TABLE_MIN_ROW_SHARE: float = 0.6
 KEEP_TOGETHER_MAX_EXTENSION: float = 1.5   # a keep-together extension may grow a chunk to this × chunk_size, no further (BUG-58)
+BACKFILL_CONTEXT_WINDOW_CHARS: int = 24_000   # backfill_context: the document one context call reads (the ingest allows 60k)
+WEB_MIN_REQUEST_INTERVAL_S: float = 3.0    # web_fetch: least time between two requests to one host (WEB-POLITE)
+WEB_RETRY_AFTER_MAX_S: float = 300.0       # web_fetch: longest Retry-After waited out; beyond it the host is left for the next run
+WEB_ARTICLE_PAUSE_S: float = 1.0           # ingest_web --delay default: pause after an article before the next live request
+WEB_LISTING_PAUSE_S: float = 0.5           # ingest_web: the same after a listing page
+WEB_NEW_ONLY_MAX_INDEX_PAGES: int = 10     # ingest_web --new-only: index pages walked at most
+WEB_GENERIC_MIN_WORDS: int = 400           # ingest_web: a shorter page is a video / podcast landing page
+WEB_ALTERNATE_CAPTURES: int = 6            # ingest_web: earlier Wayback captures tried for a bot-check page
+WEB_PROGRESS_FLUSH_EVERY: int = 10         # ingest_web: successes between two progress-file writes
 WEB_HOST_DOWN_AFTER_URLS: int = 3   # web_fetch: a host is left for the run after this many different URLs in a row fail with 403 / 5xx (BUG-56)
 
 # ── Chunk quarantine (JEV-1a) ──────────────────────────────────────
@@ -431,6 +467,17 @@ WEB_HOST_DOWN_AFTER_URLS: int = 3   # web_fetch: a host is left for the run afte
 # P(junk) reaches this; 0.7 flagged 282 of 4,607 dev-copy chunks (indexes,
 # reference lists, TOCs) with 39/40 confirmed on a Sonnet spot-check.
 JUNK_QUARANTINE_THRESHOLD: float = 0.7
+JUNK_HIGH_CONFIDENCE: float = 0.9        # the run report also counts chunks at or above this
+JUNK_PASSAGE_CHARS: int = 1200           # how much of a chunk Jev reads to call it junk
+
+# ── Jev (TypeSafe) judge calls (UTIL-5) ────────────────────────────
+JEV_CONCURRENCY: int = 8                 # calls in flight per jev_judge.ask_many
+JEV_INPUT_USD_PER_MTOK: float = 0.042    # list price; output is free
+
+# ── Chunk-type relabel (relabel_chunk_types.py) ────────────────────
+RELABEL_BATCH_SIZE: int = 10             # passages per labelling call
+RELABEL_MIN_CONFIDENCE: float = 0.6      # a label below this never replaces the stored one
+RELABEL_PASSAGE_CHARS: int = 1500        # enough to decide the type; keeps a batch under ~4k input tokens
 
 # ── Principle dedupe (JEV-1b / PRIN-DEDUPE) ───────────────────────
 # dedupe_principles.py pairs same-category principles whose name+rationale
@@ -470,7 +517,8 @@ OCR_ECHO_JACCARD: float = 0.6             # 5-word shingle overlap with the prev
 OCR_GARBLED_RATIO_MAX: float = 0.15       # share of non-word tokens tolerated
 OCR_NON_ASCII_RATIO_MAX: float = 0.10     # Cyrillic table headers in translations sit ~2 %
 OCR_VIEW_AGREEMENT_MIN: float = 0.5       # 3-shingle Jaccard between the two views to call them consistent
-OCR_SECOND_VIEW_DPI: int = 200            # first view renders at 150 DPI (_ocr_request)
+OCR_FIRST_VIEW_DPI: int = 150             # group pass: legible at a moderate token cost
+OCR_SECOND_VIEW_DPI: int = 200            # the gate's extra views
 OCR_VIEW_ROTATIONS_DEG: tuple[float, ...] = (1.5, -1.5)   # second / third view: zoom + slight rotation = independent probe
 # OCR-FLIP: a page scanned upside down comes back as real words in reverse
 # order ("the of", "next the to"), which no other signal catches. A page with
@@ -519,7 +567,16 @@ OCR_REQUEST_ATTEMPTS: int = 4
 # per-key limits for Kimi K3 and cuts a 150-page scan from ~25 to ~7 minutes;
 # raise it only if the log shows no 429 retries.
 OCR_CONCURRENCY: int = 4
+OCR_PAGES_PER_REQUEST: int = 5            # one page group; more pages per call loses tail pages to truncation
+OCR_MAX_TOKENS: int = 8_192               # per group, regrown on truncation (five dense pages overran 4,096)
+PDF_TEXT_LAYER_MIN_CHARS: int = 100       # a whole PDF with less extracted text than this is taken for a scan
 CONTEXTUALIZE_CONCURRENCY: int = 6
+# Principle extraction under a provider without Message Batches (PERF-18):
+# sections are queued during the section loop and extracted this many at a time,
+# every PRINCIPLE_FLUSH_SECTIONS queued sections. The checkpoint stays before the
+# first queued section, so the flush size bounds what an abort repeats.
+PRINCIPLE_CONCURRENCY: int = 4
+PRINCIPLE_FLUSH_SECTIONS: int = 24
 # Program generation (AUD-4): week 1 runs first, then weeks 2..N run this many
 # at a time (days in order within a week, one psycopg2 connection per worker).
 # 1 = fully sequential. The pool never opens more workers than the wave has
@@ -537,6 +594,10 @@ GENERATION_MAX_AUTO_RESUMES: int = 3
 # UX-2: a failed generation job links the resumable draft it left, if one
 # was created within this many minutes (a job runs ≤ 10 min).
 STOPPED_DRAFT_LOOKBACK_MINUTES: int = 30
+# SEC-3: this many wrong passwords for one username within the window (counted
+# from the first) close its login until the window ends, whatever the address.
+LOGIN_FAILURE_LIMIT: int = 10
+LOGIN_FAILURE_WINDOW_SECONDS: int = 900
 # UX-16: a lift ratio within this fraction of its target range reads
 # "slightly" high / low on the dashboard, not the same flag as a wide miss.
 LIFT_RATIO_NEAR_TOLERANCE: float = 0.03
@@ -619,6 +680,17 @@ SEX_POPULATIONS: dict[str, str] = {
 # Output budget for the classifier's LLM fallback: one schema-constrained
 # {content_type, confidence, reason} label.
 CLASSIFIER_LLM_MAX_TOKENS: int = 128
+CLASSIFIER_SAMPLE_CHARS: int = 3_000      # how much of a section the LLM / Jev reads — enough to tell its type
+# Heuristic confidences for a section that matched no category. Below
+# CLASSIFIER_LLM_BELOW_CONFIDENCE (and longer than CLASSIFIER_LLM_MIN_CHARS) the
+# LLM decides, which only the ambiguous case reaches: at least
+# CLASSIFIER_SHORT_SECTION_WORDS words and a weak signal.
+CLASSIFIER_LLM_BELOW_CONFIDENCE: float = 0.6
+CLASSIFIER_LLM_MIN_CHARS: int = 100
+CLASSIFIER_SHORT_SECTION_WORDS: int = 50
+CLASSIFIER_AMBIGUOUS_CONFIDENCE: float = 0.55
+CLASSIFIER_SHORT_CONFIDENCE: float = 0.60
+CLASSIFIER_PROSE_CONFIDENCE: float = 0.80
 # relabel_chunk_types.py: one reply labels a group of chunks (index → type).
 RELABEL_MAX_TOKENS: int = 1024
 # DOG-2g: oly-ingestion/mine_accessories.py — a light-model pass that lists the

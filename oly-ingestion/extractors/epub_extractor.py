@@ -14,7 +14,6 @@ def extract_text_from_epub(path: Path) -> list[str]:
     """Extract chapter texts from an EPUB file.
 
     Returns a list of strings, one per chapter/document.
-    Requires ebooklib: pip install ebooklib
 
     Args:
         path: Path to the .epub file.
@@ -29,7 +28,7 @@ def extract_text_from_epub(path: Path) -> list[str]:
     except ImportError:
         raise ImportError(
             "ebooklib is required for EPUB extraction. "
-            "Install it: pip install ebooklib"
+            "It is a dependency in pyproject.toml: run `uv sync` in oly-ingestion/"
         ) from None
 
     book = epub.read_epub(str(path))

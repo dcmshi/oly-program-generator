@@ -4,8 +4,8 @@
 The first slice of AGENT-2: only the two `error` classes the audit finds
 reliably — an empty / missing slot (`slots`) and a week whose competition-lift
 volume is far off the plan (`weekly_volume`). Citation and drift findings wait
-for coach labels (AGENT-0c). Pure functions; the orchestrator runs the
-regeneration (`orchestrator._repair_from_audit`).
+for coach labels (AGENT-0c). Pure functions; the orchestrator runs the round
+(`orchestrator._repair_from_audit`, through `week_scheduler.regenerate_slots`).
 """
 
 from __future__ import annotations

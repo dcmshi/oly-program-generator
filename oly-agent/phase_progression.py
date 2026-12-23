@@ -34,7 +34,7 @@ def decide_next_phase(
     prev_phase: str | None,
     adherence_pct: float,
     avg_make_rate: float | None,
-    avg_rpe_deviation: float,
+    avg_rpe_deviation: float | None,
 ) -> tuple[str, bool, str]:
     """Decide the next training phase.
 
@@ -46,11 +46,12 @@ def decide_next_phase(
     RPE deviation is not excessive; realization always rebuilds with accumulation
     (never repeats peaking, even when overreached — that's the A-H3 fix).
     ``avg_make_rate is None`` means no make rate was logged: the make-rate test is
-    skipped (neutral, like missing RPE), never read as a 0 % make rate (DOG-2h).
+    skipped, never read as a 0 % make rate (DOG-2h). ``avg_rpe_deviation is
+    None`` (no RPE logged) likewise skips the RPE test: it can't hold a phase.
     """
     make_ok = avg_make_rate is None or avg_make_rate >= ADVANCE_MIN_MAKE_RATE
     ready = adherence_pct >= ADVANCE_MIN_ADHERENCE_PCT and make_ok
-    rpe_blocked = avg_rpe_deviation > ADVANCE_MAX_RPE_DEVIATION
+    rpe_blocked = avg_rpe_deviation is not None and avg_rpe_deviation > ADVANCE_MAX_RPE_DEVIATION
 
     if prev_phase not in PHASE_SEQUENCE:
         return "accumulation", False, "cold_start"
@@ -69,7 +70,7 @@ def decide_next_phase(
 def compute_load_deltas(
     adherence_pct: float,
     avg_make_rate: float | None,
-    avg_rpe_deviation: float,
+    avg_rpe_deviation: float | None,
 ) -> tuple[float, float, list[str]]:
     """Next-program load nudges implied by the previous outcome (PLAN-2 §1.8):
     `(volume_delta, intensity_ceiling_delta, labels)`.
@@ -80,7 +81,7 @@ def compute_load_deltas(
     "excellent" boost stays a flat +2 %. The single source for plan (numbers)
     and feedback (labels) — they can't drift. With no make rate logged
     (``avg_make_rate is None``) neither the make-rate cut nor the "excellent"
-    boost applies (DOG-2h).
+    boost applies (DOG-2h); with no RPE logged there is no RPE cut.
     """
     vol_delta = 0.0
     int_delta = 0.0
@@ -95,7 +96,7 @@ def compute_load_deltas(
         d = -round(OUTCOME_INTENSITY_STEP_MAKE_RATE * miss, 1)
         int_delta += d
         labels.append(f"Intensity ceiling {d:+.1f}% (low make rate)")
-    if avg_rpe_deviation > ADJUST_RPE_DEVIATION:
+    if avg_rpe_deviation is not None and avg_rpe_deviation > ADJUST_RPE_DEVIATION:
         miss = min(1.0, (avg_rpe_deviation - ADJUST_RPE_DEVIATION) / OUTCOME_RPE_FULL_MISS)
         d = -round(OUTCOME_VOLUME_STEP_RPE * miss, 3)
         vol_delta += d
@@ -110,7 +111,7 @@ def compute_load_deltas(
 def compute_load_adjustments(
     adherence_pct: float,
     avg_make_rate: float | None,
-    avg_rpe_deviation: float,
+    avg_rpe_deviation: float | None,
 ) -> list[str]:
     """Human-readable nudges for the verdict (see compute_load_deltas)."""
     return compute_load_deltas(adherence_pct, avg_make_rate, avg_rpe_deviation)[2]

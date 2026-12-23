@@ -6,6 +6,7 @@ from eval.openrouter_prices import (
     check_prices,
     compare_price,
     configured_models,
+    ignored_providers,
     parse_endpoints,
     render,
     render_checks,
@@ -88,3 +89,26 @@ def test_check_compares_with_the_endpoint_price_sorting_picks():
         _ep("NoSchema", 0.1, 0.1, schema=False), _ep("Pick", 2.0, 10.0)]}})
     assert compare_price("m/x", (2.0, 10.0), rows).status == "ok"
     assert compare_price("m/x", (0.0, 10.0), rows).status == "drift"
+
+
+def test_pick_skips_unrequested_flex_and_ignored_providers():
+    """Flex is only asked for on OpenAI models, and OPENROUTER_PROVIDER_IGNORE rides on every request."""
+    def ep(tag, inp, out):
+        return {**_ep(tag, inp, out), "tag": tag}
+
+    glm = {"data": {"endpoints": [ep("fireworks/spot/flex", 0.0375, 0.125), ep("inference-net/fp4", 0.04, 0.1),
+                                  ep("wafer/us", 0.042, 0.184), ep("fireworks", 0.15, 0.5)]}}
+    rows = parse_endpoints("z-ai/glm-5.3-flash", glm, ignore=["inference-net"])
+    assert [r.tag for r in rows if r.pick] == ["wafer/us"]
+    assert {r.tag for r in rows if not r.routable} == {"fireworks/spot/flex", "inference-net/fp4"}
+    assert "  - fireworks/spot/f" in render(rows, (1, 1, 1))
+    sol = {"data": {"endpoints": [ep("openai", 2.0, 10.0), ep("openai/flex", 1.0, 5.0)]}}
+    assert [r.tag for r in parse_endpoints("openai/gpt-6.1-sol", sol) if r.pick] == ["openai/flex"]
+
+    client = _client({"z-ai/glm-5.3-flash": glm, "a/only": {"data": {"endpoints": [ep("inference-net/us", 1.0, 5.0)]}}})
+    checks = check_prices(client, {"z-ai/glm-5.3-flash": (0.042, 0.184), "a/only": (1.0, 5.0)}, ignore=["inference-net"])
+    assert [(c.status, c.note.split()[0]) for c in checks] == [("ok", "wafer/us"), ("gone", "no")]
+
+    settings = Settings(llm_provider="openrouter", openrouter_provider_ignore="a, b")
+    assert ignored_providers(settings) == ["a", "b"]
+    assert ignored_providers(Settings(llm_provider="openrouter", openrouter_provider_ignore="none")) == []

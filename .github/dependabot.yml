@@ -1,0 +1,42 @@
+# Weekly update pull requests (UTIL-15). Each one goes through CI; nothing merges itself.
+# `cooldown` leaves a new release out for a week, so a compromised or broken one
+# has time to be pulled. Security updates ignore it.
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /oly-agent
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      agent-minor:
+        update-types: [minor, patch]
+
+  - package-ecosystem: uv
+    directory: /oly-ingestion
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      ingestion-minor:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+
+  # Tailwind only: a new version rewrites static/tailwind.css, so `make css` goes with it
+  - package-ecosystem: npm
+    directory: /oly-agent/web/tailwind
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+
+  # Postgres + pgvector, PgBouncer and Redis are pinned on purpose (RAG-L6, INF-L6):
+  # bump them by hand, together with the CI service image.

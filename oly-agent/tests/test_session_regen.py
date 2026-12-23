@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import session_regen as sr
+import week_scheduler as ws
 from max_test import MAX_TEST_LABEL
 
 from shared.config import Settings
@@ -38,23 +39,23 @@ def _run(outcome_sessions, flagged=(), run_error=None, insert_error=None, **kw):
     outcome = SimpleNamespace(sessions=outcome_sessions, flagged=list(flagged))
     ctx = SimpleNamespace(athlete={"cost_limit_usd": None}, maxes={"snatch": 100.0}, active_goal=None)
     old = {"exercises": [{"exercise_name": "Snatch", "sets": 3, "reps": 2, "intensity_pct": 80}]}
+    fetch = MagicMock(side_effect=_fetch_all(**kw))
     with patch.object(sr, "get_connection", return_value=MagicMock()), \
-         patch.object(sr, "fetch_all", side_effect=_fetch_all(**kw)), \
-         patch.object(sr, "_make_vector_loader", return_value=None), \
+         patch.object(sr, "fetch_all", fetch), patch.object(ws, "fetch_all", fetch), \
+         patch.object(sr, "make_vector_loader", return_value=None), \
          patch.object(sr.program_store, "exercise_lookup", return_value={}), \
          patch.object(sr.program_store, "insert_session", return_value=(901, []), side_effect=insert_error) as insert, \
          patch.object(sr, "assess", return_value=ctx), \
          patch.object(sr, "apply_constraints", side_effect=lambda c, _k: c), \
-         patch.object(sr, "_plan_or_resume", return_value=(plan, None)), \
+         patch.object(sr, "plan_or_resume", return_value=(plan, None)), \
          patch.object(sr, "load_saved_sessions", return_value=({(3, 2): old}, None, [])), \
          patch.object(sr, "retrieve", return_value=MagicMock(available_exercises=[], fault_exercises={})), \
          patch.object(sr, "create_llm_client", return_value=None), \
-         patch.object(sr, "_schedule_weeks", return_value=[(SimpleNamespace(week_number=1), 1),
-                                                           (SimpleNamespace(week_number=3), 1),
-                                                           (SimpleNamespace(week_number=4), 1)]), \
-         patch.object(sr, "_run_weeks", return_value=[outcome], side_effect=run_error) as run_weeks, \
-         patch.object(sr, "_audit_program", return_value=None) as audit, \
-         patch.object(sr, "execute") as execute:
+         patch.object(ws, "schedule_weeks", return_value=[ws.ScheduledWeek(SimpleNamespace(week_number=w), 1)
+                                                          for w in (1, 3, 4)]), \
+         patch.object(ws, "run_weeks", return_value=[outcome], side_effect=run_error) as run_weeks, \
+         patch.object(sr, "audit_and_store", return_value=None) as audit, \
+         patch.object(sr, "execute") as execute, patch.object(ws, "execute", execute):
         result = sr.regenerate_session(1, Settings(), 50, 3, 2, note="no jerks")
     return result, execute, insert, run_weeks, audit
 

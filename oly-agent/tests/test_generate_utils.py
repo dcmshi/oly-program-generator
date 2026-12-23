@@ -25,10 +25,12 @@ from generate import (
     parse_llm_response,
     validate_exercise_names,
 )
-from models import AthleteContext, BlockAnchor, RetrievalContext, SessionTemplate, WeekTarget
+from models import AthleteContext, BlockAnchor, ProgramPlan, RetrievalContext, SessionTemplate, WeekTarget
 from session_prompt import build_session_prompt
 
+from shared.config import Settings
 from shared.constants import MAX_RECENT_LOGS_IN_PROMPT
+from shared.llm import LLMErrorResponse
 
 # ── Prompt builder helpers ────────────────────────────────────
 
@@ -75,16 +77,19 @@ def _chunk(id_, chunk_type, text):
     return {"id": id_, "chunk_type": chunk_type, "raw_content": text, "similarity": 0.8}
 
 
+def _make_plan(phase="accumulation", duration_weeks=4, sessions_per_week=4):
+    return ProgramPlan(phase=phase, duration_weeks=duration_weeks, sessions_per_week=sessions_per_week,
+                       deload_week=None, weekly_targets=[], session_templates=[], active_principles=[])
+
+
 def _make_prompt(athlete=None, retrieval=None, **kwargs):
     athlete = athlete or _make_athlete()
     retrieval = retrieval or _make_retrieval()
     week_target = WeekTarget(1, 1.0, 72.0, 82.0, 18, [2, 4], False)
     session_tmpl = SessionTemplate(1, "Snatch + Squat", "snatch", ["squat"], 0.30)
     return build_session_prompt(
-        athlete, week_target, session_tmpl, retrieval,
-        week_number=1, duration_weeks=4,
+        athlete, _make_plan(), week_target, session_tmpl, retrieval,
         already_prescribed=[], session_rep_target=6, cumulative_comp_reps=0,
-        phase="accumulation",
         **kwargs,
     )
 
@@ -115,10 +120,8 @@ def test_remaining_budget_is_weekly_not_session():
     week_target = WeekTarget(1, 1.0, 72.0, 82.0, 18, [2, 4], False)  # 18 comp reps/week
     session_tmpl = SessionTemplate(1, "Snatch + Squat", "snatch", ["squat"], 0.30)
     prompt = build_session_prompt(
-        _make_athlete(), week_target, session_tmpl, _make_retrieval(),
-        week_number=1, duration_weeks=4,
+        _make_athlete(), _make_plan(), week_target, session_tmpl, _make_retrieval(),
         already_prescribed=[], session_rep_target=6, cumulative_comp_reps=10,
-        phase="accumulation",
     )
     # weekly budget: 18 - 10 = 8 remaining (old buggy value would be max(0, 6-10)=0)
     assert "Remaining weekly rep budget: 8" in prompt
@@ -208,10 +211,8 @@ def test_prompt_shows_plan_sessions_per_week():
     athlete.athlete["sessions_per_week"] = 2
     athlete.sessions_per_week = 2
     prompt = build_session_prompt(
-        athlete, week_target, session_tmpl, _make_retrieval(),
-        week_number=1, duration_weeks=4,
+        athlete, _make_plan(sessions_per_week=3), week_target, session_tmpl, _make_retrieval(),
         already_prescribed=[], session_rep_target=6, cumulative_comp_reps=0,
-        phase="accumulation", sessions_per_week=3,
     )
     assert "Sessions/week: 3" in prompt
     assert "Sessions/week: 2" not in prompt
@@ -508,6 +509,16 @@ def test_multiple_weak_lifts_all_named():
     assert "reduce intensity on those lifts" in prompt
 
 
+def test_a_previous_block_without_rpe_or_make_rates_says_not_logged():
+    prog = {"phase": "accumulation", "duration_weeks": 4,
+            "outcome_summary": {"adherence_pct": 90, "avg_make_rate": None, "avg_rpe_deviation": None}}
+    prompt = _make_prompt(_make_athlete(previous_program=prog))
+    assert "  Avg RPE deviation: not logged\n" in prompt
+    assert "  Avg make rate on competition lifts: not logged\n" in prompt
+    prog["outcome_summary"]["avg_rpe_deviation"] = 0.0             # logged, and on target
+    assert "  Avg RPE deviation: +0.00\n" in _make_prompt(_make_athlete(previous_program=prog))
+
+
 # ── build_session_prompt: fault cross-reference (Group C) ────
 
 def _fault_ex(name, faults_addressed, purpose="Corrects the fault"):
@@ -730,7 +741,7 @@ _VALID_SESSION = [{
 
 
 def _make_settings(retries=1, parse_retries=1):
-    return SimpleNamespace(
+    return Settings(
         max_generation_retries=retries,
         max_parse_retries=parse_retries,
         generation_model="claude-sonnet-4-6",
@@ -928,14 +939,24 @@ def test_generate_keeps_temperature_and_omits_thinking_on_sonnet_4_6():
     assert result.cache_read_tokens == 0   # MagicMock usage has no int cache fields
 
 
-def test_generation_log_prices_at_the_logged_model():
-    from generate import _log_generation
-
+def _logged_cost(model: str, **usage) -> tuple[float, float]:
+    """(the generation_log row's cost, the result's) for one attempt with this usage."""
+    from unittest.mock import patch
+    reply = MagicMock(content=[MagicMock(text=json.dumps(_VALID_SESSION))], stop_reason="end_turn",
+                      usage=SimpleNamespace(model_extra={}, **usage))
     conn = MagicMock()
     cursor = conn.cursor.return_value.__enter__.return_value
-    _log_generation(conn, 1, 1, 1, 1, "claude-sonnet-5", "p", "r", None, 1_000_000, 0, "success")
-    params = cursor.execute.call_args.args[1]
-    assert abs(params[10] - 2.0) < 1e-9        # $2/MTok input on Sonnet 5 (was $3 flat)
+    settings = Settings(max_generation_retries=1, max_parse_retries=0, retry_delay_seconds=0, generation_model=model)
+    with patch("generate.create_message_with_retries", return_value=reply), \
+         patch("generate.validate_session", return_value=MagicMock(is_valid=True, errors=[], warnings=[])):
+        result = generate_session_with_retries("p", MagicMock(), settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1, conn)
+    (row,) = [c.args[1] for c in cursor.execute.call_args_list if "INSERT INTO generation_log" in c.args[0]]
+    return row[10], result.cost_usd
+
+
+def test_generation_log_prices_at_the_logged_model():
+    row, result = _logged_cost("claude-sonnet-5", input_tokens=1_000_000, output_tokens=0)
+    assert abs(row - 2.0) < 1e-9 and result == row        # $2/MTok input on Sonnet 5 (was $3 flat)
 
 
 # ── DOG-1: recent logs are summarised per (date, exercise), not shown raw ─────
@@ -1276,7 +1297,7 @@ def test_generate_with_retries_threads_retrieval_set_into_every_log_row():
                                '"rpe_target": 7.5, "selection_rationale": "[C1]", "source_principle_ids": []}]')],
         usage=MagicMock(input_tokens=10, output_tokens=5),
     )
-    settings = MagicMock(max_generation_retries=1, max_parse_retries=1, retry_delay_seconds=0,
+    settings = Settings(max_generation_retries=1, max_parse_retries=1, retry_delay_seconds=0,
                          generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
     rset = [{"label": "C1", "id": 7}]
     with patch("generate._log_generation") as log, patch("generate.validate_session") as val:
@@ -1345,9 +1366,9 @@ def test_deload_rule_lives_in_the_dynamic_part():
     retrieval = _make_retrieval()
     deload = WeekTarget(4, 0.6, 60.0, 70.0, 10, [1, 3], True)
     prompt = build_session_prompt(
-        _make_athlete(), deload, SessionTemplate(1, "Snatch + Squat", "snatch", ["squat"], 0.30), retrieval,
-        week_number=4, duration_weeks=4, already_prescribed=[], session_rep_target=4, cumulative_comp_reps=0,
-        phase="accumulation",
+        _make_athlete(), _make_plan(), deload,
+        SessionTemplate(1, "Snatch + Squat", "snatch", ["squat"], 0.30), retrieval,
+        already_prescribed=[], session_rep_target=4, cumulative_comp_reps=0,
     )
     from session_prompt import split_prompt_for_caching
 
@@ -1388,7 +1409,7 @@ def test_generate_sends_cached_blocks_for_a_real_prompt():
                                '"rpe_target": 7.5, "selection_rationale": "x", "source_principle_ids": []}]')],
         usage=MagicMock(input_tokens=10, output_tokens=5),
     )
-    settings = MagicMock(max_generation_retries=1, max_parse_retries=1, retry_delay_seconds=0,
+    settings = Settings(max_generation_retries=1, max_parse_retries=1, retry_delay_seconds=0,
                          generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
     with patch("generate._log_generation"), patch("generate.validate_session") as val:
         val.return_value = MagicMock(is_valid=True, warnings=[], errors=[])
@@ -1425,10 +1446,9 @@ def test_prompt_warmup_and_deload_rules_follow_preferences():
     ctx = _make_athlete()
     ctx.athlete["exercise_preferences"] = {"prefs": {"warmups": "own", "deload_style": "intensity"}}
     own = build_session_prompt(
-        ctx, WeekTarget(4, 0.6, 65.0, 73.0, 12, [2, 4], True),
+        ctx, _make_plan(), WeekTarget(4, 0.6, 65.0, 73.0, 12, [2, 4], True),
         SessionTemplate(1, "Snatch + Squat", "snatch", ["squat"], 0.30), _make_retrieval(),
-        week_number=4, duration_weeks=4, already_prescribed=[], session_rep_target=6,
-        cumulative_comp_reps=0, phase="accumulation",
+        already_prescribed=[], session_rep_target=6, cumulative_comp_reps=0,
     )
     assert "warms up on their own" in own and "Include 2-3 warmup sets" not in own
     assert "intensity deload" in own
@@ -1522,13 +1542,13 @@ def _golden_rich_prompt():
          "intensity_pct": None, "intensity_reference": "bodyweight"} for d in (1, 2)
     ] + [{"day_number": 2, "exercise_name": "Snatch", "sets": 5, "reps": 2, "intensity_pct": 75}]
     return build_session_prompt(
-        athlete, WeekTarget(5, 0.6, 65.0, 73.0, 30, [2, 3], True),
+        athlete, _make_plan("realization", 5, 4), WeekTarget(5, 0.6, 65.0, 73.0, 30, [2, 3], True),
         SessionTemplate(3, "Snatch Variations", "snatch", ["pull", "squat"], 0.2, notes="light day",
                         accessory_families=["press", "core"]),
-        retrieval, week_number=5, duration_weeks=5, already_prescribed=already,
+        retrieval, already_prescribed=already,
         session_rep_target=8, cumulative_comp_reps=10,
         effective_maxes={"snatch": 115.0, "clean_and_jerk": 140.0, "back_squat": 190.0, "clean_pull": 160.0},
-        phase="realization", sessions_per_week=4, active_principles=principles,
+        active_principles=principles,
         context_chunks=chunks,
         block_anchor=BlockAnchor(templates={3: "Snatch 5x2 @75%; Snatch Pull 4x3 @95%"}),
     )
@@ -1545,9 +1565,9 @@ def _golden_minimal_prompt():
     athlete.athlete["exercise_preferences"] = None
     athlete.maxes = {"snatch": 100.0}
     return build_session_prompt(
-        athlete, WeekTarget(4, 0.6, 60.0, 70.0, 10, [1, 3], True),
+        athlete, _make_plan("unspecified"), WeekTarget(4, 0.6, 60.0, 70.0, 10, [1, 3], True),
         SessionTemplate(1, "Snatch + Squat", "snatch", [], 0.30), retrieval,
-        week_number=4, duration_weeks=4, already_prescribed=[], session_rep_target=4,
+        already_prescribed=[], session_rep_target=4,
         cumulative_comp_reps=0,
         context_chunks=[_chunk(5, "periodization", "Rationale one."), _chunk(6, "concept", "Rationale two.")],
     )
@@ -1612,16 +1632,11 @@ def test_prilepin_section_follows_the_week_and_counts_per_session():
 # ── AUD-6: per-attempt cache-aware cost + validation warnings in generation_log ─
 
 def test_log_generation_prices_cache_tokens():
-    from generate import _log_generation
-
     from shared.llm import estimate_cost
-    conn = MagicMock()
-    cursor = conn.cursor.return_value.__enter__.return_value
-    _log_generation(conn, 1, 1, 1, 1, "claude-sonnet-5", "p", "r", None, 1_000, 500, "success",
-                    cache_read_tokens=1_000_000, cache_creation_tokens=200_000)
-    cost = cursor.execute.call_args.args[1][10]
+    cost, result = _logged_cost("claude-sonnet-5", input_tokens=1_000, output_tokens=500,
+                                cache_read_input_tokens=1_000_000, cache_creation_input_tokens=200_000)
     expected = estimate_cost(1_000, 500, "claude-sonnet-5", cache_read_tokens=1_000_000, cache_creation_tokens=200_000)
-    assert abs(cost - expected) < 1e-12
+    assert abs(cost - expected) < 1e-12 and result == cost
     assert cost > estimate_cost(1_000, 500, "claude-sonnet-5") + 0.5   # 1M cached reads ≈ $0.20, 200k writes ≈ $0.50
 
 
@@ -1635,12 +1650,97 @@ def test_log_generation_stores_warnings_beside_the_parsed_exercises():
     params = cursor.execute.call_args.args[1]
     assert json.loads(params[7]) == {"exercises": exercises,
                                      "_validation_warnings": ["Estimated duration 95 min exceeds available 90 min"],
-                                     "_dosing_edits": None}
+                                     "_dosing_edits": None, "_cache_read_tokens": 0, "_cache_creation_tokens": 0}
     assert params[12] is None                       # validation_errors untouched
     _log_generation(conn, 1, 1, 1, 1, "m", "p", "r", exercises, 10, 5, "validation_error", validation_errors=["x"])
     assert json.loads(cursor.execute.call_args.args[1][7])["_validation_warnings"] is None   # Step 5 didn't run
-    _log_generation(conn, 1, 1, 1, 1, "m", "p", "r", None, 10, 5, "parse_error")
-    assert cursor.execute.call_args.args[1][7] is None
+    _log_generation(conn, 1, 1, 1, 1, "m", "p", "r", None, 0, 0, "failed")
+    assert cursor.execute.call_args.args[1][7] is None                                       # an unpaid call
+
+
+def test_log_generation_keeps_cache_tokens_and_an_empty_sessions_record():
+    """PERF-5: the cache counts are stored on every paid attempt, parsed or not.
+    REFAC-31: an empty exercise list dropped its warnings and dosing edits."""
+    from generate import _log_generation
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+
+    def logged(parsed, status, **kw):
+        _log_generation(conn, 1, 1, 1, 1, "m", "p", "r", parsed, 10, 5, status, **kw)
+        return json.loads(cursor.execute.call_args.args[1][7])
+
+    cache = {"_cache_read_tokens": 900, "_cache_creation_tokens": 40}
+    assert logged(None, "parse_error", cache_read_tokens=900, cache_creation_tokens=40) == cache
+    assert logged([], "validation_error", cache_read_tokens=900, cache_creation_tokens=40,
+                  validation_warnings=["w"], dosing_edits=["e"]) == {
+        "exercises": [], "_validation_warnings": ["w"], "_dosing_edits": ["e"], **cache}
+
+
+def test_a_session_whose_calls_all_failed_says_so():
+    """REFAC-31: exhausted API failures were reported as "parse failure"."""
+    from unittest.mock import patch
+    settings = _make_settings(retries=2, parse_retries=0)
+    with patch("generate.create_message_with_retries", side_effect=LLMErrorResponse({"message": "upstream 503"})):
+        result = _call_generate(MagicMock(), settings)
+    assert result.status == "failed" and result.cost_usd == 0
+    assert "upstream 503" in result.error_message and "parse failure" not in result.error_message
+
+
+def test_a_programming_error_in_a_call_is_not_retried():
+    """REFAC-31: `except Exception` slept on and re-ran a TypeError until the retries ran out."""
+    from unittest.mock import patch
+
+    import pytest
+    with patch("generate.create_message_with_retries", side_effect=TypeError("bug")) as create, \
+         patch("time.sleep") as slept, pytest.raises(TypeError):
+        _call_generate(MagicMock(), _make_settings(retries=3))
+    assert create.call_count == 1 and not slept.called
+
+
+def test_call_failures_the_session_retries():
+    """Every way a call itself can fail is retried: API error, connection,
+    deadline, an unreadable 200 body, a refusal."""
+    from unittest.mock import patch
+
+    import anthropic
+    import httpx
+
+    from shared.llm import LLMDeadlineExceeded, LLMRefusal
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/messages")
+    failures = [anthropic.APIConnectionError(request=request), anthropic.APITimeoutError(request=request),
+                anthropic.BadRequestError("bad", response=httpx.Response(400, request=request), body=None),
+                LLMDeadlineExceeded("late"), LLMRefusal("no"), json.JSONDecodeError("cut off", "", 0)]
+    ok = _make_llm_response(json.dumps(_VALID_SESSION))
+    for failure in failures:
+        with patch("generate.create_message_with_retries", side_effect=[failure, ok]):
+            result = _call_generate(MagicMock())
+        assert (result.status, result.attempt_number) == ("success", 2), failure
+
+
+def test_marking_the_kept_attempt_never_rolls_back_the_callers_work():
+    """REFAC-40: a failed marker rolled back everything uncommitted on the connection."""
+    from generate import _mark_kept_attempt
+
+    def conn_failing_on(*needles):
+        conn = MagicMock()
+
+        def execute(sql, params=None):
+            if any(n in sql for n in needles):
+                raise RuntimeError("db")
+        conn.cursor.return_value.__enter__.return_value.execute.side_effect = execute
+        conn.cursor.return_value.__exit__.return_value = False
+        return conn
+
+    conn = conn_failing_on("UPDATE generation_log")
+    _mark_kept_attempt(conn, 1, 1, 1, 1)
+    sent = [c.args[0] for c in conn.cursor.return_value.__enter__.return_value.execute.call_args_list]
+    assert sent[0] == "SAVEPOINT kept_marker" and sent[-1] == "ROLLBACK TO SAVEPOINT kept_marker"
+    conn.rollback.assert_not_called()
+    conn.commit.assert_not_called()
+
+    aborted = conn_failing_on("SAVEPOINT")                 # the transaction was already aborted
+    _mark_kept_attempt(aborted, 1, 1, 1, 1)
+    aborted.rollback.assert_called_once()
 
 
 def test_generate_logs_each_attempts_cache_tokens_and_warnings():
@@ -1658,7 +1758,7 @@ def test_generate_logs_each_attempts_cache_tokens_and_warnings():
         MagicMock(content=reply, stop_reason="end_turn", usage=SimpleNamespace(
             input_tokens=120, output_tokens=60, cache_read_input_tokens=4_000, cache_creation_input_tokens=0)),
     ]
-    settings = MagicMock(max_generation_retries=2, max_parse_retries=1, retry_delay_seconds=0,
+    settings = Settings(max_generation_retries=2, max_parse_retries=1, retry_delay_seconds=0,
                          generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
     invalid = MagicMock(is_valid=False, errors=["too heavy"], warnings=["w1"])
     valid = MagicMock(is_valid=True, errors=[], warnings=["w2"])
@@ -1690,7 +1790,7 @@ def test_a_validation_retry_repairs_the_previous_attempt():
     from unittest.mock import patch
 
     client = _client_with(2)
-    settings = MagicMock(max_generation_retries=2, max_parse_retries=0, retry_delay_seconds=0,
+    settings = Settings(max_generation_retries=2, max_parse_retries=0, retry_delay_seconds=0,
                          generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
     invalid = MagicMock(is_valid=False, errors=["Snatch at 75% exceeds week ceiling 69%"], warnings=[])
     valid = MagicMock(is_valid=True, errors=[], warnings=[])
@@ -1706,7 +1806,7 @@ def test_exhausted_retries_save_the_best_storable_candidate_flagged():
     from unittest.mock import patch
 
     client = _client_with(2)
-    settings = MagicMock(max_generation_retries=2, max_parse_retries=0, retry_delay_seconds=0,
+    settings = Settings(max_generation_retries=2, max_parse_retries=0, retry_delay_seconds=0,
                          generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
     two = MagicMock(is_valid=False, errors=["a", "b"], warnings=[])
     one = MagicMock(is_valid=False, errors=["a"], warnings=[])
@@ -1722,7 +1822,7 @@ def test_a_flagged_session_marks_its_kept_attempt_in_generation_log():
     from unittest.mock import patch
 
     client = _client_with(2)
-    settings = MagicMock(max_generation_retries=2, max_parse_retries=0, retry_delay_seconds=0,
+    settings = Settings(max_generation_retries=2, max_parse_retries=0, retry_delay_seconds=0,
                          generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
     two = MagicMock(is_valid=False, errors=["a", "b"], warnings=[])
     one = MagicMock(is_valid=False, errors=["a"], warnings=[])
@@ -1744,7 +1844,7 @@ def test_a_refused_reply_still_counts_its_tokens():
     from shared.llm import LLMRefusal
 
     client = _client_with(2)
-    settings = MagicMock(max_generation_retries=2, max_parse_retries=0, retry_delay_seconds=0,
+    settings = Settings(max_generation_retries=2, max_parse_retries=0, retry_delay_seconds=0,
                          generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
     valid = MagicMock(is_valid=True, errors=[], warnings=[])
     real_text = __import__("generate").message_text
@@ -1772,7 +1872,7 @@ def test_no_attempt_starts_past_the_job_deadline():
     from unittest.mock import patch
 
     client = _client_with(1)
-    settings = MagicMock(max_generation_retries=2, max_parse_retries=0, retry_delay_seconds=0,
+    settings = Settings(max_generation_retries=2, max_parse_retries=0, retry_delay_seconds=0,
                          generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
     with patch("generate._log_generation"):
         result = generate_session_with_retries("p", client, settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1,
@@ -1799,7 +1899,7 @@ def test_a_call_near_the_deadline_is_sent_once_with_the_time_left_as_its_timeout
     assert near["deadline"] == near_deadline
 
     client = _client_with(1)
-    settings = MagicMock(max_generation_retries=1, max_parse_retries=0, retry_delay_seconds=0,
+    settings = Settings(max_generation_retries=1, max_parse_retries=0, retry_delay_seconds=0,
                          generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
     valid = MagicMock(is_valid=True, errors=[], warnings=[])
     with patch("generate._log_generation"), patch("generate.validate_session", return_value=valid):
@@ -1833,7 +1933,7 @@ def test_a_rate_limit_storm_near_the_deadline_ends_the_session_inside_it():
     deadline = now[0] + 40
     client = MagicMock()
     client.messages.create.side_effect = rate_limited
-    settings = MagicMock(max_generation_retries=6, max_parse_retries=0, retry_delay_seconds=2,
+    settings = Settings(max_generation_retries=6, max_parse_retries=0, retry_delay_seconds=2,
                          generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
     with patch("generate._log_generation"), patch("time.sleep", sleep), \
          patch("time.monotonic", lambda: now[0]):
@@ -1862,11 +1962,11 @@ def test_the_pause_between_attempts_never_passes_the_deadline():
 
     # every pause of a failing session, and every call, sees the deadline
     client = MagicMock()
-    settings = MagicMock(max_generation_retries=3, max_parse_retries=0, retry_delay_seconds=1000,
+    settings = Settings(max_generation_retries=3, max_parse_retries=0, retry_delay_seconds=1000,
                          generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
     deadline = _time.monotonic() + 5
     with patch("generate._log_generation"), patch("time.sleep") as slept, \
-         patch("generate.create_message_with_retries", side_effect=RuntimeError("down")) as create:
+         patch("generate.create_message_with_retries", side_effect=LLMErrorResponse({"message": "down"})) as create:
         generate_session_with_retries("p", client, settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1, MagicMock(),
                                       deadline=deadline)
     assert slept.call_count == 3 and all(0 < c.args[0] <= 5 for c in slept.call_args_list)
@@ -1878,7 +1978,7 @@ def test_an_unstorable_candidate_is_never_saved():
     from unittest.mock import patch
 
     client = _client_with(1)
-    settings = MagicMock(max_generation_retries=1, max_parse_retries=0, retry_delay_seconds=0,
+    settings = Settings(max_generation_retries=1, max_parse_retries=0, retry_delay_seconds=0,
                          generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
     bad = MagicMock(is_valid=False, errors=["Snatch is in athlete's avoid list"], warnings=[])
     athlete = {"exercise_preferences": {"avoid": ["Snatch"]}}
@@ -1892,7 +1992,7 @@ def test_dosing_runs_before_validation_and_is_logged():
     from unittest.mock import patch
 
     client = _client_with(1)
-    settings = MagicMock(max_generation_retries=1, max_parse_retries=0, retry_delay_seconds=0,
+    settings = Settings(max_generation_retries=1, max_parse_retries=0, retry_delay_seconds=0,
                          generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
     week = {"intensity_floor": 60, "intensity_ceiling": 70, "reps_per_set_range": [3, 5]}
     seen = {}
@@ -1925,10 +2025,10 @@ def test_generate_api_error_row_has_no_cache_tokens():
                          '"rpe_target": 7.5, "selection_rationale": "x", "source_principle_ids": []}]}')]
     client.messages.create.return_value = MagicMock(content=ok, stop_reason="end_turn", usage=SimpleNamespace(
         input_tokens=1, output_tokens=1, cache_read_input_tokens=7, cache_creation_input_tokens=9))
-    settings = MagicMock(max_generation_retries=1, max_parse_retries=1, retry_delay_seconds=0,
+    settings = Settings(max_generation_retries=1, max_parse_retries=1, retry_delay_seconds=0,
                          generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
     with patch("generate._log_generation") as log, \
-         patch("generate.create_message_with_retries", side_effect=[RuntimeError("down"), client.messages.create()]), \
+         patch("generate.create_message_with_retries", side_effect=[LLMErrorResponse({"message": "down"}), client.messages.create()]), \
          patch("generate.validate_session", return_value=MagicMock(is_valid=True, errors=[], warnings=[])):
         generate_session_with_retries("p", client, settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1, MagicMock())
     first, second = log.call_args_list
@@ -1963,7 +2063,7 @@ def test_generate_logs_and_returns_the_openrouter_bill():
                                 cache_creation_input_tokens=0, model_extra={"cost": cost} if cost else {})
         return MagicMock(content=ok, stop_reason="end_turn", usage=usage)
 
-    settings = MagicMock(max_generation_retries=1, max_parse_retries=1, retry_delay_seconds=0,
+    settings = Settings(max_generation_retries=1, max_parse_retries=1, retry_delay_seconds=0,
                          generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
     invalid = MagicMock(is_valid=False, errors=["too heavy"], warnings=[])
     valid = MagicMock(is_valid=True, errors=[], warnings=[])
@@ -1972,7 +2072,7 @@ def test_generate_logs_and_returns_the_openrouter_bill():
          patch("generate.validate_session", side_effect=[invalid, valid]):
         result = generate_session_with_retries("p", MagicMock(), settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1,
                                                MagicMock())
-    assert [c.kwargs["billed_usd"] for c in log.call_args_list] == [0.002, 0.003]
+    assert [c.kwargs["cost_usd"] for c in log.call_args_list] == [0.002, 0.003]
     assert abs(result.cost_usd - 0.005) < 1e-12
 
     with patch("generate._log_generation") as log, \
@@ -1981,7 +2081,7 @@ def test_generate_logs_and_returns_the_openrouter_bill():
         result = generate_session_with_retries("p", MagicMock(), settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1,
                                                MagicMock())
     from shared.llm import estimate_cost
-    assert log.call_args.kwargs["billed_usd"] is None and result.cost_usd == estimate_cost(10, 5, "m") > 0
+    assert log.call_args.kwargs["cost_usd"] == result.cost_usd == estimate_cost(10, 5, "m") > 0
 
 
 def test_result_cost_is_the_sum_of_its_log_rows_and_a_failed_call_carries_no_tier():
@@ -1997,20 +2097,18 @@ def test_result_cost_is_the_sum_of_its_log_rows_and_a_failed_call_carries_no_tie
 
     from shared.llm import estimate_cost
     model = "openai/gpt-6.1-sol"
-    settings = MagicMock(max_generation_retries=3, max_parse_retries=0, retry_delay_seconds=1,
+    settings = Settings(max_generation_retries=3, max_parse_retries=0, retry_delay_seconds=1,
                          generation_model=model, generation_max_tokens=100, generation_temperature=0.3)
     conn = MagicMock()
     cursor = conn.cursor.return_value.__enter__.return_value
     invalid = MagicMock(is_valid=False, errors=["too heavy"], warnings=[])
     valid = MagicMock(is_valid=True, errors=[], warnings=[])
-    import generate
-    with patch("generate._log_generation", wraps=generate._log_generation) as log, patch("time.sleep") as slept, \
-         patch("generate.create_message_with_retries", side_effect=[response(), RuntimeError("down"), response()]), \
+    with patch("time.sleep") as slept, \
+         patch("generate.create_message_with_retries", side_effect=[response(), LLMErrorResponse({"message": "down"}), response()]), \
          patch("generate.validate_session", side_effect=[invalid, valid]):
         result = generate_session_with_retries("p", MagicMock(), settings, ["Snatch"], {}, {}, [], {}, 1, 1, 1, conn)
-    assert [c.kwargs["service_tier"] for c in log.call_args_list] == ["standard", None, "standard"]
     row_costs = [c.args[1][10] for c in cursor.execute.call_args_list if "INSERT INTO generation_log" in c.args[0]]
-    assert len(row_costs) == 3 and row_costs[1] == 0
+    assert len(row_costs) == 3 and row_costs[1] == 0 and row_costs[0] == row_costs[2] > 0
     assert abs(result.cost_usd - sum(row_costs)) < 1e-12
     assert result.cost_usd > 2 * estimate_cost(10_000, 2_000, model, cache_read_tokens=5_000)   # not the flex rate
     assert slept.call_count == 1
@@ -2023,7 +2121,7 @@ def test_a_bad_reply_is_re_asked_without_a_pause():
     def reply(text, stop="end_turn"):
         return MagicMock(content=[MagicMock(text=text)], stop_reason=stop,
                          usage=SimpleNamespace(input_tokens=1, output_tokens=1))
-    settings = MagicMock(max_generation_retries=4, max_parse_retries=0, retry_delay_seconds=1,
+    settings = Settings(max_generation_retries=4, max_parse_retries=0, retry_delay_seconds=1,
                          generation_model="m", generation_max_tokens=100, generation_temperature=0.3)
     replies = [reply("not json"), reply(_SNATCH_REPLY.replace('"Snatch"', '"Moon Lift"')),
                reply("", "max_tokens"), reply(_SNATCH_REPLY)]

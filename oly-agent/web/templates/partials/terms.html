@@ -1,0 +1,26 @@
+{# UX-72: what the page's terms mean, in one closed <details>. Name only the
+   terms the page shows:
+   {% import "partials/terms.html" as terms %}{{ terms.help(['rpe', 'make_rate']) }} #}
+{% set GLOSSARY = {
+  'rpe': ('RPE', 'Rate of perceived exertion: how hard a set felt, from 1 to 10. RPE 8 means about two more reps were in you; 10 means none.'),
+  'rpe_deviation': ('RPE deviation', 'The RPE you logged minus the RPE the program asked for, averaged. +1 means the work felt one point harder than planned.'),
+  'make_rate': ('Make rate', 'The share of attempted lifts you made. Below about 75% the next block is kept lighter.'),
+  'adherence': ('Adherence', 'Sessions logged out of the sessions prescribed so far.'),
+  'deload': ('Deload', 'A planned lighter week, so you recover before the next hard one.'),
+  'volume_table': ('Volume table', "Where the number of competition lifts comes from. Prilepin's chart sets how many reps to do in one session at each intensity; Medvedyev's figures set lifts per month by level."),
+  'est': ('est.', 'An estimated max. You have not entered one, so it is worked out from the maxes you have. Enter the real one to replace it.'),
+  'superseded': ('Superseded', 'Was the active program until you activated another one. Its sessions and logs are kept.'),
+  'intensity': ('Intensity', 'The load as a percentage of your max for that lift.'),
+  'phase': ('Phase', 'What the block is for: general prep builds a base, accumulation adds volume, intensification goes heavier with less volume, and realization tapers to a peak.'),
+} %}
+{% macro help(names) -%}
+<details class="text-xs text-ink-muted print:hidden">
+  <summary class="cursor-pointer inline-block py-1 hover:text-ink">What do these terms mean?</summary>
+  <dl class="mt-2 space-y-1.5 max-w-prose">
+    {% for name in names %}
+    <div><dt class="inline font-medium text-ink-sec">{{ GLOSSARY[name][0] }}:</dt>
+      <dd class="inline">{{ GLOSSARY[name][1] }}</dd></div>
+    {% endfor %}
+  </dl>
+</details>
+{%- endmacro %}

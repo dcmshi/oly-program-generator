@@ -38,7 +38,6 @@ from models import (
     ProgramPlan,
     RetrievalContext,
     SessionTemplate,
-    ValidationResult,
     WeekTarget,
 )
 
@@ -107,7 +106,6 @@ def _program_plan():
         weekly_targets=[_week_target(1)],
         session_templates=[_session_template(1)],
         active_principles=[],
-        supporting_chunks=[],
     )
 
 
@@ -142,36 +140,26 @@ def _generation_result(exercises=None):
     )
 
 
-def _validation_result():
-    return ValidationResult(
-        is_valid=True,
-        errors=[],
-        warnings=[],
-        session_comp_reps={"70-80": 12},
-    )
-
-
 # ── Common patch targets ──────────────────────────────────────────────────────
 
 _PATCHES = {
     "get_connection":               "orchestrator.get_connection",
-    "make_vector_loader":           "orchestrator._make_vector_loader",
+    "make_vector_loader":           "orchestrator.make_vector_loader",
     "fetch_all":                    "orchestrator.fetch_all",
     "execute_returning":            "program_store.execute_returning",   # the writer (CLEAN-2)
     "execute":                      "orchestrator.execute",
     "assess":                       "orchestrator.assess",
     "plan":                         "orchestrator.plan",
     "retrieve":                     "orchestrator.retrieve",
-    "generate":                     "orchestrator.generate_session_with_retries",
-    "validate":                     "orchestrator.validate_session",
+    "generate":                     "week_scheduler.generate_session_with_retries",   # the sessions (REFAC-30)
     "explain":                      "orchestrator.explain",
     "create_llm_client":            "orchestrator.create_llm_client",
-    "resolve_exercise_ids":         "orchestrator.resolve_exercise_ids",
-    "resolve_weights":              "orchestrator.resolve_weights",
-    "attach_source_chunk_ids":      "orchestrator.attach_source_chunk_ids",
+    "resolve_exercise_ids":         "week_scheduler.resolve_exercise_ids",
+    "resolve_weights":              "week_scheduler.resolve_weights",
+    "attach_source_chunk_ids":      "week_scheduler.attach_source_chunk_ids",
     "apply_projected_maxes":        "orchestrator.apply_projected_maxes",
     "compute_session_rep_target":   "shared.prilepin.compute_session_rep_target",
-    "build_session_prompt":         "orchestrator.build_session_prompt",
+    "build_session_prompt":         "week_scheduler.build_session_prompt",
 }
 
 
@@ -196,14 +184,13 @@ def _full_mock_stack(stack: ExitStack, overrides: dict | None = None) -> dict:
         "plan": _program_plan(),
         "retrieve": _retrieval_context(),
         "generate": _generation_result(),
-        "validate": _validation_result(),
         # explain returns (rationale, input_tokens, output_tokens, cost_usd) — AGT-L7
         "explain": ("# Program rationale\nTest rationale text.", 100, 50, 0.001),
         "create_llm_client": MagicMock(),
         "resolve_exercise_ids": lambda exs, lu: exs,
         "resolve_weights": lambda exs, mx: exs,
         "attach_source_chunk_ids": lambda exs, ctx: exs,
-        "apply_projected_maxes": lambda mx, goal, phase: mx,
+        "apply_projected_maxes": lambda mx, goal, phase, today=None: mx,
         "compute_session_rep_target": 15,
         "build_session_prompt": "prompt text",
     }
@@ -224,6 +211,8 @@ def _full_mock_stack(stack: ExitStack, overrides: dict | None = None) -> dict:
     # REFAC-1: the resume helpers moved to program_resume; same shared mocks
     stack.enter_context(patch("program_resume.fetch_all", mocks["fetch_all"]))
     stack.enter_context(patch("program_resume.execute", mocks["execute"]))
+    # the week workers open their own connections (REFAC-30): same mock
+    stack.enter_context(patch("week_scheduler.get_connection", mocks["get_connection"]))
     # get_connection returns the conn object directly
     mocks["get_connection"].return_value = mock_conn
     mocks["conn"] = mock_conn
@@ -283,7 +272,6 @@ def test_full_generation_calls_all_steps():
     mocks["plan"].assert_called_once()
     mocks["retrieve"].assert_called_once()
     mocks["generate"].assert_called_once()
-    mocks["validate"].assert_called_once()
     mocks["explain"].assert_called_once()
 
 
@@ -314,7 +302,7 @@ def test_cost_limit_exceeded_returns_program_id():
         phase="accumulation", duration_weeks=1, sessions_per_week=2, deload_week=None,
         weekly_targets=[_week_target(1)],
         session_templates=[_session_template(1), _session_template(2)],
-        active_principles=[], supporting_chunks=[],
+        active_principles=[],
     )
 
     with ExitStack() as stack:
@@ -338,7 +326,7 @@ def _two_session_plan():
         phase="accumulation", duration_weeks=1, sessions_per_week=2, deload_week=None,
         weekly_targets=[_week_target(1)],
         session_templates=[_session_template(1), _session_template(2)],
-        active_principles=[], supporting_chunks=[],
+        active_principles=[],
     )
 
 
@@ -389,9 +377,9 @@ def test_cost_limit_abort_writes_rationale():
 def test_max_test_session_uses_current_maxes():
     """A-L6: the max-test build-up references CURRENT maxes (attempt a new PR),
     not projected/effective targets."""
-    from orchestrator import _build_max_test_session
+    from max_test import build_max_test_session
     ctx = _athlete_context()  # snatch=100, clean_and_jerk=125
-    exercises = _build_max_test_session(ctx, {"snatch": 1, "clean & jerk": 2})
+    exercises = build_max_test_session(ctx, {"snatch": 1, "clean & jerk": 2})
     snatch_attempt = next(e for e in exercises
                           if e["exercise_name"] == "Snatch" and e["is_max_attempt"])
     cj_attempt = next(e for e in exercises
@@ -471,7 +459,6 @@ def test_multi_week_program_generates_correct_session_count():
         weekly_targets=[_week_target(1), _week_target(2)],
         session_templates=[_session_template(1), _session_template(2)],
         active_principles=[],
-        supporting_chunks=[],
     )
     with ExitStack() as stack:
         mocks = _full_mock_stack(stack, overrides={"plan": plan})
@@ -503,7 +490,7 @@ def test_athlete_snapshot_excludes_credentials():
 def test_max_test_day_none_for_all_deload_realization():
     from types import SimpleNamespace
 
-    from orchestrator import compute_peak_week
+    from max_test import compute_peak_week
     # every week is deload (1-week realization taper) → no peak week to test on
     deload_weeks = [SimpleNamespace(week_number=1, is_deload=True)]
     assert compute_peak_week(deload_weeks) is None
@@ -548,7 +535,7 @@ def test_max_test_day_clears_template_fallback_days():
     UNIQUE(program_id, week_number, day_number) and kill a fully-paid run."""
     from types import SimpleNamespace
 
-    from orchestrator import compute_max_test_day
+    from max_test import compute_max_test_day
 
     three_day_templates = [SimpleNamespace(day_number=d) for d in (1, 2, 3)]
     assert compute_max_test_day(three_day_templates, sessions_per_week=2) == 4
@@ -557,7 +544,7 @@ def test_max_test_day_clears_template_fallback_days():
 def test_max_test_day_normal_and_empty_cases():
     from types import SimpleNamespace
 
-    from orchestrator import compute_max_test_day
+    from max_test import compute_max_test_day
 
     templates = [SimpleNamespace(day_number=d) for d in (1, 2, 3, 4)]
     assert compute_max_test_day(templates, sessions_per_week=4) == 5
@@ -577,7 +564,6 @@ def test_max_sessions_caps_generation_and_labels_the_partial_draft():
         weekly_targets=[_week_target(1)],
         session_templates=[_session_template(d) for d in (1, 2, 3, 4)],
         active_principles=[],
-        supporting_chunks=[],
     )
     with ExitStack() as stack:
         mocks = _full_mock_stack(stack, overrides={"plan": plan})
@@ -630,7 +616,7 @@ def test_principles_selected_per_session_by_movement_family():
     two_day_plan = ProgramPlan(
         phase="accumulation", duration_weeks=1, sessions_per_week=2, deload_week=None,
         weekly_targets=[_week_target(1)], session_templates=[_session_template(1), clean_day],
-        active_principles=[snatch_rule, any_rule], supporting_chunks=[],
+        active_principles=[snatch_rule, any_rule],
     )
     retrieval = _retrieval_context()
     retrieval.active_principles = [snatch_rule, any_rule]
@@ -643,8 +629,6 @@ def test_principles_selected_per_session_by_movement_family():
     assert len(gen_calls) == 2
     assert [p["id"] for p in gen_calls[0].kwargs["active_principles"]] == [1, 2]   # snatch day
     assert [p["id"] for p in gen_calls[1].kwargs["active_principles"]] == [2]      # clean day
-    val_calls = mocks["validate"].call_args_list
-    assert [p["id"] for p in val_calls[1].kwargs["active_principles"]] == [2]
     prompt_calls = mocks["build_session_prompt"].call_args_list
     assert [p["id"] for p in prompt_calls[1].kwargs["active_principles"]] == [2]
 
@@ -659,13 +643,13 @@ def test_session_context_retrieved_per_session_with_shared_cache():
     two_day_plan = ProgramPlan(
         phase="accumulation", duration_weeks=1, sessions_per_week=2, deload_week=None,
         weekly_targets=[_week_target(1)], session_templates=[_session_template(1), clean_day],
-        active_principles=[], supporting_chunks=[],
+        active_principles=[],
     )
     fake_chunks = [{"id": 5, "chunk_type": "periodization", "raw_content": "ctx", "source_id": 1}]
 
     with ExitStack() as stack:
         mocks = _full_mock_stack(stack, overrides={"plan": two_day_plan})
-        rsc = stack.enter_context(patch("orchestrator.retrieve_session_context", return_value=fake_chunks))
+        rsc = stack.enter_context(patch("week_scheduler.retrieve_session_context", return_value=fake_chunks))
         run(1, _settings())
 
     assert rsc.call_count == 2
@@ -692,7 +676,7 @@ def test_orchestrator_builds_labelled_retrieval_set_for_generate_and_trace():
     ]
     with ExitStack() as stack:
         mocks = _full_mock_stack(stack)
-        stack.enter_context(patch("orchestrator.retrieve_session_context", return_value=chunks))
+        stack.enter_context(patch("week_scheduler.retrieve_session_context", return_value=chunks))
         run(1, _settings())
 
     gen_kwargs = mocks["generate"].call_args.kwargs
@@ -716,7 +700,7 @@ def _multi_week_plan(weeks=3, days=2):
         phase="accumulation", duration_weeks=weeks, sessions_per_week=days, deload_week=None,
         weekly_targets=[_week_target(w) for w in range(1, weeks + 1)],
         session_templates=[_session_template(d) for d in range(1, days + 1)],
-        active_principles=[], supporting_chunks=[],
+        active_principles=[],
     )
 
 
@@ -841,7 +825,7 @@ def test_week1_block_template_reaches_later_weeks_only():
             mocks["generate"].side_effect = _gen_side_effect()
             run(1, _settings(), week_concurrency=concurrency)
         by_slot = {
-            (c.kwargs["week_number"], c.kwargs["session_template"].day_number): _anchor_view(c)[0]
+            (c.kwargs["week_target"].week_number, c.kwargs["session_template"].day_number): _anchor_view(c)[0]
             for c in mocks["build_session_prompt"].call_args_list
         }
         assert by_slot[(1, 1)] is None and by_slot[(1, 2)] is None
@@ -851,7 +835,7 @@ def test_week1_block_template_reaches_later_weeks_only():
 
 
 def test_summarize_block_template_merges_and_caps():
-    from orchestrator import summarize_block_template
+    from week_scheduler import summarize_block_template
     exs = [
         {"exercise_order": 1, "exercise_name": "Snatch", "sets": 2, "reps": 3, "intensity_pct": 55.0},
         {"exercise_order": 2, "exercise_name": "Snatch", "sets": 5, "reps": 2, "intensity_pct": 75.5},
@@ -874,7 +858,7 @@ def test_block_template_section_renders_below_the_static_marker():
     kwargs = dict(
         athlete_context=_athlete_context(), week_target=_week_target(2),
         session_template=_session_template(1), retrieval_context=retrieval,
-        week_number=2, duration_weeks=4, already_prescribed=[], session_rep_target=15,
+        plan=_multi_week_plan(4, 1), already_prescribed=[], session_rep_target=15,
         cumulative_comp_reps=0, context_chunks=[],
     )
     with_anchor = build_session_prompt(**kwargs, block_anchor=BlockAnchor(templates={1: "Snatch 4x3 @ 75%"}))
@@ -890,15 +874,15 @@ def test_block_template_section_renders_below_the_static_marker():
 # ── AUD-6: helpers extracted from run() ──────────────────────────────────────
 
 def _generation_run(plan_=None, **overrides):
-    from orchestrator import _GenerationRun, _SpendGuard
+    from week_scheduler import GenerationRun, SpendGuard
     kwargs = dict(
         settings=_settings(), program_id=42, athlete_context=_athlete_context(),
         program_plan=plan_ or _multi_week_plan(), retrieval_context=_retrieval_context(),
         effective_maxes={"snatch": 100.0}, exercise_lookup={}, llm_client=MagicMock(),
-        vector_loader=None, deadline=None, cost_limit=1.0, spend=_SpendGuard(1.0),
+        vector_loader=None, deadline=None, cost_limit=1.0, spend=SpendGuard(1.0),
     )
     kwargs.update(overrides)
-    return _GenerationRun(**kwargs)
+    return GenerationRun(**kwargs)
 
 
 def test_generation_run_derives_exercise_and_fault_names():
@@ -910,35 +894,37 @@ def test_generation_run_derives_exercise_and_fault_names():
 
 
 def test_schedule_weeks_keeps_the_first_n_sessions_in_week_day_order():
-    from orchestrator import _schedule_weeks
+    from week_scheduler import schedule_weeks
     p = _multi_week_plan(weeks=3, days=2)
-    assert [(wt.week_number, n) for wt, n in _schedule_weeks(p, None)] == [(1, 2), (2, 2), (3, 2)]
-    assert [(wt.week_number, n) for wt, n in _schedule_weeks(p, 3)] == [(1, 2), (2, 1)]
-    assert _schedule_weeks(p, 0) == []
+    assert [(wt.week_number, n) for wt, n in schedule_weeks(p, None)] == [(1, 2), (2, 2), (3, 2)]
+    assert [(wt.week_number, n) for wt, n in schedule_weeks(p, 3)] == [(1, 2), (2, 1)]
+    assert schedule_weeks(p, 0) == []
 
 
 def test_abort_reason_names_the_earliest_stop_point():
-    from orchestrator import _abort_reason, _WeekOutcome
-    done = _WeekOutcome(1)
-    later = _WeekOutcome(3, abort=("cost", 3, 1))
-    earlier = _WeekOutcome(2, abort=("cost", 2, 2))
+    from orchestrator import _abort_reason
+    from week_scheduler import WeekOutcome
+    done = WeekOutcome(1)
+    later = WeekOutcome(3, abort=("cost", 3, 1))
+    earlier = WeekOutcome(2, abort=("cost", 2, 2))
     assert _abort_reason([done], 4, 8, 1.0, 0.5) is None
     reason = _abort_reason([done, later, earlier], 5, 8, 1.0, 1.25)
     assert reason.startswith("# Generation Aborted — Cost Limit\nStopped before W2D2")
     assert "$1.00 reached (spent $1.2500). 5 of 8 sessions" in reason
-    deadline = _abort_reason([_WeekOutcome(2, abort=("deadline", 2, 1))], 2, 8, 1.0, 0.1)
+    deadline = _abort_reason([WeekOutcome(2, abort=("deadline", 2, 1))], 2, 8, 1.0, 0.1)
     assert deadline.startswith("# Generation Aborted — Time Limit\nStopped before W2D1")
 
 
 def test_abort_reason_counts_weeks_that_stopped_on_the_shared_flag():
     """BUG-38: week 3 hit the limit; week 2 stopped on the flag at an earlier
     slot. The reason is week 3's, the stop point week 2's."""
-    from orchestrator import _abort_reason, _generate_week, _WeekOutcome
+    from orchestrator import _abort_reason
+    from week_scheduler import WeekOutcome, generate_week
     g = _generation_run()
     g.spend.stop()
-    stopped = _generate_week(g, _week_target(2), MagicMock(), 2, BlockAnchor(), prefetched={1: [], 2: []}, save=False)
+    stopped = generate_week(g, _week_target(2), MagicMock(), 2, BlockAnchor(), prefetched={1: [], 2: []}, save=False)
     assert stopped.abort == ("stopped", 2, 1)
-    reason = _abort_reason([_WeekOutcome(1), stopped, _WeekOutcome(3, abort=("cost", 3, 2))], 3, 6, 1.0, 1.2)
+    reason = _abort_reason([WeekOutcome(1), stopped, WeekOutcome(3,abort=("cost", 3, 2))], 3, 6, 1.0, 1.2)
     assert reason.startswith("# Generation Aborted — Cost Limit\nStopped before W2D1")
     assert _abort_reason([stopped], 2, 6, 1.0, 0.1) is None       # a flag alone is no reason
 
@@ -946,12 +932,11 @@ def test_abort_reason_counts_weeks_that_stopped_on_the_shared_flag():
 def test_the_spend_guard_uses_the_session_cost_as_logged():
     """BUG-75: the guard re-priced the summed tokens without the service tier."""
     g = _generation_run()
-    from orchestrator import _generate_week
-    with patch("orchestrator.generate_session_with_retries",
+    from week_scheduler import generate_week
+    with patch("week_scheduler.generate_session_with_retries",
                return_value=GenerationResult(**{**_generation_result().__dict__, "cost_usd": 0.123})), \
-         patch("orchestrator.build_session_prompt", return_value="p"), \
-         patch("orchestrator.validate_session", return_value=_validation_result()):
-        _generate_week(g, _week_target(1), MagicMock(), 1, BlockAnchor(), prefetched={1: []}, save=False)
+         patch("week_scheduler.build_session_prompt", return_value="p"):
+        generate_week(g, _week_target(1), MagicMock(), 1, BlockAnchor(), prefetched={1: []}, save=False)
     assert g.spend.spent == 0.123
 
 
@@ -982,13 +967,13 @@ def test_add_max_test_session_saves_on_the_peak_week_after_the_last_day():
     ctx = _athlete_context()
     ctx.athlete["exercise_preferences"] = {"prefs": {"max_test": "always"}}
     sessions: list[dict] = []
-    with patch("orchestrator._save_session", return_value=99) as save:
+    with patch("orchestrator.save_session", return_value=99) as save:
         _add_max_test_session(MagicMock(), 42, ctx, _multi_week_plan(weeks=3, days=2), {"snatch": 1}, sessions)
     assert save.call_args.args[1:4] == (42, 3, 3)
     assert [(s["week"], s["day"], s["session_id"]) for s in sessions] == [(3, 3, 99)]
     assert sessions[0]["exercises"][0]["exercise_id"] == 1
     ctx.athlete["exercise_preferences"] = {"prefs": {"max_test": "never"}}
-    with patch("orchestrator._save_session") as save:
+    with patch("orchestrator.save_session") as save:
         _add_max_test_session(MagicMock(), 42, ctx, _multi_week_plan(), {}, sessions)
     save.assert_not_called()
 
@@ -996,20 +981,101 @@ def test_add_max_test_session_saves_on_the_peak_week_after_the_last_day():
 def test_concurrent_save_failure_stops_every_week():
     """A failed INSERT on the main thread must set the stop flag before the pool
     joins its workers, then propagate."""
-    from models import BlockAnchor
-    from orchestrator import _run_weeks_concurrently, _WeekOutcome
+    from week_scheduler import WeekOutcome, run_weeks, schedule_weeks
     g = _generation_run()
-    out = _WeekOutcome(2, sessions=[{"week": 2, "day": 1, "exercises": []}], templates=[_session_template(1)])
-    with patch("orchestrator.retrieve_session_context", return_value=[]), \
-         patch("orchestrator._week_worker", return_value=out), \
-         patch("orchestrator._save_session", side_effect=RuntimeError("insert failed")):
-        try:
-            _run_weeks_concurrently(g, MagicMock(), [(_week_target(2), 2), (_week_target(3), 2)], BlockAnchor(), 2)
-        except RuntimeError as e:
-            assert "insert failed" in str(e)
-        else:
-            raise AssertionError("expected the save error to propagate")
+    out = WeekOutcome(2, sessions=[{"week": 2, "day": 1, "exercises": []}], templates=[_session_template(1)])
+    with patch("week_scheduler.retrieve_session_context", return_value=[]), \
+         patch("week_scheduler.generate_week", return_value=WeekOutcome(1)), \
+         patch("week_scheduler._week_worker", return_value=out), \
+         patch("week_scheduler.save_session", side_effect=RuntimeError("insert failed")):
+        with pytest.raises(RuntimeError, match="insert failed"):
+            run_weeks(g, MagicMock(), schedule_weeks(_multi_week_plan(3, 2), None), 2)
     assert g.spend.stopped()
+
+
+def _run_weeks_with_loader(vector_loader, **overrides):
+    """`run_weeks` over a 2 × 2 plan whose slots all have their own query;
+    generation is stubbed. Returns what happened, in order."""
+    from week_scheduler import WeekOutcome, run_weeks, schedule_weeks
+    events: list = []
+    g = _generation_run(_multi_week_plan(2, 2), vector_loader=vector_loader, **overrides)
+
+    def query(_ctx, _plan, template, target):
+        events.append("query")
+        return f"W{target.week_number}D{template.day_number}"
+
+    def week(_g, target, *_args, **_kw):
+        events.append(f"week {target.week_number}")
+        return WeekOutcome(target.week_number)
+    if vector_loader is not None:
+        warm = vector_loader.warm_query_cache.side_effect
+        vector_loader.warm_query_cache.side_effect = lambda texts: (events.append(list(texts)), warm and warm(texts))[1]
+    with patch("week_scheduler.build_session_query", side_effect=query), \
+         patch("week_scheduler.generate_week", side_effect=week):
+        run_weeks(g, MagicMock(), schedule_weeks(g.program_plan, None), 1)
+    return [e for e in events if e != "query"], events.count("query")
+
+
+def test_the_queries_of_the_slots_to_generate_are_embedded_before_week_one():
+    """PERF-4: one call for the program; a saved or not-requested slot isn't in it."""
+    assert _run_weeks_with_loader(MagicMock())[0] == [["W1D1", "W1D2", "W2D1", "W2D2"], "week 1", "week 2"]
+    events, _ = _run_weeks_with_loader(MagicMock(), saved_sessions={(1, 1): _saved(1, 1, 7)})
+    assert events[0] == ["W1D2", "W2D1", "W2D2"]
+    events, _ = _run_weeks_with_loader(MagicMock(), generate_only={(2, 1)})
+    assert events[0] == ["W2D1"]
+
+
+def test_prewarming_never_fails_a_run_and_needs_a_loader():
+    broken = MagicMock()
+    broken.warm_query_cache.side_effect = RuntimeError("embedding service down")
+    assert _run_weeks_with_loader(broken)[0][1:] == ["week 1", "week 2"]
+    assert _run_weeks_with_loader(None) == (["week 1", "week 2"], 0)       # nothing embedded, no query built
+    with patch("week_scheduler._queries_to_generate", side_effect=lambda *_: (1 / 0 for _ in [0])):
+        assert _run_weeks_with_loader(MagicMock())[0] == ["week 1", "week 2"]
+
+
+def test_the_week_total_counts_a_complex_by_its_components():
+    """`_add_to_week` reads volume.session_comp_reps: the dict validate_session returned."""
+    from validate import validate_session
+    from week_scheduler import _add_to_week, _WeekState
+    exercises = [
+        *_generation_result().exercises,
+        {"exercise_name": "Snatch + Overhead Squat", "exercise_order": 2, "sets": 4, "reps": 3, "intensity_pct": 75.0,
+         "intensity_reference": "snatch", "complex_id": 7, "rest_seconds": 120,
+         "complex": {"intensity_reference": "snatch", "exercises_ordered": [
+             {"exercise_name": "Snatch", "reps": 1}, {"exercise_name": "Overhead Squat", "reps": 2}]}},
+        {"exercise_name": "Back Squat", "exercise_order": 3, "sets": 5, "reps": 5, "intensity_pct": 75.0,
+         "intensity_reference": "back_squat", "rest_seconds": 120}]
+    week = _WeekState()
+    _add_to_week(week, 1, exercises)
+    assert week.cumulative_reps == {"70-80": 4 * 3 + 4 * 1}
+    assert week.cumulative_reps == validate_session(exercises, _week_target(), [], {}).session_comp_reps
+    _add_to_week(week, 2, _generation_result().exercises)
+    _add_to_week(week, 3, [])                                               # a failed session adds nothing
+    assert week.cumulative_reps == {"70-80": 28}
+    assert [ex["day_number"] for ex in week.already_prescribed] == [1, 1, 1, 2]
+
+
+def test_a_repair_saved_with_errors_stays_in_the_review_banner():
+    """A repaired slot left the banner even when the new session was itself flagged."""
+    from week_scheduler import SlotResult
+    flagged = _generation_result()
+    flagged.status = "flagged"
+    exercises = flagged.exercises
+
+    def rationale(repaired):
+        with ExitStack() as stack:
+            mocks = _full_mock_stack(stack, overrides={"plan": _multi_week_plan(1, 3), "generate": flagged})
+            stack.enter_context(patch("orchestrator._repair_from_audit", return_value=({}, repaired)))
+            run(1, _settings())
+        return next(c.args[2][0] for c in reversed(mocks["execute"].call_args_list) if "SET rationale" in c.args[1])
+
+    kept = {(1, 1): SlotResult(1, 1, "kept", 5, False, exercises), (1, 2): SlotResult(1, 2, "kept", 6, True, exercises)}
+    assert "3 session(s) ran out of retries" in rationale({})
+    text = rationale(kept)
+    assert text.startswith("# Review Before Activating\n2 session(s)") and "errors (see the generation log): W1D2, W1D3." in text
+    all_clean = {(1, d): SlotResult(1, d, "kept", d, False, exercises) for d in (1, 2, 3)}
+    assert "Review Before Activating" not in rationale(all_clean)
 
 
 # ── RESUME-1: resume an aborted draft ─────────────────────────────────────────
@@ -1023,16 +1089,16 @@ def _saved(week, day, sid):
 
 
 def _resume_record(plan_):
-    from orchestrator import _plan_snapshot
-    return {"coach": None, "max_sessions": None, "plan": _plan_snapshot(plan_),
+    from program_resume import plan_snapshot
+    return {"coach": None, "max_sessions": None, "plan": plan_snapshot(plan_),
             "effective_maxes": {"snatch": 100.0, "clean_and_jerk": 125.0}}
 
 
 def test_plan_snapshot_round_trips_the_generation_shape():
-    from orchestrator import _apply_plan_snapshot, _plan_snapshot
+    from program_resume import apply_plan_snapshot, plan_snapshot
     original = _multi_week_plan(3, 2)
     original.deload_week, original.intensity_ceiling_override = 3, 82.5
-    rebuilt = _apply_plan_snapshot(_program_plan(), _plan_snapshot(original))
+    rebuilt = apply_plan_snapshot(_program_plan(), plan_snapshot(original))
     assert rebuilt.weekly_targets == original.weekly_targets
     assert rebuilt.session_templates == original.session_templates
     assert (rebuilt.duration_weeks, rebuilt.sessions_per_week, rebuilt.deload_week,
@@ -1061,8 +1127,8 @@ def test_resume_generates_only_the_missing_sessions_and_explains_the_whole_progr
         with ExitStack() as stack:
             mocks = _full_mock_stack(stack, overrides={"plan": _program_plan()})
             mocks["generate"].side_effect = _gen_side_effect(calls)
-            load = stack.enter_context(patch("orchestrator._load_resume", return_value=_resume_record(plan_)))
-            stack.enter_context(patch("orchestrator._reopen_draft", return_value=(dict(saved), None, 0.03)))
+            load = stack.enter_context(patch("orchestrator.load_resume", return_value=_resume_record(plan_)))
+            stack.enter_context(patch("orchestrator.reopen_draft", return_value=(dict(saved), None, 0.03)))
             assert run(1, _settings(), resume_program_id=55, week_concurrency=concurrency) == 55
         load.assert_called_once()
         assert mocks["plan"].call_args.kwargs["block"] == {"phase": "accumulation", "weeks": 3}
@@ -1079,20 +1145,20 @@ def test_resume_generates_only_the_missing_sessions_and_explains_the_whole_progr
 
 
 def test_resume_refuses_another_athletes_or_a_non_draft_program():
-    from orchestrator import ResumeError, _load_resume
+    from program_resume import ResumeError, load_resume
     conn = MagicMock()
     with patch("program_resume.fetch_all", return_value=[{"athlete_id": 2, "status": "draft",
                                                        "generation_params": {"resume": {"x": 1}}}]):
         with pytest.raises(ResumeError):
-            _load_resume(conn, 5, athlete_id=1)
+            load_resume(conn, 5, athlete_id=1)
     with patch("program_resume.fetch_all", return_value=[{"athlete_id": 1, "status": "active",
                                                        "generation_params": {"resume": {"x": 1}}}]):
         with pytest.raises(ResumeError):
-            _load_resume(conn, 5, athlete_id=1)
+            load_resume(conn, 5, athlete_id=1)
     with patch("program_resume.fetch_all", return_value=[{"athlete_id": 1, "status": "draft",
                                                        "generation_params": '{"model": "m"}'}]):
         with pytest.raises(ResumeError, match="before resume support"):
-            _load_resume(conn, 5, athlete_id=1)
+            load_resume(conn, 5, athlete_id=1)
     with ExitStack() as stack:
         mocks = _full_mock_stack(stack)
         assert run(1, _settings(), resume_program_id=5) is None      # fetch_all → [] → not found
@@ -1149,29 +1215,30 @@ def _named_gen_side_effect(record):
 
 
 def test_wave_anchor_weeks_restart_after_a_mid_block_deload():
-    from orchestrator import _wave_anchor_weeks
+    from phase_profiles import wave_anchor_weeks
     wts = _deload_plan(8, 1, deloads=(4, 8)).weekly_targets
-    assert _wave_anchor_weeks(wts) == {1: 1, 2: 1, 3: 1, 4: 1, 5: 5, 6: 5, 7: 5, 8: 5}
+    assert wave_anchor_weeks(wts) == {1: 1, 2: 1, 3: 1, 4: 1, 5: 5, 6: 5, 7: 5, 8: 5}
     # no mid-block deload (none, or only the last week): one wave on week 1
-    assert set(_wave_anchor_weeks(_deload_plan(6, 1, deloads=()).weekly_targets).values()) == {1}
-    assert set(_wave_anchor_weeks(_deload_plan(4, 1, deloads=(4,)).weekly_targets).values()) == {1}
+    assert set(wave_anchor_weeks(_deload_plan(6, 1, deloads=()).weekly_targets).values()) == {1}
+    assert set(wave_anchor_weeks(_deload_plan(4, 1, deloads=(4,)).weekly_targets).values()) == {1}
     # deload every 3 weeks in 9
-    every3 = _wave_anchor_weeks(_deload_plan(9, 1, deloads=(3, 6, 9)).weekly_targets)
+    every3 = wave_anchor_weeks(_deload_plan(9, 1, deloads=(3, 6, 9)).weekly_targets)
     assert every3 == {1: 1, 2: 1, 3: 1, 4: 4, 5: 4, 6: 4, 7: 7, 8: 7, 9: 7}
     # back-to-back deloads stay in the wave they close
-    assert _wave_anchor_weeks(_deload_plan(6, 1, deloads=(3, 4)).weekly_targets) == {
+    assert wave_anchor_weeks(_deload_plan(6, 1, deloads=(3, 4)).weekly_targets) == {
         1: 1, 2: 1, 3: 1, 4: 1, 5: 5, 6: 5}
-    assert _wave_anchor_weeks([]) == {}
+    assert wave_anchor_weeks([]) == {}
 
 
 def test_waves_split_the_schedule_at_each_anchor():
-    from orchestrator import _schedule_weeks, _wave_anchor_weeks, _waves
+    from phase_profiles import wave_anchor_weeks
+    from week_scheduler import schedule_weeks, split_waves
     p = _deload_plan(8, 2, deloads=(4, 8))
-    anchors = _wave_anchor_weeks(p.weekly_targets)
-    waves = _waves(_schedule_weeks(p, None), anchors)
+    anchors = wave_anchor_weeks(p.weekly_targets)
+    waves = split_waves(schedule_weeks(p, None), anchors)
     assert [[wt.week_number for wt, _ in w] for w in waves] == [[1, 2, 3, 4], [5, 6, 7, 8]]
     # a session cap that stops inside wave 1 leaves one wave
-    assert [[wt.week_number for wt, _ in w] for w in _waves(_schedule_weeks(p, 5), anchors)] == [[1, 2, 3]]
+    assert [[wt.week_number for wt, _ in w] for w in split_waves(schedule_weeks(p, 5), anchors)] == [[1, 2, 3]]
 
 
 def test_block_template_rotation_wording_only_on_a_new_wave():
@@ -1181,7 +1248,7 @@ def test_block_template_rotation_wording_only_on_a_new_wave():
     kwargs = dict(
         athlete_context=_athlete_context(), week_target=_week_target(5),
         session_template=_session_template(1), retrieval_context=retrieval,
-        week_number=5, duration_weeks=8, already_prescribed=[], session_rep_target=15,
+        plan=_multi_week_plan(8, 1), already_prescribed=[], session_rep_target=15,
         cumulative_comp_reps=0, context_chunks=[],
     )
     days = {1: "Snatch 4x3 @ 75%"}
@@ -1203,9 +1270,9 @@ def test_block_template_rotation_wording_only_on_a_new_wave():
 
 
 def test_mid_block_deload_regenerates_the_anchor_after_it():
-    """8 weeks, deloads 4 and 8: weeks 1-4 anchored on week 1; week 5 runs
-    alone after every week <= 4, shown week 1 with the rotation instruction;
-    weeks 6-8 anchored on week 5. Retrieval stays on the main thread in
+    """8 weeks, deloads 4 and 8: weeks 1-4 anchored on week 1; week 5 is shown
+    week 1 with the rotation instruction, after week 1 (sequentially: after every
+    week <= 4); weeks 6-8 anchored on week 5. Retrieval stays on the main thread in
     (week, day) order and rows are inserted in (week, day) order."""
     slots = [(w, d) for w in range(1, 9) for d in (1, 2)]
     for concurrency in (1, 4):
@@ -1218,19 +1285,20 @@ def test_mid_block_deload_regenerates_the_anchor_after_it():
         with ExitStack() as stack:
             mocks = _full_mock_stack(stack, overrides={"plan": _deload_plan(8, 2, deloads=(4, 8))})
             mocks["generate"].side_effect = _named_gen_side_effect(calls)
-            stack.enter_context(patch("orchestrator.retrieve_session_context", side_effect=_retrieve))
+            stack.enter_context(patch("week_scheduler.retrieve_session_context", side_effect=_retrieve))
             assert run(1, _settings(), week_concurrency=concurrency) == 42
 
         assert sorted(calls) == slots
         pos = {slot: i for i, slot in enumerate(calls)}
-        assert max(pos[(w, d)] for w in range(1, 5) for d in (1, 2)) < min(pos[(5, 1)], pos[(5, 2)])
+        before_week_5 = (1,) if concurrency > 1 else (1, 2, 3, 4)          # PERF-1: it only needs week 1
+        assert max(pos[(w, d)] for w in before_week_5 for d in (1, 2)) < min(pos[(5, 1)], pos[(5, 2)])
         assert max(pos[(5, 1)], pos[(5, 2)]) < min(pos[(w, d)] for w in range(6, 9) for d in (1, 2))
         assert [(w, d) for w, d, _ in retrieved] == slots, concurrency
         assert {t for _, _, t in retrieved} == {threading.get_ident()}
         assert _session_insert_slots(mocks) == slots
 
         by_slot = {
-            (c.kwargs["week_number"], c.kwargs["session_template"].day_number):
+            (c.kwargs["week_target"].week_number, c.kwargs["session_template"].day_number):
                 _anchor_view(c)
             for c in mocks["build_session_prompt"].call_args_list
         }
@@ -1243,6 +1311,86 @@ def test_mid_block_deload_regenerates_the_anchor_after_it():
                 assert by_slot[(w, d)] == ("Lift W5 4x3 @ 75%", 5, False)
 
 
+def test_the_next_waves_anchor_week_runs_beside_the_rest_of_the_wave():
+    """PERF-1: week 5 needs only week 1, so it overlaps weeks 2-4, and weeks 6-8
+    start as soon as it is done — here while week 2 is still generating. Rows
+    still go in by (week, day), on the main connection."""
+    slots = [(w, d) for w in range(1, 9) for d in (1, 2)]
+    together = threading.Barrier(4, timeout=10)            # weeks 2, 3, 4 and 5
+    week_6_started = threading.Event()
+
+    def _fake(**kw):
+        week, day = kw["week_number"], kw["day_number"]
+        if week in (2, 3, 4, 5) and day == 1:
+            together.wait()
+        if week == 6:
+            week_6_started.set()
+        if (week, day) == (2, 2):
+            assert week_6_started.wait(10), "week 6 waited for the previous wave"
+        return _generation_result()
+
+    with ExitStack() as stack:
+        mocks = _full_mock_stack(stack, overrides={"plan": _deload_plan(8, 2, deloads=(4, 8))})
+        mocks["generate"].side_effect = _fake
+        assert run(1, _settings(), week_concurrency=8) == 42
+    assert _session_insert_slots(mocks) == slots
+    sessions = mocks["explain"].call_args.kwargs["program_sessions"]
+    assert [(s["week"], s["day"]) for s in sessions] == slots
+
+
+def test_every_wave_is_generated_whatever_order_the_weeks_finish_in():
+    """Several short waves with random delays: no stage is lost, none runs twice."""
+    import random
+    import time as _time
+    rng = random.Random(3)
+    slots = [(w, d) for w in range(1, 11) for d in (1, 2)]
+    for _ in range(15):
+        delays = {s: rng.choice((0, 0, 0.001, 0.004)) for s in slots}
+        calls = []
+
+        def _fake(_calls=calls, _delays=delays, **kw):
+            slot = (kw["week_number"], kw["day_number"])
+            _calls.append(slot)
+            _time.sleep(_delays[slot])
+            return _generation_result()
+
+        with ExitStack() as stack:
+            mocks = _full_mock_stack(stack, overrides={"plan": _deload_plan(10, 2, deloads=(2, 4, 7))})
+            mocks["generate"].side_effect = _fake
+            assert run(1, _settings(), week_concurrency=rng.choice((2, 3, 8))) == 42
+        assert sorted(calls) == slots
+        assert _session_insert_slots(mocks) == slots
+
+
+def test_a_failed_week_starts_no_later_wave_but_keeps_what_finished():
+    """Week 3 fails while week 5 (the next anchor) runs beside it: week 5's
+    sessions are saved for the resume, weeks 6-8 never start, the run fails with
+    week 3's own error."""
+    from week_scheduler import run_weeks, schedule_weeks
+    plan_ = _deload_plan(8, 2, deloads=(4, 8))
+    g = _generation_run(plan_)
+    week_5_on_day_2 = threading.Event()
+
+    def _fake(**kw):
+        week, day = kw["week_number"], kw["day_number"]
+        if week == 3:
+            assert week_5_on_day_2.wait(10)
+            raise RuntimeError("LLM down")
+        if (week, day) == (5, 2):
+            week_5_on_day_2.set()
+            assert g.spend._stop.wait(10)               # week 5 finishes after week 3 failed
+        return _generation_result()
+
+    with ExitStack() as stack:
+        mocks = _full_mock_stack(stack)
+        mocks["generate"].side_effect = _fake
+        with pytest.raises(RuntimeError, match="LLM down"):
+            run_weeks(g, mocks["conn"], schedule_weeks(plan_, None), 8)
+    saved = _session_insert_slots(mocks)
+    assert {(5, 1), (5, 2)} <= set(saved) and saved == sorted(saved)
+    assert not {w for w, _ in saved} & {3, 6, 7, 8}
+
+
 def test_no_mid_block_deload_keeps_every_week_on_week_1():
     """A deload only in the last week: one wave, today's behaviour."""
     for concurrency in (1, 4):
@@ -1251,7 +1399,7 @@ def test_no_mid_block_deload_keeps_every_week_on_week_1():
             mocks = _full_mock_stack(stack, overrides={"plan": _deload_plan(4, 2, deloads=(4,))})
             mocks["generate"].side_effect = _named_gen_side_effect(calls)
             assert run(1, _settings(), week_concurrency=concurrency) == 42
-        later = [c for c in mocks["build_session_prompt"].call_args_list if c.kwargs["week_number"] > 1]
+        later = [c for c in mocks["build_session_prompt"].call_args_list if c.kwargs["week_target"].week_number > 1]
         assert len(later) == 6
         for c in later:
             assert _anchor_view(c) == (
@@ -1273,14 +1421,14 @@ def test_resume_anchors_the_new_wave_on_a_saved_week_without_an_llm_call():
         with ExitStack() as stack:
             mocks = _full_mock_stack(stack, overrides={"plan": _program_plan()})
             mocks["generate"].side_effect = _named_gen_side_effect(calls)
-            stack.enter_context(patch("orchestrator._load_resume", return_value=_resume_record(plan_)))
-            stack.enter_context(patch("orchestrator._reopen_draft", return_value=(dict(saved), None, 0.1)))
+            stack.enter_context(patch("orchestrator.load_resume", return_value=_resume_record(plan_)))
+            stack.enter_context(patch("orchestrator.reopen_draft", return_value=(dict(saved), None, 0.1)))
             assert run(1, _settings(), resume_program_id=55, week_concurrency=concurrency) == 55
         assert sorted(calls) == [(w, d) for w in (6, 7, 8) for d in (1, 2)]
         prompts = mocks["build_session_prompt"].call_args_list
         assert len(prompts) == 6
         for c in prompts:
-            assert c.kwargs["week_number"] >= 6
+            assert c.kwargs["week_target"].week_number >= 6
             assert _anchor_view(c) == (
                 "Saved W5 4x3 @ 75%", 5, False)
 
@@ -1290,9 +1438,9 @@ def test_resume_of_a_pre_dog2e_draft_keeps_every_week_on_the_first():
     anchored on week 1, mid-block deload or not. Its snapshot has no
     anchor_scheme; resuming it must not start a new wave after the deload —
     weeks 6-8 stay anchored on the saved week 1, like weeks 2-5 were."""
-    from orchestrator import ANCHOR_SCHEME_WAVES, _plan_snapshot
+    from program_resume import ANCHOR_SCHEME_WAVES, plan_snapshot
     plan_ = _deload_plan(8, 2, deloads=(4, 8))
-    assert _plan_snapshot(plan_)["anchor_scheme"] == ANCHOR_SCHEME_WAVES      # new drafts record it
+    assert plan_snapshot(plan_)["anchor_scheme"] == ANCHOR_SCHEME_WAVES      # new drafts record it
     record = _resume_record(plan_)
     del record["plan"]["anchor_scheme"]
     saved = {}
@@ -1306,8 +1454,8 @@ def test_resume_of_a_pre_dog2e_draft_keeps_every_week_on_the_first():
         with ExitStack() as stack:
             mocks = _full_mock_stack(stack, overrides={"plan": _program_plan()})
             mocks["generate"].side_effect = _named_gen_side_effect(calls)
-            stack.enter_context(patch("orchestrator._load_resume", return_value=record))
-            stack.enter_context(patch("orchestrator._reopen_draft", return_value=(dict(saved), None, 0.1)))
+            stack.enter_context(patch("orchestrator.load_resume", return_value=record))
+            stack.enter_context(patch("orchestrator.reopen_draft", return_value=(dict(saved), None, 0.1)))
             assert run(1, _settings(), resume_program_id=55, week_concurrency=concurrency) == 55
         assert sorted(calls) == [(w, d) for w in (6, 7, 8) for d in (1, 2)]
         prompts = mocks["build_session_prompt"].call_args_list
@@ -1322,7 +1470,7 @@ def test_reopen_draft_detaches_a_log_from_an_empty_session_and_deletes_it():
     yet be left out of `saved`, so its regeneration hit UNIQUE(program_id,
     week, day) and every resume failed. The log is now detached (kept, as with
     program deletion) and the session deleted, so it is regenerated."""
-    from orchestrator import _reopen_draft
+    from program_resume import reopen_draft
     sessions = [{"id": 1, "week_number": 1, "day_number": 1, "session_label": "Snatch"},
                 {"id": 2, "week_number": 1, "day_number": 2, "session_label": "Clean"}]
     exercises = [{"id": 10, "session_id": 1, "created_at": None, "exercise_name": "Snatch", "sets": 4}]
@@ -1338,7 +1486,7 @@ def test_reopen_draft_detaches_a_log_from_an_empty_session_and_deletes_it():
 
     conn = MagicMock()
     with patch("program_resume.fetch_all", side_effect=_fetch_all), patch("program_resume.execute") as execute:
-        saved, max_test, spent = _reopen_draft(conn, 55)
+        saved, max_test, spent = reopen_draft(conn, 55)
     assert list(saved) == [(1, 1)] and max_test is None and spent == 0.02
     sqls = [(c.args[1], c.args[2]) for c in execute.call_args_list]
     detach = next(i for i, (sql, _) in enumerate(sqls) if "UPDATE training_logs SET session_id = NULL" in sql)
@@ -1399,6 +1547,42 @@ def test_explain_is_skipped_past_the_deadline_and_the_note_heads_the_rationale()
                      if "SET rationale" in c.args[1])
     assert rationale.startswith("# Rationale Skipped — Time Limit\n")
     assert "# Review Before Activating" in rationale
+
+
+def test_the_audit_reads_only_chunk_texts_the_run_never_showed():
+    """PERF-8: the run holds the text of every chunk it put in a prompt; only a
+    resumed draft's earlier chunks are read, and only once."""
+    from orchestrator import _audit_report
+    g = _generation_run(_multi_week_plan(1, 1))
+    g.chunk_texts[5] = "Snatch volume in accumulation"
+    chunk_reads = []
+
+    def _fetch(conn, sql, params=None):
+        if "FROM generation_log" in sql:
+            return [{"week_number": 1, "day_number": 1, "retrieval_set": [{"label": "C1", "id": 5},
+                                                                         {"label": "C2", "id": 9}]}]
+        if "FROM knowledge_chunks" in sql:
+            chunk_reads.append(params[0])
+            return [{"id": 9, "raw_content": "Snatch technique"}]
+        if "FROM program_sessions" in sql:
+            return [{"week_number": 1, "day_number": 1, "session_label": "Snatch", "exercise_name": "Snatch",
+                     "sets": 4, "reps": 3, "intensity_pct": 75.0, "intensity_reference": "snatch",
+                     "selection_rationale": "Main lift [C1] [C2]", "source_chunk_ids": [5, 9]}]
+        return []
+
+    with patch("orchestrator.fetch_all", side_effect=_fetch):
+        first, second = _audit_report(g, MagicMock()), _audit_report(g, MagicMock())
+    assert chunk_reads == [[9]]
+    assert first == second and first["citations"]["checked"] == 2
+
+
+def test_importing_the_orchestrator_does_not_configure_logging():
+    """REFAC-47: the web worker and the eval CLIs import it and set up their own."""
+    import ast
+    tree = ast.parse((Path(__file__).parent.parent / "orchestrator.py").read_text(encoding="utf-8"))
+    at_import = [n for n in tree.body if not isinstance(n, ast.If)]
+    assert not any(isinstance(n, ast.Attribute) and n.attr == "basicConfig"
+                   for top in at_import for n in ast.walk(top))
 
 
 def test_a_failing_audit_never_fails_the_program():

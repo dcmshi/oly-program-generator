@@ -6,7 +6,7 @@
 <!-- Header -->
 <div class="mb-6">
   <a href="{{ back }}" class="text-sm text-ink-faint hover:text-ink-700">
-    ← {% if back.startswith('/log/') %}Back to session{% elif back.startswith('/program/') %}Back to program{% elif back == '/' %}Dashboard{% else %}Back{% endif %}
+    ← {% if back.startswith('/log/') %}Back to session{% elif back.startswith('/program/') %}Back to program{% elif back == '/' %}Dashboard{% elif back == '/history' %}History{% else %}Back{% endif %}
   </a>
   <h1 class="text-2xl font-bold mt-1">{{ exercise }}</h1>
   <p class="text-sm text-ink-muted mt-0.5">Training history</p>
@@ -61,6 +61,54 @@
 </div>
 {% endif %}
 
+{# UX-68: the logged load over time, oldest first, one point per entry #}
+{% set chart = namespace(points=[]) %}
+{% for r in rows | reverse if r.weight_kg is not none %}
+  {% set chart.points = chart.points + [{'date': r.log_date | fmt_date, 'kg': r.weight_kg | float}] %}
+{% endfor %}
+{% if chart.points | length > 1 %}
+<div class="bg-paper border border-line rounded-xl p-5 shadow-sm mb-6 print:hidden">
+  <h2 class="font-semibold mb-4">Weight over time</h2>
+  <div class="relative" style="height: 180px;">
+    <canvas id="weight-chart" role="img"
+            aria-label="Logged weight from {{ chart.points[0].date }} ({{ chart.points[0].kg | fmt_weight }}) to {{ chart.points[-1].date }} ({{ chart.points[-1].kg | fmt_weight }}); every entry is in the table below."></canvas>
+  </div>
+</div>
+<script src="{{ static_url('vendor/chart.umd.min.js') }}"></script>
+{# a variable, not a literal: Jinja folds a filter over a constant at compile time #}
+{% set unit_probe = 100000 %}
+<script>
+(function () {
+  const points = {{ chart.points | tojson }};
+  // the viewer's unit, from the same filter the table uses (as on the program page)
+  const [per100t, unit] = {{ unit_probe | fmt_weight | tojson }}.split(' ');
+  const inUnit = kg => Math.round(kg * per100t / 100000 * 10) / 10;
+  const font = { family: "'DM Sans', sans-serif", size: 11 };
+  new Chart(document.getElementById('weight-chart'), {
+    type: 'line',
+    data: {
+      labels: points.map(p => p.date),
+      datasets: [{ data: points.map(p => inUnit(p.kg)), borderColor: '#1C2B3A', backgroundColor: '#1C2B3A',
+                   borderWidth: 2, pointRadius: points.length > 40 ? 0 : 3, pointHitRadius: 10, tension: 0 }],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      ...(window.matchMedia('(prefers-reduced-motion: reduce)').matches ? { animation: false } : {}),
+      plugins: {
+        legend: { display: false },
+        tooltip: { displayColors: false, callbacks: { label: ctx => `${ctx.parsed.y} ${unit}` } },
+      },
+      scales: {
+        y: { ticks: { font, maxTicksLimit: 5, callback: v => `${v} ${unit}` }, grid: { color: '#EAE5DD' }, border: { display: false } },
+        x: { ticks: { font, maxTicksLimit: 6, maxRotation: 0 }, grid: { display: false }, border: { display: false } },
+      },
+    },
+  });
+})();
+</script>
+{% endif %}
+
 <!-- History table -->
 {% if rows %}
 <div class="bg-paper rounded-xl border border-line shadow-sm overflow-hidden">
@@ -68,37 +116,37 @@
     <table class="w-full text-sm">
       <thead>
         <tr class="text-xs text-ink-faint border-b border-line-light bg-paper-100">
-          <th scope="col" class="text-left px-4 py-3 font-medium">Date</th>
-          <th scope="col" class="text-left px-4 py-3 font-medium hidden sm:table-cell">Program</th>
-          <th scope="col" class="text-right px-4 py-3 font-medium">Sets×Reps</th>
-          <th scope="col" class="text-right px-4 py-3 font-medium">Weight</th>
-          <th scope="col" class="text-right px-4 py-3 font-medium hidden md:table-cell">vs Prescribed</th>
-          <th scope="col" class="text-right px-4 py-3 font-medium">RPE</th>
-          <th scope="col" class="text-right px-4 py-3 font-medium">Makes</th>
-          <th scope="col" class="text-left px-4 py-3 font-medium hidden lg:table-cell">Notes</th>
+          <th scope="col" class="text-left px-2 sm:px-4 py-3 font-medium">Date</th>
+          <th scope="col" class="text-left px-2 sm:px-4 py-3 font-medium hidden sm:table-cell">Program</th>
+          <th scope="col" class="text-right px-2 sm:px-4 py-3 font-medium">Sets×Reps</th>
+          <th scope="col" class="text-right px-2 sm:px-4 py-3 font-medium">Weight</th>
+          <th scope="col" class="text-right px-2 sm:px-4 py-3 font-medium hidden md:table-cell">vs Prescribed</th>
+          <th scope="col" class="text-right px-2 sm:px-4 py-3 font-medium">RPE</th>
+          <th scope="col" class="text-right px-2 sm:px-4 py-3 font-medium hidden sm:table-cell">Makes</th>
+          <th scope="col" class="text-left px-2 sm:px-4 py-3 font-medium hidden lg:table-cell">Notes</th>
         </tr>
       </thead>
       <tbody class="divide-y divide-line-faint">
         {% for r in rows %}
         <tr class="hover:bg-paper-150">
-          <td class="px-4 py-2.5 text-ink-700 whitespace-nowrap">
+          <td class="px-2 sm:px-4 py-2.5 text-ink-700 whitespace-nowrap">
             {{ r.log_date | fmt_date }}
           </td>
-          <td class="px-4 py-2.5 text-ink-muted text-xs whitespace-nowrap hidden sm:table-cell">
+          <td class="px-2 sm:px-4 py-2.5 text-ink-muted text-xs whitespace-nowrap hidden sm:table-cell">
             {{ r.program_name }}<br>
             <span class="text-ink-faint">{% if r.week_number %}W{{ r.week_number }}D{{ r.day_number }}{% else %}—{% endif %}</span>
           </td>
-          <td class="px-4 py-2.5 text-right text-ink-sec whitespace-nowrap">
+          <td class="px-2 sm:px-4 py-2.5 text-right text-ink-sec whitespace-nowrap">
             {% if r.sets_completed and r.reps_per_set %}
               {{ r.sets_completed }}×{{ r.reps_per_set | reps_list }}
             {% else %}
               —
             {% endif %}
           </td>
-          <td class="px-4 py-2.5 text-right font-semibold whitespace-nowrap">
+          <td class="px-2 sm:px-4 py-2.5 text-right font-semibold whitespace-nowrap">
             {{ r.weight_kg | fmt_weight }}
           </td>
-          <td class="px-4 py-2.5 text-right whitespace-nowrap hidden md:table-cell">
+          <td class="px-2 sm:px-4 py-2.5 text-right whitespace-nowrap hidden md:table-cell">
             {% if r.weight_deviation_kg is not none %}
               {% set dev = r.weight_deviation_kg | float %}
               <span class="text-xs {{ 'text-green-800' if dev >= 0 else 'text-amber-800' }}">
@@ -108,7 +156,7 @@
               <span class="text-ink-ghost">—</span>
             {% endif %}
           </td>
-          <td class="px-4 py-2.5 text-right text-ink-muted whitespace-nowrap">
+          <td class="px-2 sm:px-4 py-2.5 text-right text-ink-muted whitespace-nowrap">
             {% if r.rpe is not none %}
               {{ '%.1f' | format(r.rpe) }}
               {% if r.rpe_deviation is not none %}
@@ -120,8 +168,13 @@
             {% else %}
               —
             {% endif %}
+            {# UX-60: the Makes column, folded in here on a phone #}
+            {% if r.make_rate is not none %}
+              {% set mr = (r.make_rate * 100) | round | int %}
+              <span class="block sm:hidden text-xs font-medium {{ 'text-red-700' if mr < 75 else 'text-green-800' }}">{{ mr }}% made</span>
+            {% endif %}
           </td>
-          <td class="px-4 py-2.5 text-right whitespace-nowrap">
+          <td class="px-2 sm:px-4 py-2.5 text-right whitespace-nowrap hidden sm:table-cell">
             {% if r.make_rate is not none %}
               {% set mr = (r.make_rate * 100) | round | int %}
               <span class="{{ 'text-red-700' if mr < 75 else 'text-green-800' }} font-medium">
@@ -131,7 +184,7 @@
               <span class="text-ink-ghost">—</span>
             {% endif %}
           </td>
-          <td class="px-4 py-2.5 text-ink-muted text-xs max-w-xs truncate hidden lg:table-cell">
+          <td class="px-2 sm:px-4 py-2.5 text-ink-muted text-xs max-w-xs truncate hidden lg:table-cell">
             {{ r.technical_notes or '' }}
           </td>
         </tr>
@@ -140,6 +193,8 @@
     </table>
   </div>
 </div>
+{% import "partials/terms.html" as terms %}
+<div class="mt-3">{{ terms.help(['rpe', 'rpe_deviation', 'make_rate']) }}</div>
 
 {% else %}
 <div class="text-center py-16 text-ink-faint">

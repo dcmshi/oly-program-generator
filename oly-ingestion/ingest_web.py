@@ -37,19 +37,21 @@ Usage:
 """
 
 import argparse
-import hashlib
 import json
 import logging
 import re
-import time
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup, Tag
 from config import Settings
 from extractors.html_extractor import block_text
 from loaders.structured_loader import StructuredLoader
 from loaders.vector_loader import VectorLoader
+from paths import SOURCES_DIR
 from processors.chunker import SemanticChunker
 from processors.classifier import ContentClassifier
 from processors.principle_extractor import PrincipleExtractor
@@ -69,11 +71,20 @@ from web_fetch import (  # noqa: F401 — re-exported: CLIs and tests use ingest
     WEB_CACHE_DIR,
     WEB_MIN_REQUEST_INTERVAL_S,
     _get_with_retry,
-    _retry_after_s,
     configure_web_fetching,
+    hold_requests,
 )
 
 from shared import spend
+from shared.constants import (
+    WEB_ALTERNATE_CAPTURES,
+    WEB_ARTICLE_PAUSE_S,
+    WEB_GENERIC_MIN_WORDS,
+    WEB_LISTING_PAUSE_S,
+    WEB_NEW_ONLY_MAX_INDEX_PAGES,
+    WEB_PROGRESS_FLUSH_EVERY,
+)
+from shared.hashing import text_sha256
 from shared.llm import LLMRunStop, light_model_for
 
 logging.basicConfig(
@@ -83,9 +94,9 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://www.catalystathletics.com"
-PROGRESS_FILE = Path(__file__).parent / "sources" / "catalyst_progress.json"
+PROGRESS_FILE = SOURCES_DIR / "catalyst_progress.json"
 # --new-only: articles found but not ingested yet (BUG-61), same format
-CATALYST_PENDING_FILE = Path(__file__).parent / "sources" / "catalyst_pending.json"
+CATALYST_PENDING_FILE = SOURCES_DIR / "catalyst_pending.json"
 _CATALYST_PAGE_SIZE = 10  # Catalyst article listings paginate by 10 (?start=)
 
 # Categories selected for relevance — skipping Editorial, Mental/Emotional,
@@ -126,7 +137,7 @@ CATALYST_CATEGORIES: dict[str, dict[str, Any]] = {
 # the domain no longer resolves. His articles were freely, publicly published,
 # so they are recovered from the Internet Archive. This is HTML (no OCR).
 CHARNIGA_DOMAIN = "sportivnypress.com"
-CHARNIGA_PROGRESS_FILE = Path(__file__).parent / "sources" / "charniga_progress.json"
+CHARNIGA_PROGRESS_FILE = SOURCES_DIR / "charniga_progress.json"
 # CDX enumerates every archived URL under the domain.
 # https, not http — the plain-http endpoint failed live (503/timeout) where
 # https succeeded on the first attempt (audit4-F1)
@@ -220,7 +231,7 @@ def collect_category_urls(section_id: int, section_name: str) -> list[str]:
             break
 
         start += page_size
-        time.sleep(0.5)
+        hold_requests(WEB_LISTING_PAUSE_S)
 
     return list(dict.fromkeys(urls))  # global dedupe
 
@@ -234,9 +245,15 @@ def collect_category_urls(section_id: int, section_name: str) -> list[str]:
 # section or not filed yet. Each candidate's page is fetched with cache=True,
 # so the ingest that follows reads the same copy.
 CATALYST_INDEX_URL = f"{BASE_URL}/articles/"
-NEW_ONLY_MAX_INDEX_PAGES = 10
+NEW_ONLY_MAX_INDEX_PAGES = WEB_NEW_ONLY_MAX_INDEX_PAGES
 _ARTICLE_ID_RE = re.compile(r"/article/(\d+)/")
 _CATALYST_TITLE_CATEGORY_RE = re.compile(r" - ((?:(?! - ).)*?)\s*-\s+Catalyst Athletics", re.S)
+
+
+def is_catalyst_url(url: str) -> bool:
+    """True for a page of BASE_URL's site, with or without `www.`."""
+    host = (urlsplit(url).hostname or "").removeprefix("www.")
+    return host == (urlsplit(BASE_URL).hostname or "").removeprefix("www.")
 
 
 def _href(a: Tag) -> str:
@@ -432,9 +449,9 @@ def fetch_article(url: str) -> tuple[dict | None, bool]:
 
 # ── Curated URL lists (any site) ───────────────────────────────
 
-URL_LIST_PROGRESS_FILE = Path(__file__).parent / "sources" / "urls_progress.json"
-URL_LIST_DIR = Path(__file__).parent / "sources" / "url_lists"
-GENERIC_MIN_WORDS = 400          # video / podcast landing pages carry a blurb + teaser cards only
+URL_LIST_PROGRESS_FILE = SOURCES_DIR / "urls_progress.json"
+URL_LIST_DIR = SOURCES_DIR / "url_lists"
+GENERIC_MIN_WORDS = WEB_GENERIC_MIN_WORDS          # video / podcast landing pages carry a blurb + teaser cards only
 _GENERIC_CONTAINERS = [".entry-content", "article", "main", "#content", "#primary"]
 _GENERIC_DROP = re.compile(
     r"share|social|related|comment|sidebar|newsletter|subscribe|author-box|author_bio|cookie|"
@@ -664,7 +681,7 @@ def collect_charniga_urls() -> list[tuple[str, str]]:
 # the challenge page, not the article (CHARNIGA-STUBS). Such a capture is
 # recognisable by its text; the fix is to try the URL's earlier captures.
 _BOT_CHECK_RE = re.compile(r"please wait while your request is being verified|one moment, please", re.I)
-ALTERNATE_CAPTURES_TO_TRY = 6
+ALTERNATE_CAPTURES_TO_TRY = WEB_ALTERNATE_CAPTURES
 
 
 def _is_bot_check(soup: BeautifulSoup) -> bool:
@@ -783,14 +800,48 @@ def fetch_charniga_snapshot(original_url: str, timestamp: str, *, try_alternates
 
 # ── Ingestion ──────────────────────────────────────────────────
 
-def ingest_article(article: dict, pipeline_components: dict, run_stats: dict) -> tuple[dict, bool]:
+@dataclass
+class WebIngestContext:
+    """What `ingest_article` needs besides the article: the loaders and
+    extractors of one run, and its options (REFAC-24)."""
+    settings: Settings
+    structured_loader: StructuredLoader
+    vector_loader: VectorLoader
+    classifier: ContentClassifier
+    principle_extractor: PrincipleExtractor
+    contextualize: bool = False
+    context_model: str | None = None      # None = settings.light_model
+    quarantine: bool = False
+    principle_audit: bool = False
+
+    def config_snapshot(self) -> dict:
+        """The settings that shaped a run, for `ingestion_runs.config_snapshot`,
+        under the names pipeline.py uses for the same settings."""
+        snapshot = {
+            "embedding_model": self.settings.embedding_model,
+            "llm_model": self.settings.llm_model,
+            "validate_chunks": self.settings.validate_chunks,
+            "classifier": self.classifier.classifier,
+            "contextualize": self.contextualize,
+            "quarantine": self.quarantine,
+            "principle_audit": self.principle_audit,
+        }
+        if self.contextualize:
+            snapshot["context_model"] = light_model_for(self.settings, self.context_model)
+        return snapshot
+
+
+def ingest_article(article: dict, context: WebIngestContext | Mapping[str, Any],
+                   run_stats: dict) -> tuple[dict, bool]:
     """`_ingest_article` with a spend ledger open for the article (COST-2):
-    its totals go into the run's stats as `spend`."""
+    its totals go into the run's stats as `spend`. A mapping of the context's
+    fields works too (`sources/url_lists/cissik_medvedyev.py` passes one)."""
+    ctx = context if isinstance(context, WebIngestContext) else WebIngestContext(**context)
     with spend.track() as ledger:
-        return _ingest_article(article, pipeline_components, run_stats, ledger)
+        return _ingest_article(article, ctx, run_stats, ledger)
 
 
-def _ingest_article(article: dict, pipeline_components: dict, run_stats: dict,
+def _ingest_article(article: dict, ctx: WebIngestContext, run_stats: dict,
                     ledger: spend.SpendLedger) -> tuple[dict, bool]:
     """Ingest a single article: classify, then route each section through the
     shared SectionProcessor (chunk → validate → embed, principle extraction).
@@ -799,11 +850,7 @@ def _ingest_article(article: dict, pipeline_components: dict, run_stats: dict,
     caller can leave the URL out of the progress file and retry it next run
     (I-M4) — previously every attempt was marked ingested regardless.
     """
-    sl: StructuredLoader = pipeline_components["structured_loader"]
-    vl: VectorLoader = pipeline_components["vector_loader"]
-    classifier: ContentClassifier = pipeline_components["classifier"]
-    principle_extractor: PrincipleExtractor = pipeline_components["principle_extractor"]
-    settings: Settings = pipeline_components["settings"]
+    sl, vl, settings = ctx.structured_loader, ctx.vector_loader, ctx.settings
 
     title = article["title"]
     author = article["author"]
@@ -816,15 +863,11 @@ def _ingest_article(article: dict, pipeline_components: dict, run_stats: dict,
     source_id = sl.upsert_source(title=title, author=author, source_type="website", url=url)
 
     # Ingestion run tracking
-    content_hash = hashlib.sha256(text.encode()).hexdigest()
     run_id = sl.create_run(
         source_id=source_id,
         file_path=url,
-        file_hash=content_hash,
-        config_snapshot={
-            "embedding_model": settings.embedding_model,
-            "llm_model": settings.llm_model,
-        },
+        file_hash=text_sha256(text),
+        config_snapshot=ctx.config_snapshot(),
     )
 
     try:
@@ -836,16 +879,15 @@ def _ingest_article(article: dict, pipeline_components: dict, run_stats: dict,
         # Same per-section routing as pipeline.py (I-L11), with no structured
         # handler: web articles have no table/program/exercise loaders, so those
         # sections are chunked as prose rather than dropped (I-M2).
-        contextualize = bool(pipeline_components.get("contextualize"))
         processor = SectionProcessor(
-            settings, vl, sl, principle_extractor,
-            contextualize=contextualize,
-            context_model=light_model_for(settings, pipeline_components.get("context_model")) if contextualize else None,
+            settings, vl, sl, ctx.principle_extractor,
+            contextualize=ctx.contextualize,
+            context_model=light_model_for(settings, ctx.context_model) if ctx.contextualize else None,
         )
         stats = new_section_stats()
         failed: list[dict] = []          # BUG-3: {index, title, error} per dropped section
 
-        for i, section in enumerate(classifier.classify_sections(text, title)):
+        for i, section in enumerate(ctx.classifier.classify_sections(text, title)):
             try:
                 processor.process(section, target, stats)
             except Exception as e:
@@ -856,12 +898,12 @@ def _ingest_article(article: dict, pipeline_components: dict, run_stats: dict,
         stats["sections_failed"] = failed
 
         # PRIN-AUDIT per article, against the article text itself
-        if pipeline_components.get("principle_audit") and stats["principles"]:
-            from principle_audit import run_audit_pass
+        if ctx.principle_audit and stats["principles"]:
+            from processors.principle_audit import run_audit_pass
             stats["principle_audit"] = run_audit_pass(source_id, settings, text)
 
         # Jev junk pass per article, as pipeline.py does per source (JEV-1a)
-        if pipeline_components.get("quarantine") and stats["chunks_loaded"]:
+        if ctx.quarantine and stats["chunks_loaded"]:
             stats["chunks_quarantined_jev"] = run_quarantine_pass(source_id, settings)
 
         stats["spend"] = ledger.totals()
@@ -940,8 +982,10 @@ def main():
                         help="Max articles to ingest (0 = no limit, useful for testing)")
     parser.add_argument("--dry-run", action="store_true",
                         help="Collect URLs only, print count, don't ingest")
-    parser.add_argument("--delay", type=float, default=1.0,
-                        help="Seconds between article requests (default: 1.0)")
+    parser.add_argument("--delay", type=float, default=WEB_ARTICLE_PAUSE_S,
+                        help="Seconds after an article before the next live request, on top of the "
+                             f"{WEB_MIN_REQUEST_INTERVAL_S:g} s per-host interval; a cached page is not "
+                             "delayed (default: %(default)s)")
     parser.add_argument("--contextualize", action="store_true",
                         help="Write an LLM retrieval-context prefix into each chunk before embedding (RAG-M3)")
     parser.add_argument("--context-model", default=None,
@@ -1019,24 +1063,24 @@ def main():
         logger.info("Nothing to ingest. All URLs already processed.")
         return
 
-    # ── Set up pipeline components ──
+    # ── Set up the run ──
     settings = Settings()
     settings.ensure_working_dirs()
-    components = {
-        "settings": settings,
-        "structured_loader": StructuredLoader(settings),
-        "vector_loader": VectorLoader(settings),
-        "classifier": ContentClassifier(settings),
-        "principle_extractor": PrincipleExtractor(settings),
-        "contextualize": args.contextualize,
-        "context_model": light_model_for(settings, args.context_model),
-        "quarantine": not args.no_quarantine,
-        "principle_audit": not args.no_principle_audit,
-    }
+    ctx = WebIngestContext(
+        settings=settings,
+        structured_loader=StructuredLoader(settings),
+        vector_loader=VectorLoader(settings),
+        classifier=ContentClassifier(settings),
+        principle_extractor=PrincipleExtractor(settings),
+        contextualize=args.contextualize,
+        context_model=args.context_model,
+        quarantine=not args.no_quarantine,
+        principle_audit=not args.no_principle_audit,
+    )
 
     run_stats = {"articles_ingested": 0, "chunks_total": 0, "principles_total": 0}
     with spend.track() as ledger:                       # the whole run, for the summary (COST-2)
-        _ingest_pending(args, pending, components, run_stats, ingested_urls, progress_file)
+        _ingest_pending(args, pending, ctx, run_stats, ingested_urls, progress_file)
 
     # ── Summary ──
     print("\nWeb ingestion complete:")
@@ -1048,7 +1092,7 @@ def main():
     print(ledger.summary())
 
 
-def _ingest_pending(args, pending: list, components: dict, run_stats: dict, ingested_urls: set[str],
+def _ingest_pending(args, pending: list, ctx: WebIngestContext, run_stats: dict, ingested_urls: set[str],
                     progress_file: Path) -> None:
     """The ingest loop: fetch each pending URL, ingest it, record progress.
 
@@ -1057,16 +1101,18 @@ def _ingest_pending(args, pending: list, components: dict, run_stats: dict, inge
     the per-article handler on purpose, and without the `finally` it lost the
     up-to-9 ingested (paid) articles since the last flush."""
     try:
-        _ingest_loop(args, pending, components, run_stats, ingested_urls, progress_file)
+        _ingest_loop(args, pending, ctx, run_stats, ingested_urls, progress_file)
     finally:
         save_progress(ingested_urls, progress_file)
 
 
-def _ingest_loop(args, pending: list, components: dict, run_stats: dict, ingested_urls: set[str],
+def _ingest_loop(args, pending: list, ctx: WebIngestContext, run_stats: dict, ingested_urls: set[str],
                  progress_file: Path) -> None:
     successes = 0
     progress = Progress(len(pending), logger, label="article")
     for i, (url, meta) in enumerate(pending, 1):
+        if i > 1:
+            hold_requests(args.delay)       # counted from the end of the previous article (REFAC-25)
         progress.tick(i, f"{meta}: {url} · ingested={run_stats['articles_ingested']} chunks={run_stats['chunks_total']}")
 
         # One bad article must not abort the whole run: parts of the ingest
@@ -1078,7 +1124,7 @@ def _ingest_loop(args, pending: list, components: dict, run_stats: dict, ingeste
             if args.site == "charniga":
                 article, permanent_skip = fetch_charniga_snapshot(url, meta)  # meta = Wayback timestamp
             elif args.site == "urls":
-                if "catalystathletics.com" in url:                             # Catalyst has its own selectors
+                if is_catalyst_url(url):                                       # Catalyst has its own selectors
                     article, permanent_skip = fetch_article(url)
                     if article is not None and meta:
                         article["author"] = meta
@@ -1093,25 +1139,21 @@ def _ingest_loop(args, pending: list, components: dict, run_stats: dict, ingeste
                     save_progress(ingested_urls, progress_file)
                 # transient failures stay OUT of the progress file so the next run
                 # retries them instead of silently discarding corpus (ING-H1)
-                time.sleep(args.delay)
                 continue
 
-            run_stats, ok = ingest_article(article, components, run_stats)
+            run_stats, ok = ingest_article(article, ctx, run_stats)
         except Exception as e:
             logger.error(f"Unhandled error ingesting {url}: {e} — URL stays pending")
-            rollback_loaders(components["structured_loader"], components["vector_loader"])
-            time.sleep(args.delay)
+            rollback_loaders(ctx.structured_loader, ctx.vector_loader)
             continue
 
         if ok:
             ingested_urls.add(url)  # only mark successful ingests — failures retry next run
             successes += 1
-            # Flush every 10 SUCCESSES — keyed on the loop index, a crash could
-            # lose up to 9 successful (paid) ingests from the file (ING-L2)
-            if successes % 10 == 0:
+            # Counted in SUCCESSES — keyed on the loop index, a crash could lose
+            # more successful (paid) ingests than one flush interval (ING-L2)
+            if successes % WEB_PROGRESS_FLUSH_EVERY == 0:
                 save_progress(ingested_urls, progress_file)
-
-        time.sleep(args.delay)
 
 
 if __name__ == "__main__":

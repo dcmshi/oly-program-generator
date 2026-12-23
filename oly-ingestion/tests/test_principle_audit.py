@@ -124,7 +124,7 @@ def test_load_source_texts_reads_each_file_once_and_can_skip_files():
     files = [Path("Tudor Bompa, Carlo Buzzichelli - Periodization.epub"), Path("Other - Book.pdf")]
     cur = MagicMock()
     cur.fetchall.side_effect = [[(802, "chunk text")], _SOURCE_ROWS]
-    with patch("principle_audit.file_text", return_value="file text") as ft:
+    with patch("processors.principle_audit.file_text", return_value="file text") as ft:
         texts = load_source_texts(cur, files)
     ft.assert_called_once_with(files[0])                 # 802 and 902 share the file
     assert "chunk text" in texts[802] and "file text" in texts[802] and "file text" in texts[902]
@@ -132,7 +132,7 @@ def test_load_source_texts_reads_each_file_once_and_can_skip_files():
 
     cur = MagicMock()
     cur.fetchall.side_effect = [[(802, "chunk text")]]   # only the chunk query runs
-    with patch("principle_audit.file_text") as ft:
+    with patch("processors.principle_audit.file_text") as ft:
         assert load_source_texts(cur, None, [802]) == {802: "chunk text"}
     ft.assert_not_called()
     assert cur.execute.call_count == 1
@@ -145,7 +145,7 @@ def test_load_source_texts_keeps_going_when_a_file_cannot_be_read(caplog):
 
     cur = MagicMock()
     cur.fetchall.side_effect = [[], _SOURCE_ROWS]
-    with patch("principle_audit.file_text", side_effect=OSError("locked")):
+    with patch("processors.principle_audit.file_text", side_effect=OSError("locked")):
         texts = load_source_texts(cur, [Path("Tudor Bompa - x.epub")])
     assert texts[802].strip() == ""
     assert "Could not read" in caplog.text
@@ -192,8 +192,8 @@ def test_audit_source_skips_sources_scan_when_document_text_is_given():
         conn = MagicMock()
         conn.cursor.return_value = cur
         with patch("psycopg2.connect", return_value=conn), \
-             patch("principle_audit.source_files", return_value=[Path("x.pdf")]) as sf, \
-             patch("principle_audit.file_text") as ft:
+             patch("processors.principle_audit.source_files", return_value=[Path("x.pdf")]) as sf, \
+             patch("processors.principle_audit.file_text") as ft:
             audit_source(1, SimpleNamespace(database_url="db"), document_text, apply=False)
         return sf.call_count, ft.call_count
 
@@ -246,7 +246,7 @@ def test_pick_windows_resolves_books_by_title_and_takes_one_article_per_host():
                       "web:catalystathletics:12", "web:strongerbyscience:13"]
     by = {w["label"]: w for w in windows}
     assert by["book:820"]["title"] == roman[0] and by["book:820"]["source_id"] == 820
-    assert by["book:820"]["text"].count("%") >= 150 and len(by["book:820"]["text"]) == pmc._PRINCIPLE_WINDOW
+    assert by["book:820"]["text"].count("%") >= 150 and len(by["book:820"]["text"]) == pmc.PRINCIPLE_WINDOW_CHARS
     read = [c.args[0].name for c in ft.call_args_list]
     assert "A.S. Medvedev - A Program of Multi-Year Training.pdf" not in read      # the scan is skipped
     assert "A.S. Medvedev - A Program of Multi-Year Training (OCR text).txt" in read

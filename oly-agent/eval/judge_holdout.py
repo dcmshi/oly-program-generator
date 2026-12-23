@@ -54,8 +54,7 @@ from eval.judge_v2_check import (
 logger = logging.getLogger(__name__)
 HOLDOUT = _HERE / "judge_holdout.json"
 HOLDOUT_CHECK = _HERE / "judge_holdout_check.json"
-DEFAULT_ADJUDICATOR = "anthropic/claude-opus-5.5"
-# Opus 5.5 can't turn thinking off (adaptive, effort low), and thinking counts
+# The adjudicator is settings.adjudicator_model (ADJUDICATOR_MODEL). Opus 5.5 can't turn thinking off (adaptive, effort low), and thinking counts
 # against max_tokens: a 10-passage batch with rationales needs the headroom.
 ADJUDICATOR_MAX_TOKENS = 8192
 
@@ -171,7 +170,10 @@ def build(args, settings, client) -> int:
                                   batch_size=args.per_query, max_tokens=ADJUDICATOR_MAX_TOKENS)
         pairs[q] = {str(cid): {**j.model_dump(exclude={"id"}), "golden_v1": int(stored[q][str(cid)])}
                     for cid, j in got.items()}
-        checkpoint.put(q, pairs[q])
+        if got or not cands:
+            checkpoint.put(q, pairs[q])
+        else:                              # every batch failed: --resume asks again
+            checkpoint.failed(q)
         logger.info(f"{q:<44} {len(got)}/{len(cands)} graded · ${cost.usd:.3f}")
     out = {"meta": {"adjudicator": args.adjudicator, "rubric": "v2", "prompt_sha": prompt_sha,
                     "excerpt": "focused", "seed": args.seed, "cost_usd": round(cost.usd, 4),
@@ -179,9 +181,8 @@ def build(args, settings, client) -> int:
                             "graded once by the adjudicator; never tune a judge on them"},
            "queries": {q: query_text[q] for q in pairs}, "pairs": pairs}
     args.out.write_text(json.dumps(out, indent=1), encoding="utf-8")
-    checkpoint.finish()
     print(f"written {args.out}: {sum(map(len, pairs.values()))} pairs, ${cost.usd:.3f}")
-    return 0
+    return 0 if checkpoint.finish() else 1
 
 
 def check(args, settings, client) -> int:
@@ -207,7 +208,10 @@ def check(args, settings, client) -> int:
         graded[q] = {"v1": {str(c): g for c, g in v1.items()},
                      "v2": {str(c): {**j.model_dump(exclude={"id"}), "derived_grade": derived_grade(j)}
                             for c, j in v2.items()}}
-        checkpoint.put(q, graded[q])
+        if (v1 and v2) or not cands:
+            checkpoint.put(q, graded[q])
+        else:                              # a judge that answered nothing: --resume asks both again
+            checkpoint.failed(q)
         logger.info(f"{q:<44} v1 {len(v1)} · v2 {len(v2)} of {len(cands)}")
     truth = {q: {c: int(j["grade"]) for c, j in cs.items()} for q, cs in pairs.items()}
     graders = {
@@ -222,16 +226,15 @@ def check(args, settings, client) -> int:
     _print_report(rep)
     args.out.write_text(json.dumps({"model": model, "prompt_sha": prompt_sha, "report": rep, "graded": graded},
                                    indent=1), encoding="utf-8")
-    checkpoint.finish()
     print(f"  written {args.out}")
-    return 0
+    return 0 if checkpoint.finish() else 1
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build", help="sample fresh pairs and have the adjudicator grade them")
-    b.add_argument("--adjudicator", default=DEFAULT_ADJUDICATOR)
+    b.add_argument("--adjudicator", default=None, help="model id (default: settings.adjudicator_model)")
     b.add_argument("--queries", type=int, default=16)
     b.add_argument("--per-query", type=int, default=10)
     b.add_argument("--seed", type=int, default=6)
@@ -254,6 +257,8 @@ def main(argv=None) -> int:
     from shared.llm import create_llm_client
     settings = Settings()
     client = create_llm_client(settings)
+    if args.cmd == "build":
+        args.adjudicator = args.adjudicator or settings.adjudicator_model
     return build(args, settings, client) if args.cmd == "build" else check(args, settings, client)
 
 

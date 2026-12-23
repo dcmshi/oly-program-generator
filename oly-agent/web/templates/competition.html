@@ -5,18 +5,18 @@
 <div class="max-w-3xl mx-auto space-y-6">
   <div class="flex items-start justify-between gap-3">
     <div>
-      <h1 class="text-xl font-semibold text-ink">Competition day</h1>
+      <h1 class="text-2xl font-bold">Competition day</h1>
       <p class="text-sm text-ink-muted mt-1">
         {% if plan.competition_name %}{{ plan.competition_name }}{% if plan.competition_date %} · {% endif %}{% endif %}
         {% if plan.competition_date %}{{ plan.competition_date | fmt_date }}{% endif %}
-        {% if not plan.competition_name and not plan.competition_date %}Set a competition in your goal to plan for a date.{% endif %}
+        {% if not plan.competition_name and not plan.competition_date %}<a href="/profile#goals" class="link">Set a competition in your goal</a> to plan for a date.{% endif %}
       </p>
     </div>
-    <button type="button" onclick="window.print()" class="print:hidden text-sm text-ink-sec hover:underline">Print</button>
+    <button type="button" onclick="window.print()" class="btn-secondary print:hidden">Print</button>
   </div>
 
   {% if not plan.lifts %}
-  <p class="text-sm text-ink-sec">Enter a snatch and a clean &amp; jerk max on the <a href="/" class="text-blue-600 hover:underline">dashboard</a> first —
+  <p class="text-sm text-ink-sec">Enter a snatch and a clean &amp; jerk max on the <a href="/#maxes" class="link">dashboard</a> first —
     the attempts are planned from your best lifts.</p>
   {% endif %}
 

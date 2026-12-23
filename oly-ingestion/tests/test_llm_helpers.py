@@ -148,7 +148,7 @@ def test_open_models_via_openrouter_get_thinking_and_pricing():
     assert thinking_kwargs("moonshotai/kimi-k3", "disabled") == {"thinking": {"type": "disabled"}}
     assert thinking_kwargs("z-ai/glm-5.3-flash") == {}                  # model default
     assert sampling_kwargs("z-ai/glm-5.3-flash", 0.3) == {"temperature": 0.3}
-    assert pricing_for("z-ai/glm-5.3-flash") == (0.0375, 0.125)
+    assert pricing_for("z-ai/glm-5.3-flash") == (0.042, 0.184)
     assert pricing_for("deepseek/deepseek-v4.1-flash") == (0.03, 0.30)
 
 
@@ -1036,6 +1036,125 @@ def test_cache_reads_are_priced_per_model():
                        ("claude-fable-5-2", 0.20), ("openai/gpt-6.1-sol", 0.05), ("openai/gpt-6.2-sol", 0.10),
                        ("deepseek/deepseek-v4.1-flash", 0.0285), (None, 0.30)):
         assert estimate_cost(0, 0, model, cache_read_tokens=1_000_000) == pytest.approx(usd), model
+
+
+def test_opus_and_sonnet_5_6_follow_the_5_5_rules():
+    """Both fell back to the plain 5 row: Opus 5.6 at Opus 5's price, and both
+    were sent `thinking: disabled`, which they reject."""
+    import pytest
+
+    from shared.llm import estimate_cost, pricing_for, sampling_kwargs, thinking_kwargs
+
+    for model, price in (("claude-opus-5-6", (4.0, 20.0)), ("anthropic/claude-opus-5.6", (4.0, 20.0)),
+                         ("claude-sonnet-5-6", (2.0, 10.0)), ("anthropic/claude-sonnet-5.6", (2.0, 10.0))):
+        assert pricing_for(model) == price, model
+        assert estimate_cost(0, 0, model, cache_read_tokens=1_000_000) == pytest.approx(price[0] * 0.05)
+        assert thinking_kwargs(model, "disabled") == {
+            "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}
+        assert sampling_kwargs(model, 0.3) == {}
+
+
+def test_long_prompt_and_one_hour_cache_rates():
+    """MODEL-7: a tier applies to one request's whole prompt, cached part included,
+    never to a total over many calls."""
+    import pytest
+
+    from shared.llm import estimate_cost, pricing_for
+
+    haiku = "claude-haiku-5-5"
+    assert pricing_for(haiku, 99_999) == (0.10, 0.50) and pricing_for(haiku, 100_000) == (0.50, 2.50)
+    assert pricing_for("claude-sonnet-5", 900_000) == (2.0, 10.0)
+    assert estimate_cost(200_000, 0, haiku) == pytest.approx(0.02)                       # a total
+    assert estimate_cost(200_000, 0, haiku, one_call=True) == pytest.approx(0.10)
+    assert estimate_cost(10_000, 0, haiku, cache_read_tokens=90_000, one_call=True) == pytest.approx(0.005 + 0.0045)
+    assert estimate_cost(0, 0, "claude-sonnet-5", cache_creation_tokens=1_000_000,
+                         cache_creation_1h_tokens=400_000) == pytest.approx(0.6 * 2.5 + 0.4 * 4.0)
+
+
+def test_every_caps_row_is_reached_by_its_own_prefix_and_views_match():
+    """REFAC-11: one table; the public price dicts are views of it."""
+    from shared.llm import CACHE_READ_MULTIPLIER_BY_MODEL, MODEL_CAPS, MODEL_PRICING_PER_MTOK, caps_for
+
+    for key, caps in MODEL_CAPS.items():
+        assert caps_for(key) is caps, key
+        assert MODEL_PRICING_PER_MTOK.get(key) == caps.price
+    assert set(CACHE_READ_MULTIPLIER_BY_MODEL) <= set(MODEL_PRICING_PER_MTOK)
+    assert caps_for("openai/gpt-7-new").flex and not caps_for("openai/gpt-7-new").sampling      # family rows
+    assert caps_for("~openai/gpt-sol-latest") == caps_for("openai/gpt-sol-latest")
+    assert caps_for("newvendor/model").reasoning == "send" and caps_for("claude-new").reasoning == "unsupported"
+
+
+def test_schema_from_model_keeps_fields_named_like_dropped_keywords():
+    """BUG-78: a property called `title` or `default` was dropped with the keywords."""
+    from pydantic import BaseModel, ConfigDict
+
+    from shared.llm import schema_from_model
+
+    class Inner(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        default: int
+
+    class Outer(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        title: str
+        properties: list[Inner]
+        note: str = "x"
+
+    assert schema_from_model(Outer) == {
+        "type": "object", "additionalProperties": False, "required": ["title", "properties"],
+        "properties": {
+            "title": {"type": "string"}, "note": {"type": "string"},
+            "properties": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False, "required": ["default"],
+                "properties": {"default": {"type": "integer"}}}}}}
+
+
+# ── shared/retry.py (UTIL-14) ────────────────────────────────────────────────
+
+def test_parse_retry_after_reads_seconds_and_dates():
+    from datetime import UTC, datetime, timedelta
+    from email.utils import format_datetime
+    from unittest.mock import MagicMock
+
+    import httpx
+
+    from shared.retry import parse_retry_after
+
+    assert parse_retry_after(httpx.Headers({"Retry-After": "12"})) == 12.0
+    assert parse_retry_after({"Retry-After": "1.5"}) == parse_retry_after({"retry-after": "1.5"}) == 1.5
+    later = format_datetime(datetime.now(UTC) + timedelta(seconds=90), usegmt=True)
+    assert 80 < parse_retry_after({"Retry-After": later}) <= 90
+    past = format_datetime(datetime.now(UTC) - timedelta(hours=1), usegmt=True)
+    for headers in (None, {}, MagicMock(), {"Retry-After": "soon"}, {"Retry-After": "0"}, {"Retry-After": "-3"},
+                    {"Retry-After": "nan"}, {"Retry-After": "inf"}, {"Retry-After": past}):
+        assert parse_retry_after(headers) is None, headers
+
+
+def test_backoff_delay_doubles_and_never_undercuts_the_server():
+    from shared.retry import backoff_delay
+
+    assert [backoff_delay(n) for n in (1, 2, 3)] == [2.0, 4.0, 8.0]
+    assert [backoff_delay(n, base=1.0) for n in (1, 2)] == [1.0, 2.0]
+    assert backoff_delay(6, cap=30.0) == 30.0
+    assert backoff_delay(1, 45.0, cap=30.0) == 45.0 and backoff_delay(3, 1.0) == 8.0
+
+
+def test_a_rate_limit_waits_for_the_servers_retry_after():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    import anthropic
+    import httpx
+
+    from shared.llm import create_message_with_retries
+
+    reply = httpx.Response(429, headers={"Retry-After": "40"}, request=httpx.Request("POST", "https://x"))
+    ok = SimpleNamespace(content=[], stop_reason="end_turn")
+    client = MagicMock(spec=["messages"])
+    client.messages.create.side_effect = [anthropic.RateLimitError("slow", response=reply, body=None), ok]
+    with patch("time.sleep") as sleep:
+        assert create_message_with_retries(client, model="m", max_tokens=1, messages=[], max_attempts=1) is ok
+    sleep.assert_called_once_with(40.0)
 
 
 def test_is_refusal_needs_a_decline_about_copying():

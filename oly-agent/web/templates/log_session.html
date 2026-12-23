@@ -5,92 +5,76 @@
 
 <a href="/" class="text-sm text-ink-faint hover:text-ink-700">← Dashboard</a>
 <h1 class="text-2xl font-bold mt-2 mb-1">Log Session</h1>
-<p class="text-ink-muted text-sm mb-6">
+<p class="text-ink-muted text-sm mb-5">
   W{{ session.week_number }}D{{ session.day_number }} · {{ session.session_label }}
   {% if session.estimated_duration_minutes %}· ~{{ session.estimated_duration_minutes }} min{% endif %}
 </p>
 
-{% if existing_log %}
-  <!-- Already logged: exercise section with inline edit panel at top -->
+<div class="space-y-4">
   {% include "partials/exercise_log_section.html" %}
+  {% include "partials/log_finish.html" %}
 
-{% else %}
-  <!-- Step 1: session header form -->
-  <div id="session-form-area">
-    <div class="bg-paper border border-line rounded-xl p-5 shadow-sm mb-6">
-      <h2 class="font-semibold mb-1">Session details</h2>
-      <p class="text-xs text-ink-faint mb-4">
-        Date and RPE are all you need. Wellness fields are optional.
-      </p>
-      <form hx-post="/log/{{ session.id }}"
-            hx-target="#session-form-area"
-            hx-swap="outerHTML"
-            class="space-y-4">
-
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div>
-            <label for="log_date" class="block text-xs text-ink-muted mb-1">Date</label>
-            <input type="date" name="log_date" id="log_date" value="{{ today }}"
-                   class="w-full border border-line rounded-lg px-3 py-2 text-sm">
-          </div>
-          <div>
-            <label for="overall_rpe" class="block text-xs text-ink-muted mb-1">Overall session RPE</label>
-            <input type="number" name="overall_rpe" id="overall_rpe" inputmode="decimal" min="1" max="10" step="0.5" placeholder="7.5"
-                   class="w-full border border-line rounded-lg px-3 py-2 text-sm">
-          </div>
-        </div>
-
-        <details class="border border-line-light rounded-lg">
-          <summary class="cursor-pointer px-3 py-2 text-xs text-ink-faint hover:text-ink-sec select-none">
-            + Optional: duration, bodyweight, wellness
-          </summary>
-          <div class="px-3 pb-3 pt-2 grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label for="duration" class="block text-xs text-ink-muted mb-1">Duration (min)</label>
-              <input type="number" name="duration" id="duration" inputmode="numeric" placeholder="{{ session.estimated_duration_minutes }}"
-                     class="w-full border border-line rounded-lg px-3 py-2 text-sm">
-            </div>
-            <div>
-              <label for="bodyweight" class="block text-xs text-ink-muted mb-1">Bodyweight (kg)</label>
-              <input type="number" name="bodyweight" id="bodyweight" inputmode="decimal" step="0.1" placeholder="—"
-                     class="w-full border border-line rounded-lg px-3 py-2 text-sm">
-            </div>
-            <div>
-              <label for="sleep_quality" class="block text-xs text-ink-muted mb-1">Sleep quality (1–5)</label>
-              <input type="number" name="sleep_quality" id="sleep_quality" inputmode="numeric" min="1" max="5"
-                     class="w-full border border-line rounded-lg px-3 py-2 text-sm">
-            </div>
-            <div>
-              <label for="stress_level" class="block text-xs text-ink-muted mb-1">Stress level (1–5)</label>
-              <input type="number" name="stress_level" id="stress_level" inputmode="numeric" min="1" max="5"
-                     class="w-full border border-line rounded-lg px-3 py-2 text-sm">
-            </div>
-            <div class="sm:col-span-2">
-              <label for="notes" class="block text-xs text-ink-muted mb-1">Notes</label>
-              <textarea name="notes" id="notes" rows="2" placeholder="How did it feel?"
-                        class="w-full border border-line rounded-lg px-3 py-2 text-sm resize-none"></textarea>
-            </div>
-          </div>
-        </details>
-
-        <button type="submit"
-                class="bg-navy text-white px-5 py-2 rounded-lg text-sm hover:bg-navy-700">
-          Save &amp; log exercises →
-        </button>
-      </form>
+  <!-- Sticky bar (UX-61): nothing in it is swapped whole, so the rest timer keeps
+       running through a save and the status line stays the same live region. -->
+  <div class="sticky bottom-0 z-20 -mx-3 sm:mx-0 bg-paper border-t sm:border border-line-dark sm:rounded-xl shadow-lg px-4 py-3 print:hidden">
+    <div id="log-status" role="status"></div>
+    <p id="rest-over" role="status" class="text-sm font-medium text-ink"></p>
+    <div class="flex items-center gap-3">
+      <span id="log-progress" class="text-sm text-ink-muted">{% include "partials/log_progress.html" %}</span>
+      <div id="rest-timer" class="hidden flex items-center gap-2 min-w-0">
+        <span id="rest-left" role="timer" aria-live="off" class="text-xl font-bold tabular-nums"></span>
+        <span id="rest-name" class="hidden sm:inline text-xs text-ink-muted truncate"></span>
+        <button type="button" id="rest-more" class="btn-secondary btn-sm" aria-label="Add 30 seconds of rest">+30 s</button>
+        <button type="button" id="rest-stop" class="btn-secondary btn-sm" aria-label="Stop the rest timer">Stop</button>
+      </div>
+      <a href="#finish-session" class="btn-primary ml-auto shrink-0">Finish session</a>
     </div>
   </div>
-{% endif %}
+</div>
 
 {% endblock %}
 
 {% block extra_js %}
 <script>
-  document.addEventListener('DOMContentLoaded', () => {
-    const dateInput = document.querySelector('input[name="log_date"]');
-    if (dateInput && !dateInput.value) {
-      dateInput.value = new Date().toISOString().split('T')[0];
+(function () {
+  // UX-27: a [data-rest] button starts the countdown. It counts to a clock time,
+  // so a locked phone or a background tab doesn't stretch the rest.
+  const box = document.getElementById('rest-timer');
+  const left = document.getElementById('rest-left');
+  const over = document.getElementById('rest-over');
+  let end = 0;
+  let tick = null;
+
+  function stop() {
+    clearInterval(tick);
+    tick = null;
+    box.classList.add('hidden');
+  }
+  function draw() {
+    const s = Math.max(0, Math.ceil((end - Date.now()) / 1000));
+    left.textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    if (s === 0) {
+      stop();
+      over.textContent = 'Rest over — next set.';
+      if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
     }
+  }
+  document.addEventListener('click', function (evt) {
+    const button = evt.target.closest('[data-rest]');
+    if (!button) return;
+    end = Date.now() + Number(button.dataset.rest) * 1000;
+    document.getElementById('rest-name').textContent = button.dataset.restName;
+    over.textContent = '';
+    box.classList.remove('hidden');
+    clearInterval(tick);
+    tick = setInterval(draw, 250);
+    draw();
   });
+  document.getElementById('rest-more').addEventListener('click', function () {
+    end += 30000;
+    draw();
+  });
+  document.getElementById('rest-stop').addEventListener('click', stop);
+})();
 </script>
 {% endblock %}

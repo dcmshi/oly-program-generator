@@ -59,10 +59,9 @@ def _ctx(table):
 
 def test_plan_sizes_weeks_by_the_chosen_table():
     from plan import plan
-    from tests.test_plan import _FakeSettings
     with patch("plan.fetch_all", return_value=[]):
-        pril = plan(_ctx("prilepin"), None, _FakeSettings())
-        med = plan(_ctx("medvedev"), None, _FakeSettings())
+        pril = plan(_ctx("prilepin"), None)
+        med = plan(_ctx("medvedev"), None)
     assert all(wt.volume_table == "prilepin" for wt in pril.weekly_targets)
     assert all(wt.volume_table == "medvedev" for wt in med.weekly_targets)
     full = [wt for wt in med.weekly_targets if not wt.is_deload][0]

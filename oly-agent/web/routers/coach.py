@@ -15,7 +15,7 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from web.auth import (
     ACTING_ID_KEY,
     ACTING_NAME_KEY,
@@ -75,6 +75,18 @@ async def coach_page(request: Request, conn=Depends(get_db), account_id: int = D
         "msg": _MESSAGES.get(request.query_params.get("msg") or ""),
         "error": _ERRORS.get(request.query_params.get("error") or ""),
     })
+
+
+@router.get("/switcher", response_class=HTMLResponse)
+async def switcher(request: Request, conn=Depends(get_db), account_id: int = Depends(get_account_id)):
+    """UX-35: the coaching banner's athlete select, loaded after the page; 204
+    (nothing swapped) when there is nobody else to switch to."""
+    from web.app import templates
+    athletes = await q.list_coached_athletes(conn, account_id)
+    if len(athletes) < 2:
+        return Response(status_code=204)
+    return templates.TemplateResponse(request, "partials/coach_switcher.html", {
+        "request": request, "athletes": athletes, "acting_id": request.session.get(ACTING_ID_KEY)})
 
 
 @router.post("/athletes", response_class=HTMLResponse)

@@ -25,6 +25,7 @@ from datetime import date
 from models import AthleteContext
 
 from shared.constants import COACH_NOTE_MAX_CHARS, COACH_SESSIONS_PER_WEEK_RANGE, INTENSITY_CAP_RANGE
+from shared.timeutil import today_in_tz
 
 # Phases a coach may force. The others in the training_phase enum (transmutation,
 # competition, deload, transition) have no phase profile to build weeks from.
@@ -135,7 +136,8 @@ def apply_constraints(ctx: AthleteContext, c: CoachConstraints | None,
         prefs["avoid"] = list(c.avoid_exercises)
         athlete["exercise_preferences"] = prefs
     if c.competition_date is not None:
-        today = today or date.today()
+        # the athlete's calendar day, as ASSESS counts the weeks to a meet (UTIL-13)
+        today = today or today_in_tz(ctx.athlete.get("timezone"))
         days = (c.competition_date - today).days
         if days < 0:
             raise CoachConstraintError("The meet date is in the past.")

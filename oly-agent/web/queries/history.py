@@ -2,6 +2,30 @@
 """DB queries for exercise history view."""
 
 
+async def list_logged_exercises(conn, athlete_id: int) -> list[dict]:
+    """Every exercise the athlete has logged, the most recent first, with how
+    often, when last and the heaviest load (UX-23: the history index)."""
+    from web.async_db import async_fetch_all
+
+    from shared.constants import MAX_HISTORY_ROWS
+
+    # grouped the way get_exercise_history matches a name: ignoring case
+    return await async_fetch_all(
+        conn,
+        f"""
+        SELECT MIN(tle.exercise_name) AS exercise_name, COUNT(*) AS entries,
+               MAX(tl.log_date) AS last_date, MAX(tle.weight_kg) AS best_kg
+        FROM training_log_exercises tle
+        JOIN training_logs tl ON tl.id = tle.log_id
+        WHERE tl.athlete_id = $1 AND tle.exercise_name IS NOT NULL
+        GROUP BY LOWER(tle.exercise_name)
+        ORDER BY last_date DESC, exercise_name
+        LIMIT {MAX_HISTORY_ROWS}
+        """,
+        athlete_id,
+    )
+
+
 async def get_exercise_history(conn, athlete_id: int, exercise_name: str) -> list[dict]:
     """Logged entries for a given exercise, most recent first (capped at MAX_HISTORY_ROWS)."""
     from web.async_db import async_fetch_all

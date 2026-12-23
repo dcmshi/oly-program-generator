@@ -10,9 +10,11 @@ import logging
 
 from coach import coach_prompt_section
 from complexes import prescription_label
-from generate import _setting_str, deadline_call_kwargs
+from exercise_rows import intensity_pct
+from generate import deadline_call_kwargs
 from models import AthleteContext, ProgramPlan
 from program_audit import audit_summary
+from rationale_markers import RATIONALE_FAILED
 
 from shared.config import Settings
 from shared.constants import (
@@ -23,12 +25,10 @@ from shared.constants import (
 from shared.exercise_mapping import is_warmup_set
 from shared.llm import (
     LLMRunStop,
-    billed_cost,
     create_message_with_retries,
-    estimate_cost,
     message_text,
+    response_cost,
     sampling_kwargs,
-    served_tier,
     thinking_kwargs,
 )
 
@@ -40,7 +40,7 @@ def explain(
     plan: ProgramPlan,
     program_sessions: list[dict],
     llm_client,
-    settings,
+    settings: Settings,
     audit: dict | None = None,
     deadline: float | None = None,
 ) -> tuple[str, int, int, float]:
@@ -68,11 +68,7 @@ def explain(
     request_kwargs = {
         # Sonnet 5 / Opus 5 reject `temperature`; 4.x ignore an omitted `thinking`
         **sampling_kwargs(settings.explanation_model, settings.explanation_temperature),
-        **thinking_kwargs(
-            settings.explanation_model,
-            _setting_str(settings, "explanation_thinking"),
-            _setting_str(settings, "explanation_effort"),
-        ),
+        **thinking_kwargs(settings.explanation_model, settings.explanation_thinking, settings.explanation_effort),
     }
 
     # Every response is paid for, including a truncated one that is re-sent with
@@ -84,13 +80,10 @@ def explain(
         usage = response.usage
         spent["in"] += usage.input_tokens
         spent["out"] += usage.output_tokens
-        spent["cost"] += estimate_cost(
-            usage.input_tokens, usage.output_tokens, settings.explanation_model,
-            billed_usd=billed_cost(usage), service_tier=served_tier(usage),
-        )
+        spent["cost"] += response_cost(response, settings.explanation_model)[0]
 
     try:
-        max_tokens = _explanation_max_tokens(settings)
+        max_tokens = settings.explanation_max_tokens
         while True:
             call_kwargs = deadline_call_kwargs(deadline)
             if call_kwargs is None:
@@ -126,24 +119,13 @@ def explain(
         return rationale, spent["in"], spent["out"], spent["cost"]
     except (Exception, LLMRunStop) as e:   # a declined standard-tier fallback keeps the program
         logger.error(f"Explain step failed after retries: {e}")
-        return f"[Rationale generation failed: {e}]", spent["in"], spent["out"], spent["cost"]
-
-
-def _explanation_max_tokens(settings) -> int:
-    """The configured budget; a partial / mocked settings object gets the
-    config default (2,048), not the 1,024 that Sonnet 5 rationales overran."""
-    default = Settings.explanation_max_tokens
-    value = getattr(settings, "explanation_max_tokens", default)
-    return value if isinstance(value, int) and not isinstance(value, bool) else default
+        return f"{RATIONALE_FAILED}: {e}]", spent["in"], spent["out"], spent["cost"]
 
 
 def _intensity_label(ex: dict) -> str:
-    pct = ex.get("intensity_pct")
+    pct = intensity_pct(ex)
     if pct is not None:
-        try:
-            return f" @{float(pct):g}%"
-        except (TypeError, ValueError):
-            pass
+        return f" @{pct:g}%"
     rpe = ex.get("rpe_target")
     return f" RPE {rpe}" if rpe is not None else ""
 
@@ -218,8 +200,7 @@ def _audit_block(audit: dict | None) -> str:
 def _coach_block(athlete_context: AthleteContext) -> str:
     """COACH-1: the coach's brief, so the rationale says which choices were the
     coach's; "" on a normal run (the prompt is then unchanged)."""
-    section = coach_prompt_section(getattr(athlete_context, "coach_note", None),
-                                   getattr(athlete_context, "coach_constraints", None))
+    section = coach_prompt_section(athlete_context.coach_note, athlete_context.coach_constraints)
     if not section:
         return ""
     brief = section.replace("## Coach Instructions", "## Coach's Brief", 1)

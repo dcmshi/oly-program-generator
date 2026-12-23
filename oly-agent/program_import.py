@@ -61,8 +61,17 @@ def parse(kind: str, text: str):
                    else mdi.parse_program_md(text))
     except (ValueError, csv.Error) as e:
         raise ImportRefused(f"Couldn't read the file: {e}") from e
-    _check_storable(program, csvi.session_label if kind == "csv" else mdi.md_session_label)
+    check_storable(kind, program)
     return program
+
+
+def exit_unless_storable(kind: str, program) -> None:
+    """The CLIs' check, before they touch the database: the reason and exit
+    code 1 instead of a constraint error's traceback (BUG-43)."""
+    try:
+        check_storable(kind, program)
+    except ImportRefused as e:
+        raise SystemExit(str(e)) from e
 
 
 def _refuse_nul(what: str, value: str) -> None:
@@ -70,10 +79,11 @@ def _refuse_nul(what: str, value: str) -> None:
         raise ImportRefused(f"{what} contains a NUL character — export it again as plain text.")
 
 
-def _check_storable(program, label_fn) -> None:
+def check_storable(kind: str, program) -> None:
     """Refuse what a DB constraint would reject at the INSERT, so a clean
     preview means the import works: a 17-week sheet used to preview fine and
     then fail with a 500 (BUG-43)."""
+    label_fn = csvi.session_label if kind == "csv" else mdi.md_session_label
     weeks = len(program.weeks)
     if weeks > STORABLE_PROGRAM_WEEKS_MAX:
         raise ImportRefused(f"The file has {weeks} weeks; a program holds at most {STORABLE_PROGRAM_WEEKS_MAX}. "

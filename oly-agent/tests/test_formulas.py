@@ -72,11 +72,11 @@ def test_plan_weekly_budget_scales_with_frequency():
     from unittest.mock import patch
 
     from plan import plan
-    from tests.test_plan import _ctx, _FakeSettings
+    from tests.test_plan import _ctx
 
     with patch("plan.fetch_all", return_value=[]):
-        four = plan(_ctx(previous_program={"phase": "x"}, sessions_per_week=4), None, _FakeSettings())
-        three = plan(_ctx(previous_program={"phase": "x"}, sessions_per_week=3), None, _FakeSettings())
+        four = plan(_ctx(previous_program={"phase": "x"}, sessions_per_week=4), None)
+        three = plan(_ctx(previous_program={"phase": "x"}, sessions_per_week=3), None)
     w4 = next(w for w in four.weekly_targets if not w.is_deload)
     w3 = next(w for w in three.weekly_targets if not w.is_deload)
     assert 50 <= w4.total_competition_lift_reps <= 100, w4

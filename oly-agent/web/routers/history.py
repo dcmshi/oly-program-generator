@@ -4,10 +4,10 @@
 import logging
 
 from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse
 from web.auth import get_current_athlete_id
 from web.deps import get_db
-from web.queries.history import compute_history_summary, get_exercise_history
+from web.queries.history import compute_history_summary, get_exercise_history, list_logged_exercises
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/history")
@@ -39,10 +39,11 @@ async def exercise_history(
     conn=Depends(get_db),
     athlete_id: int = Depends(get_current_athlete_id),
 ):
-    if not exercise:
-        return RedirectResponse("/", status_code=302)
-
     from web.app import templates
+
+    if not exercise:     # UX-23: the nav's History opens the list of logged exercises
+        return templates.TemplateResponse(request, "history_index.html", {
+            "request": request, "exercises": await list_logged_exercises(conn, athlete_id)})
 
     rows = await get_exercise_history(conn, athlete_id, exercise)
     summary = compute_history_summary(rows)

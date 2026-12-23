@@ -14,28 +14,27 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from complexes import annotate_complexes
 from dosing import dose_session
-from models import (
-    GenerationResult,
-)
+from models import GenerationResult, ValidationResult
 from session_prompt import prompt_content_blocks
 from validate import storable_errors, validate_session
 
+from shared.config import Settings
 from shared.constants import (
     LLM_MAX_TOKENS_CEILING,
     LLM_REQUEST_TIMEOUT_S,
 )
 from shared.llm import (
-    billed_cost,
+    LLMErrorResponse,
+    LLMRefusal,
     create_message_with_retries,
-    estimate_cost,
     json_schema_kwargs,
     message_text,
+    response_cost,
     sampling_kwargs,
-    served_tier,
     thinking_kwargs,
     usage_tokens,
 )
@@ -107,25 +106,25 @@ def _coerce_numeric_fields(exercises: list[dict]) -> list[dict]:
     silently truncated past the Prilepin reps/set check (audit2-L1).
     """
     for ex in exercises:
-        for field in _INT_FIELDS:
-            if field in ex and ex[field] is not None:
-                if isinstance(ex[field], bool):
-                    ex[field] = None
+        for key in _INT_FIELDS:
+            if key in ex and ex[key] is not None:
+                if isinstance(ex[key], bool):
+                    ex[key] = None
                     continue
                 try:
-                    as_float = float(ex[field])
-                    ex[field] = int(as_float) if as_float.is_integer() else None
+                    as_float = float(ex[key])
+                    ex[key] = int(as_float) if as_float.is_integer() else None
                 except (TypeError, ValueError):
-                    ex[field] = None
-        for field in _FLOAT_FIELDS:
-            if field in ex and ex[field] is not None:
-                if isinstance(ex[field], bool):
-                    ex[field] = None
+                    ex[key] = None
+        for key in _FLOAT_FIELDS:
+            if key in ex and ex[key] is not None:
+                if isinstance(ex[key], bool):
+                    ex[key] = None
                     continue
                 try:
-                    ex[field] = float(ex[field])
+                    ex[key] = float(ex[key])
                 except (TypeError, ValueError):
-                    ex[field] = None
+                    ex[key] = None
         # source_principle_ids is an INT[]; a non-int element ("P-3") or a bare
         # scalar passed parse+validate and then IntegrityError'd the save after
         # all LLM spend (audit5-M4). Keep int-castable elements, drop the rest.
@@ -247,27 +246,131 @@ def _repair_suffix(exercises: list[dict], problem: str, errors: list[str], instr
 @dataclass
 class _AttemptUsage:
     """What one attempt used, for its generation_log row and the session's
-    cost. Built fresh per attempt, so a failed call's row never carries the
-    previous attempt's tokens, bill or service tier (BUG-36)."""
+    cost — one number for both (BUG-75). Built fresh per attempt, so a failed
+    call's row never carries the previous attempt's tokens or cost (BUG-36)."""
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read: int = 0
     cache_creation: int = 0
-    billed: float | None = None
-    tier: str | None = None
-    dosing: list | None = None
+    cost_usd: float = 0.0              # `response_cost`: the bill, else the estimate at the served tier
 
-    def cost(self, model: str) -> float:
-        """The same inputs `_log_generation` prices the row with (BUG-75)."""
-        return estimate_cost(self.input_tokens, self.output_tokens, model, cache_read_tokens=self.cache_read,
-                             cache_creation_tokens=self.cache_creation, billed_usd=self.billed,
-                             service_tier=self.tier)
+    @classmethod
+    def of(cls, response, model: str) -> "_AttemptUsage":
+        tokens = usage_tokens(response.usage)
+        return cls(tokens["input"], tokens["output"], tokens["cache_read"], tokens["cache_creation"],
+                   cost_usd=response_cost(response, model)[0])
+
+
+@dataclass
+class _SessionUsage:
+    """Usage summed over ALL of a session's attempts: each retry is a full paid
+    call, and the totals feed the orchestrator's per-program cost guard, which
+    undercounted by up to max_attempts× when only the last one was returned (A-M2)."""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read: int = 0
+    cache_creation: int = 0
+    cost_usd: float = 0.0
+
+    def add(self, used: _AttemptUsage) -> None:
+        self.input_tokens += used.input_tokens
+        self.output_tokens += used.output_tokens
+        self.cache_read += used.cache_read
+        self.cache_creation += used.cache_creation
+        self.cost_usd += used.cost_usd
+
+    def result(self, status: str, exercises: list[dict] | None, raw_response: str, attempt: int,
+               error_message: str | None = None) -> GenerationResult:
+        return GenerationResult(
+            exercises=exercises, raw_response=raw_response, input_tokens=self.input_tokens,
+            output_tokens=self.output_tokens, status=status, error_message=error_message, attempt_number=attempt,
+            cache_read_tokens=self.cache_read, cache_creation_tokens=self.cache_creation, cost_usd=self.cost_usd)
+
+
+@dataclass
+class _Reply:
+    """One call's outcome: the reply's text, or the error that ended the call.
+    `used` is set on both, because a refused reply is still paid (BUG-8)."""
+    used: _AttemptUsage
+    text: str = ""
+    truncated: bool = False            # the output budget ran out (stop_reason=max_tokens)
+    error: Exception | None = None
+
+
+def _call_llm(client, *, spend_role: str = "generate", **request) -> _Reply:
+    """Send one attempt. Failures of the call — API errors, timeouts and the
+    deadline, an error or unreadable body, a refusal — come back as
+    `_Reply.error` for the retry loop. Anything else is a bug in our code: it
+    propagates, instead of being re-sent and slept on until retries run out."""
+    from anthropic import APIError
+
+    used = _AttemptUsage()
+    try:
+        response = create_message_with_retries(client, spend_role=spend_role, **request)
+        # Usage before text (BUG-8): message_text raises LLMRefusal on a
+        # refused / empty reply, and that attempt is still paid.
+        used = _AttemptUsage.of(response, request["model"])
+        return _Reply(used, message_text(response),        # text blocks only — v5 may lead with thinking
+                      truncated=getattr(response, "stop_reason", None) == "max_tokens")
+    except (APIError, TimeoutError, LLMErrorResponse, LLMRefusal,
+            json.JSONDecodeError) as e:                    # the SDK lets a cut-off 200 body through as this
+        return _Reply(used, error=e)
+
+
+@dataclass
+class _Verdict:
+    """What checking one reply found; `status` is its generation_log status."""
+    status: str
+    exercises: list[dict] | None = None
+    errors: list[str] = field(default_factory=list)
+    error_message: str | None = None                       # the parse error
+    validation: ValidationResult | None = None             # None: Step 5 didn't run
+    dosing_edits: list[str] | None = None                  # None: dosing didn't run
+    retry_suffix: str = ""                                 # appended to the prompt for the next attempt
+
+
+def _check_reply(
+    raw: str,
+    *,
+    exercise_names: list[str],
+    complexes: list[dict] | None,
+    week_target: dict,
+    session_rep_target: int | None,
+    **validation_inputs,
+) -> _Verdict:
+    """Parse a reply, check its exercise names, dose it (dosing.dose_session)
+    and run Step 5. `validation_inputs` go to validate_session."""
+    try:
+        exercises = parse_llm_response(raw)
+    except ValueError as e:
+        return _Verdict("parse_error", errors=["parse failure"], error_message=str(e), retry_suffix=(
+            "\n\nIMPORTANT: Your previous response was not valid JSON. "
+            "Respond with ONLY the JSON object. No markdown, no explanation."))
+
+    name_errors = validate_exercise_names(exercises, exercise_names + [c["name"] for c in (complexes or [])])
+    if name_errors:
+        return _Verdict("validation_error", exercises, name_errors, retry_suffix=_repair_suffix(
+            exercises, "contained invalid exercise names", name_errors,
+            "Replace only those exercises, with names from the Available Exercises list exactly as written."))
+
+    # Complexes carry their definition from here on (PLAN-3a): reps = the
+    # complex total, complex_id, scheme note — the validator judges them
+    # by their competition-lift components.
+    exercises = annotate_complexes(exercises, complexes)
+    exercises, dosing_edits = dose_session(exercises, week_target, session_rep_target)
+    validation = validate_session(session_exercises=exercises, week_target=week_target, **validation_inputs)
+    if validation.is_valid:
+        return _Verdict("success", exercises, validation=validation, dosing_edits=dosing_edits)
+    return _Verdict("validation_error", exercises, list(validation.errors), validation=validation,
+                    dosing_edits=dosing_edits, retry_suffix=_repair_suffix(
+                        exercises, "failed validation", validation.errors,
+                        "Keep every exercise that is not named in an error; change only what the errors require."))
 
 
 def generate_session_with_retries(
     prompt: str,
     llm_client,
-    settings,
+    settings: Settings,
     available_exercise_names: list[str],
     week_target: dict,
     athlete: dict,
@@ -311,32 +414,21 @@ def generate_session_with_retries(
     tokens, and carries validate_session's warnings in parsed_response
     (``_log_generation``).
     """
-    used = _AttemptUsage()                       # the current attempt's usage
-
-    def _attempt(status, raw, exercises=None, **kwargs):
-        """This attempt's generation_log row: the session, attempt number, model,
-        usage and current prompt are filled in here (CLEAN-4 — they were repeated
-        in six call sites). Reads `attempt` / `current_prompt` / `used` at call time."""
+    def _attempt(used: _AttemptUsage, status, raw, exercises=None, **kwargs):
+        """This attempt's generation_log row: the session, attempt number, model
+        and current prompt are filled in here (CLEAN-4 — they were repeated in
+        six call sites). Reads `attempt` / `current_prompt` at call time."""
         _log_generation(conn, program_id, week_number, day_number, attempt, settings.generation_model,
                         current_prompt, raw, exercises, used.input_tokens, used.output_tokens, status,
                         retrieval_set=retrieval_set, cache_read_tokens=used.cache_read,
-                        cache_creation_tokens=used.cache_creation, billed_usd=used.billed,
-                        service_tier=used.tier, dosing_edits=used.dosing, **kwargs)
+                        cache_creation_tokens=used.cache_creation, cost_usd=used.cost_usd, **kwargs)
 
     max_attempts = settings.max_generation_retries + settings.max_parse_retries
     current_prompt = prompt
     last_raw = ""
-    last_validation = None
+    last_errors = ["no attempt was made"]         # why the newest attempt failed
     best: tuple[int, list[dict], list[str], int] | None = None   # (n errors, exercises, errors, attempt)
-    # Accumulate tokens across ALL attempts — each retry is a full paid LLM call,
-    # and the returned totals feed the orchestrator's per-program cost guard.
-    # Returning only the final attempt's tokens let the guard undercount by up to
-    # max_attempts× (A-M2).
-    total_input_tokens = 0
-    total_output_tokens = 0
-    total_cache_read = 0
-    total_cache_creation = 0
-    total_cost = 0.0
+    totals = _SessionUsage()
     max_tokens = settings.generation_max_tokens   # grows on truncation, see below
     # Request shape per model family: Sonnet 5 / Opus 5 reject `temperature`
     # and run adaptive thinking unless told otherwise; 4.x accept the
@@ -345,11 +437,7 @@ def generate_session_with_retries(
     # `output_config.effort` — both live under the same key.
     request_kwargs = json_schema_kwargs(SESSION_SCHEMA, {
         **sampling_kwargs(settings.generation_model, settings.generation_temperature),
-        **thinking_kwargs(
-            settings.generation_model,
-            _setting_str(settings, "generation_thinking"),
-            _setting_str(settings, "generation_effort"),
-        ),
+        **thinking_kwargs(settings.generation_model, settings.generation_thinking, settings.generation_effort),
     })
 
     deadline_hit = False
@@ -360,131 +448,75 @@ def generate_session_with_retries(
             deadline_hit = True
             break
         logger.info(f"  Generating W{week_number}D{day_number} (attempt {attempt}/{max_attempts})")
-        used = _AttemptUsage()
-
-        # ── LLM call ─────────────────────────────────────────
-        try:
-            response = create_message_with_retries(
-                llm_client,
-                spend_role="generate",
-                base_delay=settings.retry_delay_seconds,
-                model=settings.generation_model,
-                max_tokens=max_tokens,
-                messages=[{"role": "user", "content": prompt_content_blocks(current_prompt)}],
-                **request_kwargs,
-                **call_kwargs,
-            )
-            # Usage before text (BUG-8): message_text raises LLMRefusal on a
-            # refused / empty reply, and that attempt is still paid — read
-            # after it, its tokens never reached the totals or the cost guard.
-            usage = usage_tokens(response.usage)
-            used = _AttemptUsage(usage["input"], usage["output"], usage["cache_read"], usage["cache_creation"],
-                                 billed=billed_cost(response.usage), tier=served_tier(response.usage))
-            total_input_tokens += used.input_tokens
-            total_output_tokens += used.output_tokens
-            total_cache_read += used.cache_read
-            total_cache_creation += used.cache_creation
-            total_cost += used.cost(settings.generation_model)
-            last_raw = message_text(response)  # text blocks only — v5 may lead with thinking
-        except Exception as e:
-            logger.error(f"  LLM API error (attempt {attempt}): {e}")
-            _attempt("failed", str(e), error_message=str(e))
+        reply = _call_llm(
+            llm_client,
+            base_delay=settings.retry_delay_seconds,
+            model=settings.generation_model,
+            max_tokens=max_tokens,
+            messages=[{"role": "user", "content": prompt_content_blocks(current_prompt)}],
+            **request_kwargs,
+            **call_kwargs,
+        )
+        totals.add(reply.used)
+        if reply.error is not None:
+            logger.error(f"  LLM API error (attempt {attempt}): {reply.error}")
+            _attempt(reply.used, "failed", str(reply.error), error_message=str(reply.error))
+            last_errors = [f"LLM call failed: {reply.error}"]
             # The only pause (PERF-9): a reply that parsed or validated badly is
             # re-asked at once — waiting helps a failing API, not a bad answer.
             _sleep_before_retry(settings.retry_delay_seconds * attempt, deadline)
             continue
+        last_raw = reply.text
 
-        # ── Truncation ───────────────────────────────────────
         # stop_reason == max_tokens means the output budget ran out — on
         # Sonnet 5 / Opus 5 with adaptive thinking, usually before a single
         # text block was written. Re-sending the same request cannot
         # succeed; grow the budget for the next attempt instead (MODEL-1).
-        if getattr(response, "stop_reason", None) == "max_tokens":
+        if reply.truncated:
             grown = min(max_tokens * 2, LLM_MAX_TOKENS_CEILING)
             error_message = (
                 f"Response truncated at max_tokens={max_tokens} (stop_reason=max_tokens, "
-                f"{used.output_tokens} output tokens, {len(last_raw)} chars of text)"
+                f"{reply.used.output_tokens} output tokens, {len(last_raw)} chars of text)"
                 + (f" — retrying with max_tokens={grown}" if grown > max_tokens else
                    f" — already at the {LLM_MAX_TOKENS_CEILING} ceiling; set GENERATION_THINKING=disabled "
                    f"or a lower GENERATION_EFFORT for {settings.generation_model}")
             )
             logger.warning(f"  {error_message} (attempt {attempt})")
-            _attempt("parse_error", last_raw, error_message=error_message)
+            _attempt(reply.used, "parse_error", last_raw, error_message=error_message)
+            last_errors = [f"response truncated at max_tokens={max_tokens}"]
             max_tokens = grown
             continue
 
-        # ── Parse ─────────────────────────────────────────────
-        try:
-            exercises = parse_llm_response(last_raw)
-        except ValueError as e:
-            logger.warning(f"  Parse error (attempt {attempt}): {e}")
-            _attempt("parse_error", last_raw, error_message=str(e))
-            current_prompt = prompt + (
-                "\n\nIMPORTANT: Your previous response was not valid JSON. "
-                "Respond with ONLY the JSON object. No markdown, no explanation."
-            )
-            continue
-
-        # ── Validate exercise names ───────────────────────────
-        name_errors = validate_exercise_names(
-            exercises, list(available_exercise_names) + [c["name"] for c in (available_complexes or [])])
-        if name_errors:
-            logger.warning(f"  Exercise name errors (attempt {attempt}): {name_errors}")
-            _attempt("validation_error", last_raw, exercises, validation_errors=name_errors)
-            current_prompt = prompt + _repair_suffix(
-                exercises, "contained invalid exercise names", name_errors,
-                "Replace only those exercises, with names from the Available Exercises list exactly as written.")
-            continue
-
-        # Complexes carry their definition from here on (PLAN-3a): reps = the
-        # complex total, complex_id, scheme note — the validator judges them
-        # by their competition-lift components.
-        exercises = annotate_complexes(exercises, available_complexes)
-        exercises, dosing_edits = dose_session(exercises, week_target, session_rep_target)
-        used.dosing = dosing_edits
-        if dosing_edits:
-            logger.info(f"  Dosing W{week_number}D{day_number}: {dosing_edits}")
-
-        # ── Step 5 validation ─────────────────────────────────
-        last_validation = validate_session(
-            session_exercises=exercises,
+        verdict = _check_reply(
+            last_raw,
+            exercise_names=list(available_exercise_names),
+            complexes=available_complexes,
             week_target=week_target,
+            session_rep_target=session_rep_target,
             active_principles=active_principles,
             athlete=athlete,
             week_cumulative_reps=week_cumulative_reps,
             fault_exercise_names=fault_exercise_names,
             week_already_prescribed=week_already_prescribed,
         )
-        if not last_validation.is_valid:
-            logger.warning(f"  Validation errors (attempt {attempt}): {last_validation.errors}")
-            _attempt("validation_error", last_raw, exercises,
-                     validation_errors=last_validation.errors, validation_warnings=last_validation.warnings)
-            if not storable_errors(exercises, athlete):
-                n = len(last_validation.errors)
-                if best is None or n < best[0]:
-                    best = (n, exercises, list(last_validation.errors), attempt)
-            current_prompt = prompt + _repair_suffix(
-                exercises, "failed validation", last_validation.errors,
-                "Keep every exercise that is not named in an error; change only what the errors require.")
-            continue
+        if verdict.dosing_edits:
+            logger.info(f"  Dosing W{week_number}D{day_number}: {verdict.dosing_edits}")
+        warnings = verdict.validation.warnings if verdict.validation else None
+        _attempt(reply.used, verdict.status, last_raw, verdict.exercises,
+                 validation_errors=verdict.errors if verdict.status == "validation_error" else None,
+                 validation_warnings=warnings, dosing_edits=verdict.dosing_edits, error_message=verdict.error_message)
+        if verdict.status == "success":
+            if warnings:
+                logger.info(f"  Validation warnings (non-blocking): {warnings}")
+            return totals.result("success", verdict.exercises, last_raw, attempt)
 
-        # ── Success ───────────────────────────────────────────
-        if last_validation.warnings:
-            logger.info(f"  Validation warnings (non-blocking): {last_validation.warnings}")
-
-        _attempt("success", last_raw, exercises, validation_warnings=last_validation.warnings)
-        return GenerationResult(
-            exercises=exercises,
-            raw_response=last_raw,
-            input_tokens=total_input_tokens,
-            output_tokens=total_output_tokens,
-            status="success",
-            error_message=None,
-            attempt_number=attempt,
-            cache_read_tokens=total_cache_read,
-            cache_creation_tokens=total_cache_creation,
-            cost_usd=total_cost,
-        )
+        logger.warning(f"  {verdict.status} (attempt {attempt}): {verdict.error_message or verdict.errors}")
+        last_errors = verdict.errors
+        if verdict.validation and verdict.exercises and not storable_errors(verdict.exercises, athlete):
+            n = len(verdict.errors)
+            if best is None or n < best[0]:
+                best = (n, verdict.exercises, verdict.errors, attempt)
+        current_prompt = prompt + verdict.retry_suffix
 
     # All retries exhausted: keep the best storable candidate, flagged, rather
     # than an empty session the athlete can't train from
@@ -493,35 +525,14 @@ def generate_session_with_retries(
         logger.error(f"  W{week_number}D{day_number}: retries exhausted — saving attempt {attempt} "
                      f"with {n} unresolved validation error(s): {errors}")
         _mark_kept_attempt(conn, program_id, week_number, day_number, attempt)
-        return GenerationResult(
-            exercises=exercises,
-            raw_response=last_raw,
-            input_tokens=total_input_tokens,
-            output_tokens=total_output_tokens,
-            status="flagged",
-            error_message=f"Saved with unresolved validation errors: {errors}",
-            attempt_number=max_attempts,
-            cache_read_tokens=total_cache_read,
-            cache_creation_tokens=total_cache_creation,
-            cost_usd=total_cost,
-        )
-    last_errors = last_validation.errors if last_validation else ["parse failure"]
+        return totals.result("flagged", exercises, last_raw, max_attempts,
+                             f"Saved with unresolved validation errors: {errors}")
     logger.error(
         f"  Failed W{week_number}D{day_number} after {max_attempts} attempts: {last_errors}"
     )
-    return GenerationResult(
-        exercises=None,
-        raw_response=last_raw,
-        input_tokens=total_input_tokens,
-        output_tokens=total_output_tokens,
-        status="failed",
-        error_message=(f"Job deadline reached. Last errors: {last_errors}" if deadline_hit
-                       else f"Exhausted retries. Last errors: {last_errors}"),
-        attempt_number=max_attempts,
-        cache_read_tokens=total_cache_read,
-        cache_creation_tokens=total_cache_creation,
-        cost_usd=total_cost,
-    )
+    return totals.result("failed", None, last_raw, max_attempts,
+                         f"{'Job deadline reached' if deadline_hit else 'Exhausted retries'}. "
+                         f"Last errors: {last_errors}")
 
 
 def deadline_call_kwargs(deadline: float | None) -> dict | None:
@@ -567,9 +578,11 @@ def _mark_kept_attempt(conn, program_id, week_number, day_number, attempt) -> No
     final-attempt reader (``program_audit.final_attempts_sql``) prefers it and
     reports the session as flagged. The newest row with that attempt number is
     the one: a session regenerated on resume logs attempts 1..N again. A
-    failure here is logged and ignored — it only costs the marker."""
+    failure here is logged and ignored — it only costs the marker: the
+    savepoint keeps whatever the caller has uncommitted on `conn` (REFAC-40)."""
     try:
         with conn.cursor() as cursor:
+            cursor.execute("SAVEPOINT kept_marker")            # released by the commit
             cursor.execute(
                 """
                 UPDATE generation_log
@@ -584,15 +597,13 @@ def _mark_kept_attempt(conn, program_id, week_number, day_number, attempt) -> No
     except Exception as e:                               # noqa: BLE001 — the marker is best-effort
         logger.warning(f"  Could not mark W{week_number}D{day_number} attempt {attempt} as kept: {e}")
         try:
-            conn.rollback()
+            with conn.cursor() as cursor:
+                cursor.execute("ROLLBACK TO SAVEPOINT kept_marker")
         except Exception:                                # noqa: BLE001
-            pass
-
-
-def _setting_str(settings, name: str) -> str:
-    """A str-valued optional setting, tolerant of partial/mocked settings objects."""
-    value = getattr(settings, name, "")
-    return value if isinstance(value, str) else ""
+            try:                                         # no savepoint: the transaction was already aborted
+                conn.rollback()
+            except Exception:                            # noqa: BLE001
+                pass
 
 
 def _log_generation(
@@ -600,26 +611,27 @@ def _log_generation(
     attempt, model, prompt, raw_response, parsed,
     input_tokens, output_tokens, status,
     validation_errors=None, error_message=None, retrieval_set=None,
-    cache_read_tokens=0, cache_creation_tokens=0, validation_warnings=None, billed_usd=None,
-    service_tier=None, dosing_edits=None,
+    cache_read_tokens=0, cache_creation_tokens=0, validation_warnings=None, cost_usd=0.0,
+    dosing_edits=None,
 ):
     """Insert a row into generation_log (incl. the labelled retrieval set — RAG-M5).
 
-    estimated_cost_usd includes the attempt's prompt-cache reads / writes
-    (billed at 0.1x / 1.25x input) — input_tokens is only the uncached part.
-    parsed_response is ``{"exercises": [...], "_validation_warnings": [...], "_dosing_edits": [...]}``:
-    the table has no warnings column, and folding warnings into
-    validation_errors would inflate every error count (eval/model_baseline);
-    ``_validation_warnings`` is null when Step 5 didn't run on the attempt.
+    estimated_cost_usd is `cost_usd`, the attempt's `response_cost`: it includes
+    the prompt-cache reads / writes — input_tokens is only the uncached part.
+    parsed_response is ``{"exercises": [...], "_validation_warnings": [...], "_dosing_edits": [...],
+    "_cache_read_tokens": n, "_cache_creation_tokens": n}``: the table has no
+    warnings column, and folding warnings into validation_errors would inflate
+    every error count (eval/model_baseline); ``_validation_warnings`` is null
+    when Step 5 didn't run on the attempt. The cache counts (PERF-5) are on
+    every paid attempt, so the prompt-cache hit rate can be read back; a paid
+    reply that didn't parse has only them. NULL: the call failed unpaid.
     """
-    cost = estimate_cost(input_tokens, output_tokens, model, cache_read_tokens=cache_read_tokens,
-                         cache_creation_tokens=cache_creation_tokens, billed_usd=billed_usd,
-                         service_tier=service_tier)
-    parsed_response = (
-        json.dumps({"exercises": parsed, "_validation_warnings": validation_warnings,
-                    "_dosing_edits": dosing_edits}, default=str)
-        if parsed else None
-    )
+    record: dict = {}
+    if parsed is not None:             # an empty list too: its warnings and edits are kept (REFAC-31)
+        record |= {"exercises": parsed, "_validation_warnings": validation_warnings, "_dosing_edits": dosing_edits}
+    if parsed is not None or input_tokens or output_tokens or cache_read_tokens or cache_creation_tokens:
+        record |= {"_cache_read_tokens": cache_read_tokens, "_cache_creation_tokens": cache_creation_tokens}
+    parsed_response = json.dumps(record, default=str) if record else None
     with conn.cursor() as cursor:
         cursor.execute(
             """
@@ -634,7 +646,7 @@ def _log_generation(
                 program_id, week_number, day_number, attempt,
                 model, prompt, raw_response,
                 parsed_response,
-                input_tokens, output_tokens, cost, status,
+                input_tokens, output_tokens, cost_usd, status,
                 validation_errors, error_message,
                 json.dumps(retrieval_set, default=str) if retrieval_set is not None else None,
             ),

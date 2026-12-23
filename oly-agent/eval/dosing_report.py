@@ -29,10 +29,10 @@ import re
 import statistics
 import sys
 
-from complexes import comp_reps_per_set
-from dosing import _counts_for_volume
 from eval.model_baseline import summarize_log_rows
 from program_audit import load_final_attempts
+from volume import counts_for_volume
+from volume import total_comp_reps as comp_reps
 
 from shared.config import Settings
 from shared.constants import DOSING_VOLUME_TOLERANCE
@@ -50,11 +50,6 @@ EDIT_KINDS = (
     ("strength band", re.compile(r"(squat|pull) (band|reps)")),
     ("sets", re.compile(r"sets \(session target")),
 )
-
-
-def comp_reps(exercises: list[dict]) -> int:
-    return sum(int(ex.get("sets") or 1) * comp_reps_per_set(ex)
-               for ex in exercises if _counts_for_volume(ex))
 
 
 def edit_kinds(edits: list[str]) -> dict[str, int]:
@@ -125,7 +120,7 @@ def program_report(conn, program_id: int) -> dict:
             raw_ok += abs(raw - target) <= tol
             dosed_ok += abs(done - target) <= tol
         if is_deload:
-            comp_sets = [int(e.get("sets") or 1) for e in dosed if _counts_for_volume(e)]
+            comp_sets = [int(e.get("sets") or 1) for e in dosed if counts_for_volume(e)]
             deload_max_sets.append(max(comp_sets, default=0))
 
     acc = fetch_all(conn, """

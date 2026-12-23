@@ -7,16 +7,14 @@
   <h1 class="text-2xl font-bold">Programs</h1>
   <div class="flex items-center gap-3">
     {# FEAT-5 #}
-    <a href="/import" class="text-sm text-ink-sec hover:underline">Import a program</a>
-    <a href="/generate" class="bg-navy text-white px-4 py-2 rounded-lg text-sm hover:bg-navy-700">
-      + Generate new
-    </a>
+    <a href="/import" class="link text-sm">Import a program</a>
+    <a href="/generate" class="btn-primary">+ Generate new</a>
   </div>
 </div>
 
 {% if not programs %}
-  <p class="text-ink-muted">No programs yet. <a href="/generate" class="text-blue-600 hover:underline">Generate one</a>,
-    or <a href="/import" class="text-blue-600 hover:underline">import one a coach wrote</a>.</p>
+  <p class="text-ink-muted">No programs yet. <a href="/generate" class="link">Generate one</a>,
+    or <a href="/import" class="link">import one a coach wrote</a>.</p>
 {% else %}
   {% if programs | length > 1 %}
   {# SHARE-1: several programs side by side in one downloadable page #}
@@ -32,7 +30,7 @@
         </label>
         {% endfor %}
       </div>
-      <button type="submit" class="bg-navy text-white px-4 py-2 rounded-lg text-sm hover:bg-navy-700">Download shareable page</button>
+      <button type="submit" class="btn-primary">Download shareable page</button>
     </form>
   </details>
   {% endif %}
@@ -69,10 +67,14 @@
               </span>
               {% endif %}
               {% set dev = o.avg_rpe_deviation %}
+              {% if dev is none %}
+              <span class="text-ink-faint">RPE not logged</span>
+              {% else %}
               <span class="{{ 'text-amber-700' if dev | abs > 1.0 else 'text-ink-faint' }}">
                 {# avg actual RPE minus target — 0.0 means on target, not an RPE of zero (QA-1) #}
                 <span title="Average RPE vs target">RPE vs target {{ '+' if dev > 0 else '' }}{{ '%.1f' | format(dev) }}</span>
               </span>
+              {% endif %}
               {% if o.maxes_delta %}
               {% set ns = namespace(gains=0) %}
               {% for v in o.maxes_delta.values() %}{% if v > 0 %}{% set ns.gains = ns.gains + 1 %}{% endif %}{% endfor %}

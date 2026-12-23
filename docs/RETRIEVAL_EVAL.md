@@ -4,6 +4,10 @@
 
 **Current files (2026-12-10):** `eval/golden.json` (judge v2, focused excerpt, 72 queries) and `eval/baseline.json` (frozen 2026-12-10, RAGX-7/8); the judge choice rests on `eval/judge_holdout.json` / `judge_holdout_check.json`. Every older artifact named below (the September per-judge `golden_<model>.json`, `judge_adjudication*.json`, `judge_v2_check.json`, the v1-era golden and baseline, and the September–October `model_baseline_*.json` runs) moved to `eval/archive/` in EVAL-5.
 
+**Adjudicator.** `judge_adjudicate` and `judge_holdout build` use `ADJUDICATOR_MODEL` (default Claude Opus 5.5, under either provider); `--adjudicator` overrides it. The archived September adjudication was made by Opus 5, so don't mix the two. `judge_adjudicate` writes `eval/judge_adjudication_<adjudicator>.json` (`--out` overrides) and refuses, before any call, to replace another adjudicator's file or to write under `eval/archive/`, whose `judge_adjudication.json` is the truth set of `judge_v2_check` and `judge_holdout`; `--force` lifts both. A harness that got no grades for a query keeps its `.partial.jsonl` and exits 1: re-run it with `--resume`.
+
+**Offline gate.** `oly-agent/tests/test_offline_eval.py` runs in `make test`: it scores recorded rankings, so it catches a change to the metrics, the gate, the labels or the composition, not to the search. After rebuilding `golden.json`, re-record them with `tools/record_eval_fixture.py --program <id>` and read the diff of `expected`.
+
 `oly-agent/eval/` scores the live retriever under **production settings**
 (`HYBRID_SEARCH_ENABLED` (dense-only since AUD-3), chunk_type preference,
 `min_similarity`, `top_k`, `RERANK_ENABLED`) against a graded relevance set, and
@@ -424,8 +428,8 @@ Haiku 4.5. Two tools now make a judge change a measured decision rather than a s
   (relevant-or-not) agreement against the stored grades; `--write` keeps the candidate's
   grades as `eval/golden_<model>.json`.
 - `eval/judge_adjudicate.py` builds the inter-judge κ matrix over every judge on disk, sends
-  each (query, chunk) pair the judges *disagree* on to a strong adjudicator (Opus 5, blind to
-  the judges' grades), and scores every judge against that adjudication.
+  each (query, chunk) pair the judges *disagree* on to a strong adjudicator (Opus 5 in this run,
+  `ADJUDICATOR_MODEL` now; blind to the judges' grades), and scores every judge against that adjudication.
 
 Agreement with Haiku alone was misleading — the two best judges scored "worst" on it:
 

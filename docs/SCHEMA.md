@@ -1,6 +1,6 @@
 # Database Schema Documentation
 
-Postgres 16 + pgvector. **24 tables** (plus Alembic's own `alembic_version`), all created by the Alembic chain in `oly-agent/migrations/versions/` — head `0025_source_population` (0018 moves the `knowledge_chunks.embedding_model` default to `text-embedding-3-large`; 0019 dedupes `exercise_complexes`, adds `UNIQUE(name)`, `movement_family`, `complexity_level` and seeds 9 complexes; 0020 adds `macrocycles` and `generated_programs.macrocycle_id` / `macrocycle_block_index`; 0021 adds `coach_athletes`; 0022 adds `athletes.olympic_lifting_experience`; 0023 seeds 24 accessory exercises — presses, upper back, hinge, single-leg, core, carries; 0024 adds `coach_labels`; 0025 adds `sources.population` — female / youth / masters / NULL, the population a source is written for, RAGX-7).
+Postgres 16 + pgvector. **24 tables** (plus Alembic's own `alembic_version`), all created by the Alembic chain in `oly-agent/migrations/versions/` — head `0027_program_indexes` (0018 moves the `knowledge_chunks.embedding_model` default to `text-embedding-3-large`; 0019 dedupes `exercise_complexes`, adds `UNIQUE(name)`, `movement_family`, `complexity_level` and seeds 9 complexes; 0020 adds `macrocycles` and `generated_programs.macrocycle_id` / `macrocycle_block_index`; 0021 adds `coach_athletes`; 0022 adds `athletes.olympic_lifting_experience`; 0023 seeds 24 accessory exercises — presses, upper back, hinge, single-leg, core, carries; 0024 adds `coach_labels`; 0025 adds `sources.population` — female / youth / masters / NULL, the population a source is written for, RAGX-7; 0026 adds `athletes.session_version`, SEC-1; 0027 replaces the program and generation-log indexes and makes one active program per athlete a unique index, PERF-14 / PERF-21 / BUG-45).
 
 **The Alembic migrations are the source of truth.** This page summarises them; where it and a migration disagree, the migration wins (`cd oly-agent && uv run alembic history`). The pre-Alembic `schema.sql` files were deleted on 2026-11-06 (CLEAN-10); `0000_ingestion_schema` holds what the ingestion one created.
 
@@ -9,7 +9,10 @@ Postgres 16 + pgvector. **24 tables** (plus Alembic's own `alembic_version`), al
 | `0000_ingestion_schema` | 11 | Ingestion pipeline — knowledge base, exercises, Prilepin chart (+ seed data) |
 | `0001_baseline` | 9 | Programming agent — athletes, programs, sessions, logs |
 | `0012_chunk_sources` | 1 | Chunk provenance across sources |
-| the other 15 | — | Column, index, constraint and seed changes, noted per table below |
+| `0020_macrocycles` | 1 | Macrocycle block sequences (PLAN-3e) |
+| `0021_coach_athletes` | 1 | Coach ↔ athlete links (COACH-2) |
+| `0024_coach_labels` | 1 | Pairwise coach grades (FEAT-6) |
+| the other 22 | — | Column, index, constraint and seed changes, noted per table below |
 
 Connection: `postgresql://oly:oly@localhost:5432/oly_programming`
 
@@ -208,6 +211,7 @@ erDiagram
         int session_duration_minutes
         text[] technical_faults
         text[] injuries
+        int session_version
         timestamp created_at
     }
 
@@ -352,17 +356,17 @@ erDiagram
 
 | Table | Description |
 |-------|-------------|
-| `athletes` | Athlete profile. Technical faults and injuries drive exercise selection and substitutions; `olympic_lifting_experience` (0022) lifts the novice "avoid the competition lifts" principles off a beginner who has already trained them. |
+| `athletes` | Athlete profile. Technical faults and injuries drive exercise selection and substitutions; `olympic_lifting_experience` (0022) lifts the novice "avoid the competition lifts" principles off a beginner who has already trained them. `session_version` (0026) makes web sessions revocable: a login copies it into the cookie, a password change or a logout raises it, and `web.auth` refuses a cookie below the stored value. |
 | `athlete_maxes` | One `current` max per athlete per exercise (partial unique index). Historical and estimated maxes also stored. |
 | `athlete_goals` | Active goal drives phase selection in PLAN step. Stores competition date, target totals, and faults to address. |
-| `generated_programs` | Mesocycle output. Snapshots athlete state at generation time. `outcome_summary` JSONB populated after program completion via `feedback.py`. `macrocycle_id` / `macrocycle_block_index` (migration 0020) say which macrocycle block it realises. |
+| `generated_programs` | Mesocycle output. Snapshots athlete state at generation time. At most one `active` program per athlete (`uq_programs_one_active`, 0027). `outcome_summary` JSONB populated after program completion via `feedback.py`. `macrocycle_id` / `macrocycle_block_index` (migration 0020) say which macrocycle block it realises. |
 | `macrocycles` | PLAN-3e block sequence: `blocks` JSONB `[{phase, weeks, note}]`, re-flowed when a block completes; `status` active / completed / abandoned (a new plan abandons the old). Block status is derived from the programs pointing at it. |
 | `coach_athletes` | COACH-2 coach ↔ athlete links, one row per pair, `CHECK (coach_id <> athlete_id)`. `origin` = `granted` (the athlete gave a coach's username access) or `created` (the coach added an athlete with no login). A coach acts as one linked athlete at a time (session `acting_athlete_id`); the link is re-checked on every request. Deleting either account removes the row. |
 | `program_sessions` | One row per training day in the program (week × day). |
 | `session_exercises` | Individual exercise prescriptions within a session. `source_chunk_ids` and `source_principle_ids` trace which retrieved knowledge informed each exercise. |
 | `training_logs` | Athlete's actual session record. Links to `program_sessions` for adherence tracking. |
-| `training_log_exercises` | Actual sets/reps/weight logged. `make_rate`, `rpe`, and `weight_deviation_kg` drive feedback loop in `feedback.py`. |
-| `generation_log` | LLM call audit trail. Token counts, cost, retry attempts, validation errors, and `retrieval_set` (JSONB, migration 0010: the labelled knowledge chunks the prompt showed — id, type, source, similarity, score, session query, and `population` on a RAGX-8 population chunk) per attempt. `parsed_response._superseded = true` marks an attempt behind a session that was replaced (FEAT-1 regenerate, GEN-2 repair) or a rejected repair candidate; the final-attempt reader skips it, while its cost still counts. |
+| `training_log_exercises` | Actual sets/reps/weight logged. `make_rate`, `rpe`, and `weight_deviation_kg` drive feedback loop in `feedback.py`. `rpe` and `make_rate` are NULL when the athlete didn't state them ("✓ As prescribed" on the log page stores neither), and every reader skips a NULL. |
+| `generation_log` | LLM call audit trail. Token counts, cost, retry attempts, validation errors, and `retrieval_set` (JSONB, migration 0010: the labelled knowledge chunks the prompt showed — id, type, source, similarity, score, session query, and `population` on a RAGX-8 population chunk) per attempt. `parsed_response._superseded = true` marks an attempt behind a session that was replaced (FEAT-1 regenerate, GEN-2 repair) or a rejected repair candidate; the final-attempt reader skips it, while its cost still counts. Every paid attempt also carries `_cache_read_tokens` / `_cache_creation_tokens` there, for the prompt-cache hit rate (PERF-5). |
 | `coach_labels` | Migration 0024 (applied 2026-12-08). FEAT-6 pairwise grades: one row per (coach account, program pair), stored in id order (`CHECK (program_a_id < program_b_id)`), with `preferred` a / b / tie, `criteria` JSONB keyed by `coach_rubric.COACH_RUBRIC_KEYS`, a note, and `shown_a_left` (the page shuffles the sides). Exported for AGENT-0c by `eval/export_coach_labels.py`. |
 
 ---
@@ -420,7 +424,9 @@ erDiagram
 | `program_templates` | `idx_templates_tags` | GIN | Tag-based template search |
 | `athlete_maxes` | `idx_maxes_unique_current` | unique partial | One current max per athlete per exercise |
 | `athlete_goals` | `idx_goals_active` | partial | Active goal lookup |
-| `generated_programs` | `idx_programs_active` | partial | Active program lookup per athlete |
+| `generated_programs` | `uq_programs_one_active` | unique partial | One active program per athlete, and its lookup (migration 0027; replaced the non-unique `idx_programs_active`) |
+| `generated_programs` | `idx_programs_athlete_created` | btree | An athlete's programs, newest first (migration 0027) |
+| `generation_log` | `idx_generation_log_program_session` | btree | `(program_id, week_number, day_number, id DESC)`: a program's attempts, and each session's newest (migration 0027) |
 
 ---
 

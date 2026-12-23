@@ -50,9 +50,7 @@ def test_delta_sign_is_symmetric(unit):
 
 def test_units_do_not_leak_between_requests():
     """Interleaved requests from a lb viewer and a kg viewer each see their own."""
-    from fastapi.testclient import TestClient
-    from tests.test_web_routers import _make_session_cookie
-    from web.app import app
+    from tests.factories import web_client
 
     maxes = [{"exercise_name": "Snatch", "weight_kg": 100.0, "date_achieved": None, "is_estimated": False}]
     goal = {"competition_date": date(2099, 3, 6), "competition_name": None,
@@ -60,9 +58,7 @@ def test_units_do_not_leak_between_requests():
 
     def view(i: int) -> tuple[str, str]:
         unit = ("lb", "kg")[i % 2]
-        client = TestClient(app)
-        client.cookies.set("session", _make_session_cookie(
-            {"athlete_id": 1, "athlete_name": "T", "unit": unit, "bar_kg": 20}))
+        client = web_client({"athlete_id": 1, "athlete_name": "T", "unit": unit, "bar_kg": 20})
         r = client.get("/competition")
         assert r.status_code == 200
         return unit, r.text

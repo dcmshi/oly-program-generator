@@ -1,13 +1,16 @@
 # web/app.py
 """FastAPI application factory."""
 
+import hashlib
 import logging
 import sys
 import uuid
 from contextlib import asynccontextmanager
 from datetime import date
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, quote_plus
 
 # Make shared/ and oly-agent/ importable
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -18,6 +21,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from program_import import IMPORT_MAX_BYTES
+from rationale_markers import draft_notice
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
@@ -26,7 +30,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.responses import Response as StarletteResponse
 from web.async_db import close_async_pool, init_async_pool
-from web.auth import WrongAthlete
+from web.auth import SessionEnded, WrongAthlete
 from web.deps import get_settings, limiter
 from web.jobs import close_arq_pool, init_arq_pool
 from web.logging_config import configure_logging, request_id_var
@@ -66,7 +70,15 @@ async def lifespan(app: FastAPI):
     await close_arq_pool()
 
 
-app = FastAPI(title="Oly Agent", lifespan=lifespan)
+def _docs_urls(enabled: bool) -> dict[str, Any]:
+    """FastAPI's interactive docs and schema, off unless API_DOCS=true: they
+    list every route, and the CSP stops the docs' CDN scripts anyway."""
+    if enabled:
+        return {}                              # FastAPI's own paths
+    return {"docs_url": None, "redoc_url": None, "openapi_url": None}
+
+
+app = FastAPI(title="Oly Agent", lifespan=lifespan, **_docs_urls(get_settings().api_docs))
 
 # ── Compression (PERF-16) ──────────────────────────────────────
 # Added first, so it runs innermost: it sees the finished body of a page or a
@@ -285,7 +297,39 @@ class RequestIDMiddleware(BaseHTTPMiddleware):
 app.add_middleware(RequestIDMiddleware)
 
 # ── Static files ──────────────────────────────────────────────
-app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
+_STATIC_DIR = Path(__file__).parent / "static"
+
+
+@lru_cache(maxsize=256)
+def _content_hash(path: str, mtime_ns: int) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:12]
+
+
+def _static_version(path: Path) -> str:
+    return _content_hash(str(path), path.stat().st_mtime_ns)   # an edited file is hashed again
+
+
+def static_url(name: str) -> str:
+    """`/static/<name>?v=<content hash>` — the template global. The URL changes
+    with the file, so browsers may keep it for good (PERF-16)."""
+    return f"/static/{name}?v={_static_version(_STATIC_DIR / name)}"
+
+
+class VersionedStaticFiles(StaticFiles):
+    """Marks a file immutable when it is asked for by its current version. A
+    request with an outdated version (a page from before a deploy) must not
+    pin the new content to the old URL; one without a version is left alone."""
+
+    def file_response(self, full_path, stat_result, scope, status_code=200):
+        response = super().file_response(full_path, stat_result, scope, status_code)
+        asked = parse_qs(scope.get("query_string", b"").decode("latin-1")).get("v")
+        if asked:
+            current = asked[0] == _static_version(Path(full_path))
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if current else "no-cache"
+        return response
+
+
+app.mount("/static", VersionedStaticFiles(directory=_STATIC_DIR), name="static")
 
 # ── Templates ─────────────────────────────────────────────────
 templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
@@ -312,6 +356,10 @@ def _fmt_date(v) -> str:
         except ValueError:
             return v
     return f"{v.day} {v:%b %Y}"
+
+def _fmt_day(v) -> str:
+    """A session's planned day, "Mon 5 Jan 2026" (UX-25)."""
+    return f"{v:%a} {_fmt_date(v)}"
 
 def _phase_label(phase) -> str:
     """"general_prep" → "General prep" (UX-65)."""
@@ -356,8 +404,6 @@ def _parse_rationale(text: str) -> list[dict]:
         sections.append({"heading": heading, "body": "\n".join(lines).strip()})
     return sections
 
-from urllib.parse import quote_plus
-
 templates.env.filters["urlencode"]        = quote_plus
 templates.env.filters["fmt_weight"]       = fmt_weight         # UX-5: kg or lb, per viewer
 templates.env.filters["fmt_weight_delta"] = fmt_weight_delta
@@ -365,6 +411,7 @@ templates.env.filters["plates"]           = fmt_plates         # UX-5: per-side 
 templates.env.filters["fmt_rpe"]          = _fmt_rpe
 templates.env.filters["fmt_pct"]          = _fmt_pct
 templates.env.filters["fmt_date"]         = _fmt_date
+templates.env.filters["fmt_day"]          = _fmt_day
 templates.env.filters["phase_label"]      = _phase_label
 templates.env.filters["reps_list"]        = _reps_list
 templates.env.filters["status_color"]     = _status_color
@@ -383,6 +430,7 @@ from web.options import (
     STRENGTH_LIMITER_OPTIONS,
     WEIGHT_CLASSES,
 )
+from web.training_days import WEEKDAYS
 
 _OPTION_LABELS = {value: label for label, value in (*FAULT_OPTIONS, *STRENGTH_LIMITER_OPTIONS)}
 _OPTION_LABELS.update({"balanced": "Balanced (snatch = C&J)", "snatch_biased": "Snatch-biased", "cj_biased": "C&J-biased"})
@@ -394,16 +442,19 @@ def _option_label(value) -> str:
 
 
 templates.env.filters["resumable"] = is_resumable   # RESUME-1: the "Resume generation" button
-templates.env.filters["option_label"] = _option_label   # the coach brief on the program page (COACH-1)
+templates.env.filters["draft_notice"] = draft_notice   # what to warn about before Activate (REFAC-33)
+templates.env.filters["option_label"] = _option_label  # the coach brief on the program page (COACH-1)
 # jinja2 leaves Environment.globals unannotated, so its type is inferred from the
 # defaults (range, dict, lipsum, ...); widen it rather than fight that inference.
 _template_globals: dict[str, Any] = templates.env.globals
+_template_globals["static_url"]        = static_url
 _template_globals["equipment_options"] = EQUIPMENT_OPTIONS
 _template_globals["fault_options"]     = FAULT_OPTIONS
 _template_globals["limiter_options"]   = STRENGTH_LIMITER_OPTIONS
 _template_globals["goal_options"]      = GOAL_OPTIONS
 _template_globals["weight_classes"]    = WEIGHT_CLASSES
 _template_globals["bounds"]            = FIELD_BOUNDS
+_template_globals["weekday_options"]   = WEEKDAYS
 
 # ── Error pages ───────────────────────────────────────────────
 # HTMX requests get a small text fragment (a full page would be swapped into
@@ -418,6 +469,11 @@ _ERROR_MESSAGES = {
 
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+    if isinstance(exc, SessionEnded):      # SEC-1: like AuthMiddleware's answer to no session at all
+        login = "/login?error=session_expired"
+        if request.headers.get("HX-Request"):
+            return StarletteResponse("", status_code=200, headers={"HX-Redirect": login})
+        return RedirectResponse(login, status_code=303)
     # WrongAthlete can come from a plain form post, so it gets the page too (BUG-41)
     if exc.status_code in _ERROR_MESSAGES or isinstance(exc, WrongAthlete):
         if request.headers.get("HX-Request"):

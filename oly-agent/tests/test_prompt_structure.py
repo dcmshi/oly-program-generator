@@ -11,27 +11,26 @@ import re
 import pytest
 from models import BlockAnchor, SessionTemplate, WeekTarget
 from session_prompt import build_session_prompt, split_prompt_for_caching
-from tests.test_generate_utils import _chunk, _make_athlete, _make_retrieval
+from tests.test_generate_utils import _chunk, _make_athlete, _make_plan, _make_retrieval
 
 from shared.constants import PROMPT_STATIC_DYNAMIC_MARKER
 
 _BASE = {
+    "plan": _make_plan(duration_weeks=5),
     "week_target": WeekTarget(2, 1.0, 71.3, 81.7, 47, [2, 4], False),
     "session_template": SessionTemplate(1, "Snatch + Squat", "snatch", ["squat"], 0.30),
-    "week_number": 2, "duration_weeks": 5, "already_prescribed": [], "session_rep_target": 13,
-    "cumulative_comp_reps": 0, "phase": "accumulation", "active_principles": [], "context_chunks": [],
+    "already_prescribed": [], "session_rep_target": 13,
+    "cumulative_comp_reps": 0, "active_principles": [], "context_chunks": [],
 }
 # Program-level: the same for every session, so they may shape the prefix.
-_PROGRAM_ARGS = {"athlete_context", "retrieval_context", "duration_weeks", "effective_maxes", "sessions_per_week"}
+_PROGRAM_ARGS = {"athlete_context", "plan", "retrieval_context", "effective_maxes"}
 _VARIATIONS = {
     "week_target": WeekTarget(4, 0.6, 58.3, 66.7, 23, [1, 3], True),
     "session_template": SessionTemplate(3, "Clean Variations", "clean", ["pull"], 0.2, notes="light day",
                                         accessory_families=["press"]),
-    "week_number": 4,
     "already_prescribed": [{"day_number": 1, "exercise_name": "Snatch", "sets": 5, "reps": 2, "intensity_pct": 75}],
     "session_rep_target": 29,
     "cumulative_comp_reps": 17,
-    "phase": "realization",
     "active_principles": [{"id": 8, "principle_name": "A rule", "recommendation": {"rest_seconds": 180},
                            "rationale": "why", "priority": 9}],
     "context_chunks": [_chunk(5, "periodization", "A passage about training.")],
@@ -64,6 +63,18 @@ def test_static_prefix_ignores_every_session_argument(arg):
     assert other_tail != tail, f"{arg} no longer reaches the prompt: this case tests nothing"
 
 
+def test_a_built_prompt_carries_its_split_through_a_retry():
+    """REFAC-43: the prompt is its own text, and a repair suffix extends the
+    dynamic part; a stored prompt (a plain string) splits the same way."""
+    prompt = _build(**_VARIATIONS)
+    assert prompt.text == prompt == prompt.static + prompt.dynamic and type(prompt.text) is str
+    assert prompt.dynamic.startswith(PROMPT_STATIC_DYNAMIC_MARKER)
+    assert split_prompt_for_caching(str(prompt.text)) == (prompt.static, prompt.dynamic)
+    retry = prompt + "\n\nFix these issues"
+    assert split_prompt_for_caching(retry) == (prompt.static, prompt.dynamic + "\n\nFix these issues")
+    assert retry == prompt.text + "\n\nFix these issues"
+
+
 def test_static_prefix_ignores_all_of_them_together():
     assert _split(**_VARIATIONS)[0] == _split()[0]
 
@@ -77,7 +88,7 @@ def test_marker_appears_once_and_sections_do_not_repeat(overrides):
 
 
 def test_no_week_dependent_text_above_the_marker():
-    static, tail = _split(**_VARIATIONS)
+    static, tail = _split(**_VARIATIONS, plan=_make_plan("realization", 5))   # the phase too stays below it
     for token in ("58.3", "66.7", "realization", "Clean Variations", "light day", "## Regenerate Request",
                   "## Block Template", "## Programming Context", "## Active Principles"):
         assert token not in static, token

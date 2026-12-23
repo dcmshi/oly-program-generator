@@ -154,7 +154,8 @@ def parse_grades(raw_text: str, allowed_ids: set[int]) -> dict[int, int]:
     return grades
 
 
-def grade_candidates(client, model: str, query: str, candidates: list[dict]) -> dict[int, int]:
+def grade_candidates(client, model: str, query: str, candidates: list[dict],
+                     max_tokens: int = GOLDEN_GRADER_MAX_TOKENS) -> dict[int, int]:
     """Grade a query's candidate pool in batches. A batch whose reply can't be
     graded is retried once with a stricter instruction and then skipped with a
     warning — the query keeps the grades of its other batches."""
@@ -166,7 +167,7 @@ def grade_candidates(client, model: str, query: str, candidates: list[dict]) -> 
         for attempt in (1, 2):
             try:
                 message = create_message_with_retries(
-                    client, spend_role="judge", model=model, max_tokens=GOLDEN_GRADER_MAX_TOKENS,
+                    client, spend_role="judge", model=model, max_tokens=max_tokens,
                     messages=[{"role": "user", "content": prompt}],
                     **json_schema_kwargs(GRADING_SCHEMA, thinking_kwargs(model, "disabled")),
                 )
@@ -270,7 +271,10 @@ def main(argv=None) -> int:
             row["snippets"] = {**prior.get("snippets", {}),
                                **{str(c["id"]): str(c.get("raw_content", ""))[:160] for c in pool}}
             graded.append(row)
-            checkpoint.put(q["id"], graded[-1])
+            if new_grades or not new:
+                checkpoint.put(q["id"], row)
+            else:                                    # every batch failed: --resume asks again
+                checkpoint.failed(q["id"])
             n2 = sum(1 for g in grades.values() if g == 2)
             print(f"{q['id']:44s} pool={len(pool):3d} graded={len(grades):3d} grade2={n2:2d}"
                   + (f"  ${cost.usd:.3f}" if cost is not None else ""))
@@ -291,9 +295,8 @@ def main(argv=None) -> int:
     }
     args.out.write_text(json.dumps(out, indent=1), encoding="utf-8")
     assert checkpoint is not None   # dry runs returned above
-    checkpoint.finish()
     print(f"\ngolden set written: {args.out} ({len(graded)} queries)")
-    return 0
+    return 0 if checkpoint.finish() else 1
 
 
 if __name__ == "__main__":

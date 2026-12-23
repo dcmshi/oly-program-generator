@@ -14,11 +14,24 @@ The classifier uses a two-pass approach:
 
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Any
 
+from processors.jev_judge import ask_many
 from processors.sectioning import MARKDOWN_HEADING_RE_SRC, merge_small_sections, split_oversized_sections
-from shared.constants import CLASSIFIER_LLM_MAX_TOKENS, JEV_CLASSIFY_MIN_CONFIDENCE
+from shared.constants import (
+    CLASSIFIER_AMBIGUOUS_CONFIDENCE,
+    CLASSIFIER_LLM_BELOW_CONFIDENCE,
+    CLASSIFIER_LLM_MAX_TOKENS,
+    CLASSIFIER_LLM_MIN_CHARS,
+    CLASSIFIER_PROSE_CONFIDENCE,
+    CLASSIFIER_SAMPLE_CHARS,
+    CLASSIFIER_SHORT_CONFIDENCE,
+    CLASSIFIER_SHORT_SECTION_WORDS,
+    JEV_CLASSIFY_MIN_CONFIDENCE,
+)
 from shared.llm import (
     create_llm_client,
     create_message_with_retries,
@@ -102,11 +115,16 @@ class ContentClassifier:
     # 119 real sections it agreed with the heuristic on 101 and a Sonnet 5
     # adjudication sided with Jev 13:4 on the rest. Below JEV_CLASSIFY_MIN_CONFIDENCE
     # the heuristic answer stands.
-    def __init__(self, settings, classifier: str = "heuristic"):
+    def __init__(self, settings, classifier: str = "heuristic", *, get_client: Callable[[], Any] | None = None):
+        """`get_client` returns the LLM client for the fallback; an ingest passes
+        the one its other stages use (REFAC-17). Without it one is built on the
+        first ambiguous section."""
         if classifier not in ("heuristic", "jev"):
             raise ValueError(f"classifier must be 'heuristic' or 'jev', got {classifier!r}")
         self.settings = settings
         self.classifier = classifier
+        self._build_client = get_client
+        self._client = None
 
     _JEV_TYPES = {
         "prose": "general explanation, rationale, narrative, theory — no actionable rules",
@@ -124,30 +142,15 @@ class ContentClassifier:
 
     def _jev_classify(self, sections: list[str]) -> dict[int, tuple[ContentType, float]]:
         """{index: (type, confidence)} for every section Jev answered."""
-        import asyncio
-
-        from typesafe_sdk import AsyncTypeSafeClient, Choice
+        from typesafe_sdk import Choice
 
         question = Choice(instructions="Classify this section of a weightlifting coaching book into exactly one content type.",
                           criteria=self._JEV_TYPES)
 
-        async def run() -> dict[int, tuple[ContentType, float]]:
-            out: dict[int, tuple[ContentType, float]] = {}
-            sem = asyncio.Semaphore(8)
-            async with AsyncTypeSafeClient() as client:
-                async def one(i: int, text: str) -> None:
-                    async with sem:
-                        try:
-                            r = await client.system_one(state={"section": text[:3000]}, questions={"type": question})
-                        except Exception as e:
-                            logger.warning(f"Jev classification failed for section {i}: {type(e).__name__}: {e}")
-                            return
-                    answer = r.choices["type"]
-                    out[i] = (self._JEV_TO_TYPE[str(answer.choice)], float(answer.confidence))
-                await asyncio.gather(*(one(i, t) for i, t in enumerate(sections)))
-            return out
-
-        return asyncio.run(run())
+        replies = ask_many({i: {"section": text[:CLASSIFIER_SAMPLE_CHARS]} for i, text in enumerate(sections)},
+                           {"type": question}, role="jev_classify")
+        answers = {i: r.choices["type"] for i, r in replies.items()}
+        return {i: (self._JEV_TO_TYPE[str(a.choice)], float(a.confidence)) for i, a in answers.items()}
 
     def classify_sections(
         self, text: str, source_title: str = ""
@@ -171,7 +174,7 @@ class ContentClassifier:
             if i in jev and jev[i][1] >= JEV_CLASSIFY_MIN_CONFIDENCE:
                 content_type, confidence = jev[i]
             # If low confidence from heuristics, fall back to LLM classification
-            elif confidence < 0.6 and len(section_text) > 100:
+            elif confidence < CLASSIFIER_LLM_BELOW_CONFIDENCE and len(section_text) > CLASSIFIER_LLM_MIN_CHARS:
                 content_type, confidence = self._llm_classify(
                     section_text, source_title
                 )
@@ -283,14 +286,15 @@ class ContentClassifier:
             principle_matches >= 1 or has_percentages
             or any(p.search(text) for p in self.EXERCISE_PATTERNS)
         )
-        if word_count >= 50 and has_weak_signal:
-            return ContentType.PROSE, 0.55
-        return ContentType.PROSE, 0.60 if word_count < 50 else 0.80
+        if word_count < CLASSIFIER_SHORT_SECTION_WORDS:
+            return ContentType.PROSE, CLASSIFIER_SHORT_CONFIDENCE
+        return ContentType.PROSE, CLASSIFIER_AMBIGUOUS_CONFIDENCE if has_weak_signal else CLASSIFIER_PROSE_CONFIDENCE
 
-    def _get_client(self):
-        """Lazy-init the LLM client (the provider's key must be in .env)."""
-        if not hasattr(self, "_client"):
-            self._client = create_llm_client(self.settings)
+    @property
+    def client(self):
+        """The LLM client, built on first use (the provider's key must be in .env)."""
+        if self._client is None:
+            self._client = self._build_client() if self._build_client else create_llm_client(self.settings)
         return self._client
 
     _CLASSIFY_PROMPT = """\
@@ -327,11 +331,11 @@ Respond with JSON only, no other text:
     def _llm_classify(self, text: str, source_title: str) -> tuple[ContentType, float]:
         """LLM-assisted classification for ambiguous sections.
 
-        Only a 3k-char sample is sent — that's ample to decide the section TYPE
+        Only a CLASSIFIER_SAMPLE_CHARS sample is sent — that's ample to decide the section TYPE
         (prose vs table vs …); unlike principle extraction, the full text isn't
         needed here, so this truncation is intentional, not lossy.
         """
-        prompt = self._CLASSIFY_PROMPT.format(text=text[:3000])
+        prompt = self._CLASSIFY_PROMPT.format(text=text[:CLASSIFIER_SAMPLE_CHARS])
 
         type_map = {
             "prose": ContentType.PROSE,
@@ -343,7 +347,7 @@ Respond with JSON only, no other text:
         }
 
         try:
-            client = self._get_client()
+            client = self.client
             model = light_model_for(self.settings)  # a 128-token label pick — Haiku-class is enough
             message = create_message_with_retries(
                 client,

@@ -5,8 +5,10 @@ Kimi K3 input runs $0.75–4.50 / Mtok across ~25 endpoints — and
 `MODEL_PRICING_PER_MTOK` holds one number per model. This prints every
 endpoint of each model with its quantization, structured-output support and
 health, prices a typical call at a given token mix, and marks the endpoint
-`OPENROUTER_PROVIDER_SORT=price` should land on (the cheapest healthy one that
-supports structured outputs — `require_parameters` excludes the rest).
+`OPENROUTER_PROVIDER_SORT=price` should land on: the cheapest healthy one that
+supports structured outputs (`require_parameters` excludes the rest), whose
+provider isn't in `OPENROUTER_PROVIDER_IGNORE`, and that isn't a flex endpoint of
+a model we don't request flex for — the price sort never picks flex on its own.
 
     cd oly-agent
     PYTHONUTF8=1 uv run python -m eval.openrouter_prices                 # the configured roles
@@ -31,13 +33,14 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import httpx
 
 from shared.config import Settings
-from shared.llm import MODEL_PRICING_PER_MTOK, openrouter_model_id
+from shared.llm import MODEL_PRICING_PER_MTOK, caps_for, openrouter_model_id, openrouter_routing
 
 ENDPOINTS_URL = "https://openrouter.ai/api/v1/models/{model}/endpoints"
 DEFAULT_MIX = (4250, 800, 750)    # uncached input, cache-read input, output tokens per call
@@ -58,6 +61,7 @@ class Endpoint:
     healthy: bool
     uptime_30m: float | None
     cost_per_call: float = 0.0
+    routable: bool = True     # our requests can land here (not ignored, not an unrequested flex tier)
     pick: bool = False
 
 
@@ -68,9 +72,22 @@ def _per_mtok(value) -> float | None:
         return None
 
 
-def parse_endpoints(model: str, payload: dict, mix: tuple[int, int, int] = DEFAULT_MIX) -> list[Endpoint]:
-    """Endpoint rows for one model's `/endpoints` payload, cheapest call first;
-    the first healthy row with structured outputs is marked `pick`."""
+def ignored_providers(settings: Settings) -> list[str]:
+    """The provider slugs every request excludes (OPENROUTER_PROVIDER_IGNORE)."""
+    return openrouter_routing("none", settings.openrouter_provider_ignore).get("provider", {}).get("ignore", [])
+
+
+def is_routable(model: str, tag: str, ignore: Sequence[str] = ()) -> bool:
+    """Whether a request for `model` can be served at the endpoint `tag`
+    (`provider[/variant…]`)."""
+    provider, *variant = tag.split("/")
+    return provider not in ignore and ("flex" not in variant or caps_for(model).flex)
+
+
+def parse_endpoints(model: str, payload: dict, mix: tuple[int, int, int] = DEFAULT_MIX,
+                    ignore: Sequence[str] = ()) -> list[Endpoint]:
+    """Endpoint rows for one model's `/endpoints` payload, cheapest call first; the
+    first healthy, routable row with structured outputs is marked `pick`."""
     uncached, cached, out = mix
     rows = []
     for e in (payload.get("data") or {}).get("endpoints") or []:
@@ -83,10 +100,10 @@ def parse_endpoints(model: str, payload: dict, mix: tuple[int, int, int] = DEFAU
             input_per_mtok=inp, output_per_mtok=outp, cache_read_per_mtok=cache,
             structured_outputs=REQUIRED_PARAMETER in (e.get("supported_parameters") or []),
             healthy=e.get("status", 0) == 0, uptime_30m=e.get("uptime_last_30m"),
-            cost_per_call=round(cost, 6),
+            cost_per_call=round(cost, 6), routable=is_routable(model, e.get("tag") or "", ignore),
         ))
     rows.sort(key=lambda r: (r.cost_per_call, r.provider))
-    pick = next((r for r in rows if r.healthy and r.structured_outputs), None)
+    pick = next((r for r in rows if r.healthy and r.routable and r.structured_outputs), None)
     if pick:
         pick.pick = True
     return rows
@@ -121,10 +138,10 @@ def _off_by(table: float, live: float) -> float:
 
 def compare_price(model: str, table: tuple[float, float], rows: list[Endpoint],
                   tolerance: float = DEFAULT_TOLERANCE) -> PriceCheck:
-    """One table row against its endpoints: the `pick`, else the cheapest healthy one."""
-    live = next((r for r in rows if r.pick), None) or next((r for r in rows if r.healthy), None)
+    """One table row against its endpoints: the `pick`, else the cheapest healthy routable one."""
+    live = next((r for r in rows if r.pick), None) or next((r for r in rows if r.healthy and r.routable), None)
     if live is None:
-        return PriceCheck(model, "gone", table, note="no healthy endpoint on OpenRouter")
+        return PriceCheck(model, "gone", table, note="no healthy endpoint we would route to on OpenRouter")
     rates = (live.input_per_mtok, live.output_per_mtok)
     worst = max(_off_by(t, r) for t, r in zip(table, rates, strict=True))
     return PriceCheck(model, "drift" if worst > tolerance else "ok", table, rates, live.tag or live.provider)
@@ -132,12 +149,12 @@ def compare_price(model: str, table: tuple[float, float], rows: list[Endpoint],
 
 def check_prices(client: httpx.Client, table: dict[str, tuple[float, float]],
                  tolerance: float = DEFAULT_TOLERANCE,
-                 mix: tuple[int, int, int] = DEFAULT_MIX) -> list[PriceCheck]:
+                 mix: tuple[int, int, int] = DEFAULT_MIX, ignore: Sequence[str] = ()) -> list[PriceCheck]:
     checks = []
     for model, rates in table.items():
         slug = openrouter_model_id(model)
         try:
-            checks.append(compare_price(model, rates, parse_endpoints(slug, fetch(slug, client), mix), tolerance))
+            checks.append(compare_price(model, rates, parse_endpoints(slug, fetch(slug, client), mix, ignore), tolerance))
         except httpx.HTTPStatusError as e:
             gone = e.response.status_code == 404
             checks.append(PriceCheck(model, "gone" if gone else "error", rates,
@@ -163,7 +180,7 @@ def check_exit_code(checks: list[PriceCheck]) -> int:
 
 def render(rows: list[Endpoint], mix: tuple[int, int, int]) -> str:
     lines = [f"Cost per call at {mix[0]:,} input + {mix[1]:,} cache-read + {mix[2]:,} output tokens. "
-             "* = where sort=price + require_parameters should route.", ""]
+             "* = where sort=price + require_parameters should route, x = unhealthy, - = never routed to.", ""]
     for model in dict.fromkeys(r.model for r in rows):
         mrows = [r for r in rows if r.model == model]
         lines.append(f"{model}  ({len(mrows)} endpoints)")
@@ -172,7 +189,7 @@ def render(rows: list[Endpoint], mix: tuple[int, int, int]) -> str:
         for r in mrows:
             cache = f"{r.cache_read_per_mtok:.3f}" if r.cache_read_per_mtok is not None else "-"
             up = f"{r.uptime_30m:.0f}%" if r.uptime_30m is not None else "-"
-            flag = "*" if r.pick else ("x" if not r.healthy else " ")
+            flag = "*" if r.pick else "x" if not r.healthy else " " if r.routable else "-"
             lines.append(f"  {flag:1} {r.provider[:16]:<16} {r.tag[:26]:<26} {r.quantization[:8]:<8} "
                          f"{r.input_per_mtok:>7.3f} {r.output_per_mtok:>8.3f} {cache:>9} {r.cost_per_call:>9.5f} "
                          f"{'yes' if r.structured_outputs else 'no':>6} {up:>7}")
@@ -194,18 +211,20 @@ def main(argv: list[str] | None = None) -> int:
     mix = tuple(int(x) for x in args.mix.split(","))
     if len(mix) != 3:
         ap.error("--mix takes three integers: uncached,cache_read,output")
+    settings = Settings(llm_provider="openrouter")
+    ignore = ignored_providers(settings)
     if args.check:
         unknown = [m for m in args.model or [] if m not in MODEL_PRICING_PER_MTOK]
         if unknown:
             ap.error(f"not in MODEL_PRICING_PER_MTOK: {', '.join(unknown)}")
         table = {m: MODEL_PRICING_PER_MTOK[m] for m in args.model or MODEL_PRICING_PER_MTOK}
         with httpx.Client() as client:
-            checks = check_prices(client, table, args.tolerance, mix)
+            checks = check_prices(client, table, args.tolerance, mix, ignore)
         print(render_checks(checks, args.tolerance))
         if args.json:
             args.json.write_text(json.dumps([asdict(c) for c in checks], indent=1), encoding="utf-8")
         return check_exit_code(checks)
-    models = args.model or configured_models(Settings(llm_provider="openrouter"))
+    models = args.model or configured_models(settings)
     rows: list[Endpoint] = []
     with httpx.Client() as client:
         for model in models:
@@ -213,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"skipping {model!r}: not an OpenRouter id", file=sys.stderr)
                 continue
             try:
-                rows += parse_endpoints(model, fetch(model, client), mix)
+                rows += parse_endpoints(model, fetch(model, client), mix, ignore)
             except httpx.HTTPError as e:
                 print(f"{model}: {e}", file=sys.stderr)
     print(render(rows, mix))

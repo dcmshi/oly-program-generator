@@ -221,7 +221,7 @@ button { font: inherit; color: inherit; }
     </div>
   </div>
 
-  <section class="program" id="program" aria-live="polite"></section>
+  <section class="program" id="program"></section>
 
 </main>
 
@@ -302,15 +302,32 @@ button { font: inherit; color: inherit; }
     const tabs = document.getElementById('tabs');
     tabs.innerHTML = DATA.programs.map(p => {
       const m = meta(p);
-      return `<button type="button" class="tab" role="tab" id="tab-${p.id}" aria-selected="${p.id === current}" data-id="${p.id}">
+      return `<button type="button" class="tab" role="tab" id="tab-${p.id}" aria-controls="program" aria-selected="${p.id === current}" tabindex="${p.id === current ? 0 : -1}" data-id="${p.id}">
         <span class="t">${esc(m.tab)}</span><span class="s">${esc(m.sub)}</span></button>`;
     }).join('');
-    tabs.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => {
-      current = +b.dataset.id;
-      try { history.replaceState(null, '', '#p' + current); } catch (e) {}
-      renderTabs(); renderProgram();
-    }));
+    tabs.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => selectTab(+b.dataset.id)));
+    // one program has no tabs, so nothing for a tabpanel to belong to
+    if (DATA.programs.length > 1) {
+      const panel = document.getElementById('program');
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', 'tab-' + current);
+      panel.tabIndex = 0;
+    }
   }
+  function selectTab(id) {
+    current = id;
+    try { history.replaceState(null, '', '#p' + current); } catch (e) {}
+    renderTabs(); renderProgram();
+    document.getElementById('tab-' + id).focus();     // the tab was rebuilt under the focus
+  }
+  // the tab pattern's keys: arrows move and select, Home / End go to the ends
+  document.getElementById('tabs').addEventListener('keydown', evt => {
+    const ids = DATA.programs.map(p => p.id), at = ids.indexOf(current), last = ids.length - 1;
+    const to = { ArrowRight: at === last ? 0 : at + 1, ArrowLeft: at === 0 ? last : at - 1, Home: 0, End: last }[evt.key];
+    if (to === undefined) return;
+    evt.preventDefault();
+    selectTab(ids[to]);
+  });
 
   function isComp(ex) {
     return COMP_REFS.has(ex.intensity_reference) && !/pull|deadlift|squat|press|row|recovery/i.test(ex.exercise_name);
@@ -449,6 +466,7 @@ button { font: inherit; color: inherit; }
     document.querySelectorAll('.wk').forEach(b => b.addEventListener('click', () => {
       weekByProgram[p.id] = +b.dataset.w; renderProgram();
       const target = document.querySelector('.weeks'); if (target) target.scrollIntoView({ block: 'nearest' });
+      const chosen = document.querySelector('.wk[aria-pressed="true"]'); if (chosen) chosen.focus({ preventScroll: true });
     }));
   }
 

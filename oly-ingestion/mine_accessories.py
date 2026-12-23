@@ -61,7 +61,6 @@ $1 on deepseek/deepseek-v4.1-flash.
 """
 
 import argparse
-import hashlib
 import json
 import logging
 import re
@@ -74,6 +73,8 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent))
+from cli_mode import print_mode
+from paths import LOGS_DIR
 
 from shared import spend
 from shared.checkpoint import Checkpoint  # noqa: E402
@@ -91,6 +92,7 @@ from shared.exercise_mapping import (  # noqa: E402
     infer_movement_family,
     is_competition_lift,
 )
+from shared.hashing import short_hash  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -526,12 +528,11 @@ def _catalogue_names(conn) -> list[str]:
 
 def _extract_batch(client, model: str, batch: list[tuple]) -> tuple[dict[int, list[dict]], float]:
     from shared.llm import (
-        billed_cost,
         create_message_growing,
-        estimate_cost,
         json_schema_kwargs,
         message_text,
         parse_llm_json,
+        response_cost,
         thinking_kwargs,
     )
 
@@ -542,9 +543,7 @@ def _extract_batch(client, model: str, batch: list[tuple]) -> tuple[dict[int, li
         **json_schema_kwargs(MINE_SCHEMA, thinking_kwargs(model, "disabled")),
     )
     by_index = parse_reply(parse_llm_json(message_text(response)), passages)
-    usage = response.usage
-    cost = estimate_cost(getattr(usage, "input_tokens", 0) or 0, getattr(usage, "output_tokens", 0) or 0,
-                         model, billed_usd=billed_cost(usage))
+    cost, _billed = response_cost(response, model)
     return {batch[i - 1][0]: mentions for i, mentions in by_index.items()}, cost
 
 
@@ -579,7 +578,7 @@ def batch_key(batch: list[tuple]) -> str:
     quarantine state changed between a run and its --resume, and those chunks
     were never mined (BUG-71)."""
     ids = ",".join(str(cid) for cid, _text, _sources in batch)
-    return f"{len(batch)}-{hashlib.sha256(ids.encode()).hexdigest()[:16]}"
+    return f"{len(batch)}-{short_hash(ids, 16)}"
 
 
 def mine(*, out: Path, model: str | None, source_id: int | None, limit: int, resume: bool,
@@ -706,10 +705,10 @@ def reaggregate(report: dict, catalogue_names: list[str]) -> list[dict]:
     return aggregate(mentions, sources, catalogue_names)
 
 
-if __name__ == "__main__":
+def main(argv=None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     parser = argparse.ArgumentParser(description="Mine accessory exercises from the corpus (DOG-2g)")
-    parser.add_argument("--out", type=Path, default=Path("logs/accessory_candidates.json"))
+    parser.add_argument("--out", type=Path, default=LOGS_DIR / "accessory_candidates.json")
     parser.add_argument("--model", default=None, help="default: settings.light_model")
     parser.add_argument("--source-id", type=int, help="Only chunks first seen in this source")
     parser.add_argument("--limit", type=int, default=0, help="Only the first N prefiltered chunks (smoke test)")
@@ -725,7 +724,8 @@ if __name__ == "__main__":
     parser.add_argument("--catalyst", action="store_true",
                         help="Insert only candidates Catalyst's exercise library also lists (7 cached pages); "
                              f"--min-sources then defaults to {ACCESSORY_MINE_MIN_SOURCES_CONFIRMED}")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    print_mode(args.apply, "the exercises catalogue", how="--apply to insert")
     spend.track_cli()                    # COST-2: prints what the run paid at exit
     if args.from_report:
         apply_report(args.from_report, args.min_sources, apply=args.apply, catalyst=args.catalyst)
@@ -735,3 +735,7 @@ if __name__ == "__main__":
              min_sources=args.min_sources or (ACCESSORY_MINE_MIN_SOURCES_CONFIRMED if args.catalyst
                                               else ACCESSORY_MINE_MIN_SOURCES),
              catalyst=args.catalyst)
+
+
+if __name__ == "__main__":
+    main()

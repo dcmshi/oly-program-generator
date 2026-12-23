@@ -4,7 +4,7 @@
 `content_hash` is the corpus dedup key: `knowledge_chunks.content_hash` holds
 its value for every stored chunk, so its output must never change. A different
 encoding, normalisation or digest would make every re-ingest embed the book
-again. `test_hashing.py` pins it against known digests.
+again. `test_jsonio.py` pins it against known digests.
 """
 
 import hashlib

@@ -2,6 +2,7 @@
 """No-key tests for program_audit (AGENT-0a): each check on synthetic programs,
 the prompt read-back the CLI uses, the summary EXPLAIN shows."""
 
+import json
 import sys
 from pathlib import Path
 
@@ -41,6 +42,23 @@ def _clean_program(weeks=3, days=2, sets=5, pct=75):
 
 def _checks(report, severity=None):
     return [(f["check"], f["severity"]) for f in report["findings"] if severity in (None, f["severity"])]
+
+
+def test_the_report_on_a_recorded_program_is_unchanged():
+    """REFAC-35: the report as the single 200-line audit_program wrote it, on a
+    program that trips every check — same findings, wording and order. Update
+    the fixture only for an intended change (and bump AUDIT_VERSION)."""
+    fixtures = Path(__file__).parent / "fixtures"
+    case = json.loads((fixtures / "program_audit_input.json").read_text(encoding="utf-8"))
+    report = audit_program(
+        case["sessions"], [SessionPlan(**p) for p in case["plans"]], coach=case["coach"], avoid=case["avoid"],
+        faults=case["faults"], retrieval_sets={(w, d): rset for w, d, rset in case["retrieval_sets"]},
+        chunk_texts={int(k): v for k, v in case["chunk_texts"].items()})
+    expected = json.loads((fixtures / "program_audit_report.json").read_text(encoding="utf-8"))
+    assert report == expected
+    assert list(report) == list(expected)
+    assert {f["check"] for f in report["findings"]} == {
+        "slots", "weekly_volume", "intensity", "block_shape", "lift_drift", "coach", "citations", "context"}
 
 
 def test_a_program_that_matches_its_plan_has_no_findings():

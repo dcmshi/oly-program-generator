@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from macrocycle import (
     block_rows,
+    block_weeks,
     macrocycle_weeks,
     plan_blocks,
     reflow,
@@ -157,21 +158,57 @@ def test_reflow_with_meet_never_replans_a_general_prep_opener():
 @pytest.mark.parametrize("weeks_left, realization_weeks", [
     (-1, 1), (0, 1), (1, 1),      # 8-13 days out is 1 whole week: the tail was empty, so no peak
     (2, 2), (3, 3),
-    (5, 5),                       # was [intensification 2, realization 3]
-    (9, 6),                       # capped at the level's block maximum
+    (4, 4),                       # a spare week is under a minimum block: the peak absorbs it
 ])
 def test_reflow_with_meet_after_intensification_is_the_peak_alone(weeks_left, realization_weeks):
-    """BUG-26."""
+    """BUG-26: with no more left than a normal peak (and a spare week)."""
     blocks, msg = reflow(_BLOCKS, 1, _ADVANCED, "intermediate", weeks_left)
     assert blocks[:2] == _BLOCKS[:2] and msg == ""
     assert _shape(blocks[2:]) == [("realization", realization_weeks)]
     assert blocks[-1]["note"] == "peak for the meet"
 
 
-def test_reflow_with_meet_held_intensification_keeps_the_peak():
+_A, _I, _R = "accumulation", "intensification", "realization"
+
+
+@pytest.mark.parametrize("level, weeks_left, tail", [
+    ("beginner", 5, [(_I, 2), (_R, 3)]),
+    ("beginner", 9, [(_A, 3), (_I, 3), (_R, 3)]),
+    ("beginner", 12, [(_A, 3), (_A, 3), (_I, 3), (_R, 3)]),                      # two blocks would pass 4 weeks
+    ("beginner", 16, [(_A, 4), (_A, 3), (_A, 3), (_I, 3), (_R, 3)]),
+    ("beginner", 20, [(_A, 4), (_A, 4), (_A, 3), (_A, 3), (_I, 3), (_R, 3)]),
+    ("intermediate", 5, [(_I, 2), (_R, 3)]),
+    ("intermediate", 9, [(_A, 3), (_I, 3), (_R, 3)]),
+    ("intermediate", 12, [(_A, 5), (_I, 4), (_R, 3)]),
+    ("intermediate", 16, [(_A, 5), (_A, 4), (_I, 4), (_R, 3)]),
+    ("intermediate", 20, [(_A, 6), (_A, 6), (_I, 5), (_R, 3)]),
+    *[(level, weeks, tail) for level in ("advanced", "elite") for weeks, tail in (
+        (5, [(_I, 2), (_R, 3)]),
+        (9, [(_A, 3), (_I, 3), (_R, 3)]),
+        (12, [(_A, 5), (_I, 4), (_R, 3)]),
+        (16, [(_A, 7), (_I, 6), (_R, 3)]),
+        (20, [(_A, 6), (_A, 6), (_I, 5), (_R, 3)]))],
+])
+def test_reflow_with_meet_after_intensification_trains_the_gap_before_the_peak(level, weeks_left, tail):
+    """The peak keeps its normal length and ends on the meet week. One
+    maximum-length realization used to end the plan before the meet."""
+    blocks, msg = reflow(_BLOCKS, 1, _ADVANCED, level, weeks_left)
+    assert _shape(blocks[2:]) == tail and msg == ""
+    assert sum(b["weeks"] for b in blocks[2:]) == weeks_left
+    assert blocks[-1]["phase"] == "realization" and [b["phase"] for b in blocks[2:]].count("realization") == 1
+    assert all(BLOCK_WEEKS_MIN <= b["weeks"] <= BLOCK_WEEKS_MAX_BY_LEVEL[level] for b in blocks[2:])
+
+
+def test_reflow_with_meet_held_intensification_repeats_only_with_room_for_it():
     held = {"prev_phase": "intensification", "next_phase": "intensification", "advanced": False, "reason": "r"}
+    for weeks_left in (1, 4):
+        blocks, msg = reflow(_BLOCKS, 1, held, "intermediate", weeks_left)
+        assert _shape(blocks[2:]) == [("realization", weeks_left)] and "keeps its peak" in msg
     blocks, msg = reflow(_BLOCKS, 1, held, "intermediate", 5)
-    assert _shape(blocks[2:]) == [("realization", 5)] and "keeps its peak" in msg
+    assert _shape(blocks[2:]) == [(_I, 2), (_R, 3)]
+    assert blocks[2]["note"].startswith("repeat") and "Intensification repeated" in msg
+    blocks, _ = reflow(_BLOCKS, 1, held, "intermediate", 16)           # the repeat replaces the next prep block
+    assert _shape(blocks[2:]) == [(_I, 5), (_A, 4), (_I, 4), (_R, 3)]
 
 
 def test_reflow_with_meet_too_close_for_a_block_still_peaks():
@@ -195,19 +232,25 @@ def _check_meet_reflow(blocks, i, verdict, level, weeks_left):
     assert out[:i + 1] == blocks[:i + 1], ctx                       # what is done is never rewritten
     # exactly one peak, and it is last
     assert [b["phase"] for b in out].count("realization") == 1 and out[-1]["phase"] == "realization", ctx
-    # phases never go back: not within the tail, not behind the block just completed
-    order = [_ORDER.index(b["phase"]) for b in tail]
-    assert order == sorted(order) and order[0] >= _ORDER.index(phase), ctx
+    # phases never go back: not within the tail, not behind the block just
+    # completed. The one exception: a completed intensification with room for a
+    # full wave (≥ two minimum blocks before a normal peak) starts a new one.
+    walk = [_ORDER.index(b["phase"]) for b in blocks[i:i + 1] + tail]
+    drops = [(_ORDER[a], _ORDER[b]) for a, b in zip(walk, walk[1:], strict=False) if b < a]
+    gap = weeks_left - block_weeks(level, "realization")
+    if phase == "intensification" and gap >= 2 * BLOCK_WEEKS_MIN:
+        assert drops in ([], [("intensification", "accumulation")]) and (drops or hold), ctx
+    else:
+        assert drops == [], ctx
     # general prep comes back only as the repeat of a held general prep
     gp = [k for k, b in enumerate(tail) if b["phase"] == "general_prep"]
     assert gp == ([0] if hold and phase == "general_prep" and tail[0]["note"].startswith("repeat") else []), ctx
-    # the weeks add up to the date (after intensification: one block, so ≤ the level maximum)
-    expected = max(1, min(weeks_left, top)) if phase == "intensification" else max(1, weeks_left)
-    assert sum(b["weeks"] for b in tail) == expected, ctx
+    # the weeks add up to the date
+    assert sum(b["weeks"] for b in tail) == max(1, weeks_left), ctx
     assert all(b["weeks"] <= top for b in tail), ctx
     assert len(tail) == 1 or all(b["weeks"] >= BLOCK_WEEKS_MIN for b in tail), ctx
-    if phase == "intensification":
-        assert len(tail) == 1, ctx
+    if phase == "intensification" and gap >= BLOCK_WEEKS_MIN:
+        assert tail[-1]["weeks"] == block_weeks(level, "realization") and tail[-2]["phase"] == "intensification", ctx
     assert bool(msg) == hold, ctx
     # the same completion re-flowed again changes nothing
     assert reflow(out, i, verdict, level, weeks_left) == (out, msg), ctx
@@ -371,10 +414,10 @@ def test_set_block_weeks_records_the_real_length():
 
 def test_plan_block_override_skips_the_decision_tree():
     from plan import plan
-    from tests.test_plan import _ctx, _FakeSettings
+    from tests.test_plan import _ctx
     ctx = _ctx(previous_program={"id": 1, "phase": "accumulation", "outcome_summary": {}}, weeks_to_competition=20)
     with patch("plan.fetch_all", return_value=[]):
-        p = plan(ctx, None, _FakeSettings(), duration_weeks=3, block={"phase": "general_prep", "weeks": 5})
+        p = plan(ctx, None, duration_weeks=3, block={"phase": "general_prep", "weeks": 5})
     assert p.phase == "general_prep" and p.duration_weeks == 5 and len(p.weekly_targets) == 5
 
 
@@ -447,13 +490,13 @@ def test_a_cold_start_cap_is_written_back_to_the_block():
     with patch("orchestrator._macrocycle_block", return_value=(8, 0, block)), \
          patch("orchestrator.plan", return_value=capped), \
          patch("orchestrator.store_block_weeks") as store:
-        orchestrator._plan_or_resume(MagicMock(), None, 1, _octx(), None, None, new_macrocycle=True,
+        orchestrator.plan_or_resume(MagicMock(), 1, _octx(), None, None, new_macrocycle=True,
                                      macrocycle_id=None, macrocycle_weeks=None, duration_weeks=None, dry_run=False)
     assert store.call_args.args[1:4] == (8, 0, COLD_START_MAX_WEEKS)
     with patch("orchestrator._macrocycle_block", return_value=(8, 0, {**block, "weeks": COLD_START_MAX_WEEKS})), \
          patch("orchestrator.plan", return_value=capped), \
          patch("orchestrator.store_block_weeks") as store:
-        orchestrator._plan_or_resume(MagicMock(), None, 1, _octx(), None, None, new_macrocycle=True,
+        orchestrator.plan_or_resume(MagicMock(), 1, _octx(), None, None, new_macrocycle=True,
                                      macrocycle_id=None, macrocycle_weeks=None, duration_weeks=None, dry_run=False)
     store.assert_not_called()
 
@@ -520,6 +563,7 @@ def test_generate_page_shows_the_timeline_and_next_block():
     with ExitStack() as stack, \
          patch("web.queries.program.get_all_programs", return_value=[]), \
          patch("web.queries.program.get_macrocycle_view", return_value=_view()), \
+         patch("web.queries.program.generation_stats", return_value=None), \
          patch("web.jobs.get_inflight_job_id", return_value=None):
         _generate_page_patches(stack)
         r = _client().get("/generate")
@@ -535,6 +579,7 @@ def test_generate_page_waits_for_the_current_block():
     with ExitStack() as stack, \
          patch("web.queries.program.get_all_programs", return_value=[]), \
          patch("web.queries.program.get_macrocycle_view", return_value=_view(can_generate=False)), \
+         patch("web.queries.program.generation_stats", return_value=None), \
          patch("web.jobs.get_inflight_job_id", return_value=None):
         _generate_page_patches(stack)
         r = _client().get("/generate")
@@ -548,7 +593,9 @@ def test_program_page_shows_the_timeline_for_a_block():
          patch("web.queries.program.get_program_volume_by_week", return_value=[]), \
          patch("web.queries.program.get_macrocycle_view", return_value=_view()) as view, \
          patch("web.queries.dashboard.get_athlete_timezone", return_value="UTC"), \
+         patch("web.queries.dashboard.get_training_weekdays", return_value=[]), \
          patch("web.queries.share.sources_by_session", return_value={}), \
+         patch("web.queries.program.generation_stats", return_value=None), \
          patch("web.queries.adapt.preview", return_value={"maxes": None, "adapt": None}):
         r = _client().get("/program/11")
     assert r.status_code == 200 and "Macrocycle · 12 weeks" in r.text and "border-2 border-navy" in r.text

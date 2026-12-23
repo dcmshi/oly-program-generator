@@ -172,12 +172,26 @@ async def update_profile(conn, athlete_id: int, data: dict):
     )
 
 
-async def update_password(conn, athlete_id: int, new_hash: str):
+async def update_password(conn, athlete_id: int, new_hash: str) -> int:
+    """Store the hash and end every session of the account (SEC-1). Returns the
+    new session version, which the browser that made the change takes over."""
+    from web.async_db import async_execute_returning
+    return await async_execute_returning(
+        conn,
+        "UPDATE athletes SET password_hash = $1, session_version = session_version + 1, updated_at = NOW() "
+        "WHERE id = $2 RETURNING session_version",
+        new_hash, athlete_id,
+    )
+
+
+async def end_sessions(conn, athlete_id: int, version: int) -> None:
+    """Logout: end every session of the account (SEC-1). `version` is the
+    caller's own — one that is already revoked must not end the live ones."""
     from web.async_db import async_execute
     await async_execute(
         conn,
-        "UPDATE athletes SET password_hash = $1, updated_at = NOW() WHERE id = $2",
-        new_hash, athlete_id,
+        "UPDATE athletes SET session_version = $2::int + 1 WHERE id = $1 AND session_version <= $2::int",
+        athlete_id, version,
     )
 
 

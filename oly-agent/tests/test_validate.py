@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from models import WeekTarget
+from tests.factories import exercise
 from validate import validate_session
 
 # ── Fixtures ───────────────────────────────────────────────────
@@ -38,16 +39,7 @@ PRINCIPLES = []
 
 
 def _ex(name, sets, reps, pct, ref="snatch", order=1):
-    return {
-        "exercise_name": name,
-        "exercise_order": order,
-        "sets": sets,
-        "reps": reps,
-        "intensity_pct": pct,
-        "intensity_reference": ref,
-        "rest_seconds": 120,
-        "rpe_target": 7.5,
-    }
+    return exercise(name, sets, reps, pct, ref, exercise_order=order, rest_seconds=120, rpe_target=7.5)
 
 
 def run(label, passed, failed=None):

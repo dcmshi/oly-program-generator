@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING
 # unboundedly in the long-lived process (audit5-L4)
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
+from rationale_markers import RATIONALE_FAILED, is_stopped
+
 from shared.exercise_mapping import is_competition_lift, is_warmup_set
 
 if TYPE_CHECKING:
@@ -45,15 +47,6 @@ def _representative_reps_per_set(spec) -> float | None:
         return None
 
 
-# What a stopped generation leaves in the rationale (orchestrator._abort_reason,
-# _explain_program, explain's failure note, _prefix_rationale_warnings).
-_STOPPED_RATIONALE_MARKERS = ("# Generation Aborted", "# Rationale Skipped", "[Rationale generation failed",
-                              "# Generation Warning")
-# explain's failure note, which can sit below a banner (a session-cap run's
-# "# Partial Program — Session Cap"), so it is looked for anywhere
-_RATIONALE_FAILED_NOTE = "[Rationale generation failed"
-
-
 def is_resumable(program) -> bool:
     """A draft whose generation stopped early and can be continued (RESUME-1):
     it carries generation_params.resume (made after resume support) and either
@@ -64,9 +57,8 @@ def is_resumable(program) -> bool:
     params = program.get("generation_params") or {}
     if not isinstance(params, dict) or not params.get("resume"):
         return False
-    rationale = (program.get("rationale") or "").lstrip()
-    return (not rationale or rationale.startswith(_STOPPED_RATIONALE_MARKERS)
-            or _RATIONALE_FAILED_NOTE in rationale)
+    rationale = (program.get("rationale") or "").strip()
+    return not rationale or is_stopped(rationale)
 
 
 def stopped_reason(program) -> str | None:
@@ -78,36 +70,66 @@ def stopped_reason(program) -> str | None:
     first = next((ln.strip() for ln in (program.get("rationale") or "").splitlines() if ln.strip()), "")
     if first.startswith("#"):
         return first.lstrip("#").strip()
-    if first.startswith(_RATIONALE_FAILED_NOTE):
+    if first.startswith(RATIONALE_FAILED):
         return "The rationale could not be written"
     return "Generation stopped before the end"
+
+
+# Params: ($1 athlete id, $2 minutes). The worker runs it too, through
+# `program_sql.psycopg` (PERF-17).
+GENERATION_PROGRESS = """
+    SELECT gp.id AS program_id,
+           gp.duration_weeks * gp.sessions_per_week AS planned,
+           (SELECT COUNT(DISTINCT ps.id) FROM program_sessions ps
+              JOIN session_exercises se ON se.session_id = ps.id
+             WHERE ps.program_id = gp.id) AS saved,
+           (SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM generation_log gl
+             WHERE gl.program_id = gp.id) AS spent
+    FROM generated_programs gp
+    WHERE gp.athlete_id = $1 AND gp.status = 'draft'
+      AND GREATEST(gp.created_at, COALESCE(gp.updated_at, gp.created_at))
+          > NOW() - make_interval(mins => $2)
+    ORDER BY GREATEST(gp.created_at, COALESCE(gp.updated_at, gp.created_at)) DESC
+    LIMIT 1"""
 
 
 async def generation_progress(conn, athlete_id: int, within_minutes: int) -> dict | None:
     """What a running generation has saved so far (UX-1): the athlete's draft
     created or reopened in the last `within_minutes` — a new run inserts it at
     PLAN, a resume bumps updated_at — with its sessions saved with exercises,
-    the planned count and the logged spend. None before the draft exists."""
+    the planned count and the logged spend. None before the draft exists.
+    The status poll asks here only when the worker's own report is missing."""
     from web.async_db import async_fetch_one
-    return await async_fetch_one(
+    return await async_fetch_one(conn, GENERATION_PROGRESS, athlete_id, within_minutes)
+
+
+async def generation_stats(conn, athlete_id: int, program_id: int | None = None) -> dict | None:
+    """What generating a program took (UX-32): {"program_id", "sessions", "cost",
+    "minutes"}, for `program_id` or else the athlete's newest generated program.
+    None when nothing was logged for it (an imported program). `minutes` is the
+    span of its attempts, None past an hour: a resume or a later regenerate
+    stretches the span far beyond the work."""
+    from web.async_db import async_fetch_one
+    row = await async_fetch_one(
         conn,
         """
-        SELECT gp.id AS program_id,
-               gp.duration_weeks * gp.sessions_per_week AS planned,
-               (SELECT COUNT(DISTINCT ps.id) FROM program_sessions ps
-                  JOIN session_exercises se ON se.session_id = ps.id
-                 WHERE ps.program_id = gp.id) AS saved,
-               (SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM generation_log gl
-                 WHERE gl.program_id = gp.id) AS spent
-        FROM generated_programs gp
-        WHERE gp.athlete_id = $1 AND gp.status = 'draft'
-          AND GREATEST(gp.created_at, COALESCE(gp.updated_at, gp.created_at))
-              > NOW() - make_interval(mins => $2)
-        ORDER BY GREATEST(gp.created_at, COALESCE(gp.updated_at, gp.created_at)) DESC
+        SELECT gl.program_id, COUNT(DISTINCT (gl.week_number, gl.day_number)) AS sessions,
+               COALESCE(SUM(gl.estimated_cost_usd), 0) AS cost,
+               EXTRACT(EPOCH FROM MAX(gl.created_at) - MIN(gl.created_at)) AS seconds
+        FROM generation_log gl
+        JOIN generated_programs gp ON gp.id = gl.program_id
+        WHERE gp.athlete_id = $1 AND ($2::int IS NULL OR gp.id = $2)
+        GROUP BY gl.program_id
+        ORDER BY gl.program_id DESC
         LIMIT 1
         """,
-        athlete_id, within_minutes,
+        athlete_id, program_id,
     )
+    if not row:
+        return None
+    seconds = float(row["seconds"] or 0)
+    return {"program_id": row["program_id"], "sessions": row["sessions"], "cost": float(row["cost"]),
+            "minutes": max(1, round(seconds / 60)) if 0 < seconds <= 3600 else None}
 
 
 async def latest_stopped_draft(conn, athlete_id: int, within_minutes: int) -> dict | None:
@@ -116,8 +138,8 @@ async def latest_stopped_draft(conn, athlete_id: int, within_minutes: int) -> di
     from web.async_db import async_fetch_all
     rows = await async_fetch_all(
         conn,
-        """
-        SELECT * FROM generated_programs
+        f"""
+        SELECT {_HEAD_COLUMNS} FROM generated_programs
         WHERE athlete_id = $1 AND status = 'draft'
           AND created_at > NOW() - make_interval(mins => $2)
         ORDER BY created_at DESC
@@ -126,6 +148,23 @@ async def latest_stopped_draft(conn, athlete_id: int, within_minutes: int) -> di
         athlete_id, within_minutes,
     )
     return next((r for r in rows if is_resumable(r)), None)
+
+
+# What a route needs to check and act on a program (PERF-11), without the
+# snapshots, the plan or the outcome. `generation_params` holds only `resume`,
+# as a flag: all that `is_resumable` and the action buttons read of it.
+_HEAD_COLUMNS = """
+    id, athlete_id, name, status, phase, start_date, duration_weeks, sessions_per_week,
+    macrocycle_id, rationale,
+    jsonb_build_object('resume', jsonb_typeof(generation_params->'resume') = 'object'
+                                 AND generation_params->'resume' <> '{}'::jsonb) AS generation_params"""
+
+
+async def get_program_head(conn, program_id: int) -> dict | None:
+    """The program without its large columns: see `_HEAD_COLUMNS`."""
+    from web.async_db import async_fetch_one
+    return await async_fetch_one(
+        conn, f"SELECT {_HEAD_COLUMNS} FROM generated_programs WHERE id = $1", program_id)
 
 
 async def get_program(conn, program_id: int) -> dict | None:
@@ -155,24 +194,30 @@ async def get_all_programs(conn, athlete_id: int) -> list[dict]:
     )
 
 
-async def get_program_volume_by_week(conn, program_id: int) -> list[dict]:
+async def get_program_volume_by_week(conn, program_id: int, weeks: list[dict] | None = None) -> list[dict]:
     """Compute prescribed and actual weekly volume (sets × reps × weight_kg).
 
     Returns a list of {week, prescribed, actual} dicts sorted by week.
     actual is None for weeks with no logged exercises (renders as a gap in the chart).
+    `weeks`: `get_program_weeks`' answer when the caller has it, which already
+    holds every prescribed row (PERF-13).
     """
     from web.async_db import async_fetch_all
 
-    se_rows = await async_fetch_all(
-        conn,
-        """
-        SELECT ps.week_number, se.sets, se.reps, se.absolute_weight_kg
-        FROM program_sessions ps
-        JOIN session_exercises se ON se.session_id = ps.id
-        WHERE ps.program_id = $1 AND se.absolute_weight_kg IS NOT NULL
-        """,
-        program_id,
-    )
+    if weeks is not None:
+        se_rows = [{**ex, "week_number": w["week_number"]} for w in weeks for s in w["sessions"]
+                   for ex in s["exercises"] if ex["absolute_weight_kg"] is not None]
+    else:
+        se_rows = await async_fetch_all(
+            conn,
+            """
+            SELECT ps.week_number, se.sets, se.reps, se.absolute_weight_kg
+            FROM program_sessions ps
+            JOIN session_exercises se ON se.session_id = ps.id
+            WHERE ps.program_id = $1 AND se.absolute_weight_kg IS NOT NULL
+            """,
+            program_id,
+        )
 
     tle_rows = await async_fetch_all(
         conn,
@@ -221,19 +266,24 @@ async def get_program_volume_by_week(conn, program_id: int) -> list[dict]:
 
 async def get_program_weeks(conn, program_id: int) -> list[dict]:
     """Return sessions grouped by week, each with their exercises."""
+    return (await get_weeks_by_program(conn, [program_id]))[program_id]
+
+
+async def get_weeks_by_program(conn, program_ids: list[int]) -> dict[int, list[dict]]:
+    """`get_program_weeks` for several programs in the same two queries (PERF-12)."""
     from web.async_db import async_fetch_all
     sessions = await async_fetch_all(
         conn,
         """
-        SELECT ps.id, ps.week_number, ps.day_number, ps.session_label,
+        SELECT ps.program_id, ps.id, ps.week_number, ps.day_number, ps.session_label,
                ps.estimated_duration_minutes, ps.focus_area,
                tl.id AS log_id
         FROM program_sessions ps
         LEFT JOIN training_logs tl ON tl.session_id = ps.id
-        WHERE ps.program_id = $1
-        ORDER BY ps.week_number, ps.day_number
+        WHERE ps.program_id = ANY($1::int[])
+        ORDER BY ps.program_id, ps.week_number, ps.day_number
         """,
-        program_id,
+        program_ids,
     )
 
     exercises_by_session: dict[int, list] = {}
@@ -260,13 +310,14 @@ async def get_program_weeks(conn, program_id: int) -> list[dict]:
                                 and is_warmup_set(ex["intensity_reference"], ex["intensity_pct"]))
             exercises_by_session.setdefault(ex["session_id"], []).append(row)
 
-    # Group sessions by week
-    weeks: dict[int, list] = {}
+    # Group sessions by program and week
+    by_program: dict[int, dict[int, list]] = {pid: {} for pid in program_ids}
     for s in sessions:
         s["exercises"] = exercises_by_session.get(s["id"], [])
-        weeks.setdefault(s["week_number"], []).append(s)
+        by_program[s.pop("program_id")].setdefault(s["week_number"], []).append(s)
 
-    return [{"week_number": wn, "sessions": ws} for wn, ws in sorted(weeks.items())]
+    return {pid: [{"week_number": wn, "sessions": ws} for wn, ws in sorted(weeks.items())]
+            for pid, weeks in by_program.items()}
 
 
 async def get_flagged_sessions(conn, program_id: int) -> set[tuple[int, int]]:

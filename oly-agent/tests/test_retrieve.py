@@ -73,7 +73,7 @@ def _plan(phase="accumulation", max_complexity=3):
     return ProgramPlan(
         phase=phase, duration_weeks=4, sessions_per_week=4, deload_week=4,
         weekly_targets=weekly_targets, session_templates=session_templates,
-        active_principles=[], supporting_chunks=[], max_complexity=max_complexity,
+        active_principles=[], max_complexity=max_complexity,
     )
 
 
@@ -772,6 +772,14 @@ def test_rerank_reorders_by_the_model_ranking_and_appends_omitted_ids():
     assert client.messages.create.call_count == 1
 
 
+def test_rerank_cost_is_the_bill_when_there_is_one():
+    reply = _llm_reply('{"ranking": [2, 1]}')
+    reply.usage.model_extra = {"cost": 0.0042}
+    rr, _ = _reranker(reply)
+    rr.rerank("q", [_c(1, 10, 0.9), _c(2, 11, 0.8)])
+    assert rr.cost_usd == 0.0042
+
+
 def test_rerank_request_is_schema_constrained_with_thinking_disabled():
     from rerank import RERANK_SCHEMA
 
@@ -951,6 +959,35 @@ def test_athlete_outside_every_population_penalises_all_population_sources():
     assert rc.population_chunks == [] and vl.similarity_search.call_count == 0
     retrieve_session_context(vl, _ctx(), plan, plan.session_templates[0], plan.weekly_targets[0], rc, cache={})
     assert vl.similarity_search.call_args.kwargs["athlete_populations"] == []
+
+
+def test_prewarm_embeds_each_distinct_session_query_once_and_never_raises():
+    """PERF-4: one embedding call for the program's queries; a failure only
+    means each search embeds its own, as before."""
+    from retrieve import prewarm_session_queries
+    vl = MagicMock()
+    vl.warm_query_cache.side_effect = lambda texts: len(texts)
+    assert prewarm_session_queries(vl, iter(["q1", "q2", "q1", ""])) == 2
+    vl.warm_query_cache.assert_called_once_with(["q1", "q2"])
+    vl.warm_query_cache.side_effect = RuntimeError("embedding service down")
+    assert prewarm_session_queries(vl, ["q1"]) == 0
+    assert prewarm_session_queries(None, ["q1"]) == 0
+    vl.warm_query_cache.reset_mock()
+    assert prewarm_session_queries(vl, []) == 0
+    vl.warm_query_cache.assert_not_called()
+
+
+def test_fault_and_population_searches_share_one_loop():
+    """REFAC-36: same shape either way — first tag wins on a shared chunk, the
+    query rides along, a failed search is skipped."""
+    from retrieve import FAULT_PREFERRED_TYPES, build_fault_query, fetch_fault_chunks
+    vl = MagicMock()
+    vl.similarity_search.side_effect = [[_c(1, 30, 0.7)], RuntimeError("down"), [_c(1, 30, 0.6), _c(2, 30, 0.5)]]
+    out = fetch_fault_chunks(vl, ["a_b", "c", "d"], "advanced", top_k=5)
+    assert [(c["id"], c["fault"]) for c in out] == [(1, "a_b"), (2, "d")]
+    assert out[1]["retrieval_query"] == build_fault_query("d", "advanced")
+    assert all(c.kwargs["preferred_chunk_types"] == FAULT_PREFERRED_TYPES and c.kwargs["top_k"] == 5
+               for c in vl.similarity_search.call_args_list)
 
 
 def test_failed_population_search_is_skipped():

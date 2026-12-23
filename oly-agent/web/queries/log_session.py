@@ -1,14 +1,24 @@
 # web/queries/log_session.py
-"""DB queries for session logging."""
+"""DB queries for session logging, and the log page's view of them."""
 
+from dataclasses import dataclass
 from datetime import date, timedelta
 
+from competition_day import warmup_plan
 from web.formparse import MAX_REASONABLE_FLOAT, parse_text
 from web.formparse import parse_float as _float  # noqa: F401 (WEB-L4)
 from web.formparse import parse_int as _int
 from web.options import FIELD_BOUNDS, LOG_MAKE_RATE_PCT_RANGE, LOG_RPE_RANGE, MAX_KG, MAX_LOG_SETS
+from web.units import entered_kg, shown_weight
 
-from shared.constants import EXERCISE_NAME_MAX_CHARS, MAX_LOG_BACKFILL_DAYS
+from shared.constants import EXERCISE_NAME_MAX_CHARS, LB_PER_KG, MAX_LOG_BACKFILL_DAYS
+from shared.exercise_mapping import is_competition_lift, is_warmup_set, lift_family
+
+# BUG-49: a logged max attempt this many times the current max (or, with none
+# recorded, the prescribed attempt) is a typo or the wrong unit — pounds typed
+# as kilos is 2.2× — so it is logged but not promoted. The maxes form still
+# takes it from an athlete who means it.
+MAX_PROMOTION_RATIO = 1.25
 
 
 def _bounded(v, bounds) -> float | None:
@@ -30,6 +40,39 @@ def _make_rate(v) -> float | None:
     return pct / 100.0 if pct is not None else None
 
 
+def shown_makes(make_rate, reps) -> tuple[int, int] | None:
+    """A stored make rate as (made, attempted) over the logged reps — out of
+    100 when no reps were stored; None when no make rate was logged."""
+    if make_rate is None:
+        return None
+    total = sum(reps or []) or 100
+    return round(float(make_rate) * total), total
+
+
+def _entered_make_rate(form: dict, reps: list[int], stored: dict | None = None) -> float | None:
+    """The 0–1 make rate a form states (UX-43).
+
+    The page asks "made __ of __"; `makes` blank means not logged (NULL, never
+    100 %), `attempts` blank means the reps entered. More makes than attempts is
+    dropped like any out-of-range value. Resubmitting the pair the page showed
+    for `stored` keeps its rate exactly. A form without `makes` is an older one
+    and sends `make_rate` in per cent."""
+    if "makes" not in form:
+        return _make_rate(form.get("make_rate"))
+    makes = _int(form.get("makes"), lo=0)
+    attempts = _int(form.get("attempts"), lo=1) or sum(reps)
+    if makes is None or makes > attempts:
+        return None
+    if stored and (makes, attempts) == shown_makes(stored.get("make_rate"), stored.get("reps_per_set")):
+        return float(stored["make_rate"])
+    return makes / attempts if attempts else None
+
+
+def _entered_weight(form: dict, *shown_kg) -> float | None:
+    """The form's load in kg: `weight_kg` is in the form's `unit` (UX-28)."""
+    return _weight(entered_kg(_weight(form.get("weight_kg")), form.get("unit"), *shown_kg))
+
+
 def _weight(v) -> float | None:
     """A load in kg: None when blank, unparseable or negative (BUG-50). No
     MAX_KG here — a leg press can pass it, and `maybe_promote_max` holds a
@@ -41,9 +84,10 @@ def _sets(v) -> int | None:
     return _int(v, lo=1, hi=MAX_LOG_SETS)
 
 
-def _bodyweight(v) -> float | None:
+def _bodyweight(form: dict) -> float | None:
+    """The form's bodyweight, typed in its `unit`, as kg."""
     b = FIELD_BOUNDS["bodyweight_kg"]
-    return _bounded(v, (b["min"], b["max"]))
+    return _bounded(entered_kg(_float(form.get("bodyweight")), form.get("unit")), (b["min"], b["max"]))
 
 
 def _parse_reps(raw) -> list[int]:
@@ -91,9 +135,11 @@ async def get_session_with_exercises(conn, session_id: int) -> dict | None:
         """
         SELECT ps.id, ps.week_number, ps.day_number, ps.session_label,
                ps.estimated_duration_minutes, ps.focus_area, ps.program_id,
-               gp.name AS program_name, gp.athlete_id
+               gp.name AS program_name, gp.athlete_id,
+               a.exercise_preferences -> 'prefs' ->> 'warmups' AS warmups
         FROM program_sessions ps
         JOIN generated_programs gp ON gp.id = ps.program_id
+        JOIN athletes a ON a.id = gp.athlete_id
         WHERE ps.id = $1
         """,
         session_id,
@@ -105,7 +151,8 @@ async def get_session_with_exercises(conn, session_id: int) -> dict | None:
         conn,
         """
         SELECT id, exercise_order, exercise_name, sets, reps,
-               intensity_pct, absolute_weight_kg, rest_seconds, rpe_target, complex_id, notes
+               intensity_pct, intensity_reference, absolute_weight_kg, rest_seconds, rpe_target,
+               is_max_attempt, selection_rationale, complex_id, notes
         FROM session_exercises
         WHERE session_id = $1
         ORDER BY exercise_order
@@ -151,19 +198,21 @@ async def update_exercise_log(conn, tle_id: int, form: dict, log_id: int):
     """
     from web.async_db import async_execute, async_fetch_one
 
-    weight_kg = _weight(form.get("weight_kg"))
     rpe = _rpe(form.get("rpe"))
-    make_rate = _make_rate(form.get("make_rate"))
-
     reps_per_set = _parse_reps(form.get("reps_per_set"))
 
     # Fetch stored prescribed values to recompute deviations
     existing = await async_fetch_one(
         conn,
-        "SELECT prescribed_weight_kg, session_exercise_id FROM training_log_exercises WHERE id = $1 AND log_id = $2",
+        """
+        SELECT prescribed_weight_kg, session_exercise_id, weight_kg, make_rate, reps_per_set
+        FROM training_log_exercises WHERE id = $1 AND log_id = $2
+        """,
         tle_id, log_id,
     )
     prescribed_weight = float(existing["prescribed_weight_kg"]) if existing and existing["prescribed_weight_kg"] else None
+    weight_kg = _entered_weight(form, (existing or {}).get("weight_kg"), prescribed_weight)
+    make_rate = _entered_make_rate(form, reps_per_set, existing)
     prescribed_rpe = None
     if existing and existing["session_exercise_id"]:
         se = await async_fetch_one(
@@ -205,13 +254,30 @@ async def get_log_by_id(conn, log_id: int) -> dict | None:
     return await async_fetch_one(conn, "SELECT * FROM training_logs WHERE id = $1", log_id)
 
 
-async def delete_exercise_log(conn, tle_id: int, log_id: int):
-    from web.async_db import async_execute
+async def delete_exercise_log(conn, tle_id: int, log_id: int) -> bool:
+    """Remove an entry. When that leaves the session's log with nothing in it,
+    the log goes too (True): the first save created it (UX-17), so undoing a
+    mistaken tap must not leave the session counted as trained, or closed to a
+    swap, a regenerate and a re-dose."""
+    from web.async_db import async_execute, async_fetch_one
     await async_execute(
         conn,
         "DELETE FROM training_log_exercises WHERE id = $1 AND log_id = $2",
         tle_id, log_id,
     )
+    emptied = await async_fetch_one(
+        conn,
+        """
+        DELETE FROM training_logs tl
+        WHERE tl.id = $1 AND tl.session_id IS NOT NULL
+          AND num_nonnulls(tl.overall_rpe, tl.session_duration_minutes, tl.bodyweight_kg,
+                           tl.sleep_quality, tl.stress_level, tl.athlete_notes) = 0
+          AND NOT EXISTS (SELECT 1 FROM training_log_exercises WHERE log_id = tl.id)
+        RETURNING tl.id
+        """,
+        log_id,
+    )
+    return emptied is not None
 
 
 async def get_logged_exercises(conn, log_id: int) -> list[dict]:
@@ -260,7 +326,7 @@ async def create_session_log(conn, athlete_id: int, session_id: int, form: dict,
         log_date,
         _rpe(form.get("overall_rpe")),
         _int(form.get("duration"), lo=1),
-        _bodyweight(form.get("bodyweight")),
+        _bodyweight(form),
         # CHECK (BETWEEN 1 AND 5) — out-of-range stores NULL, not a 500 (audit2-L3)
         _int(form.get("sleep_quality"), lo=1, hi=5),
         _int(form.get("stress_level"), lo=1, hi=5),
@@ -268,34 +334,47 @@ async def create_session_log(conn, athlete_id: int, session_id: int, form: dict,
     )
 
 
+@dataclass(frozen=True)
+class MaxAttempt:
+    """What a logged max attempt did to the athlete's max: `promoted`, or a lift
+    too far above `reference_kg` to believe (BUG-49), which the page asks the
+    athlete to confirm."""
+    exercise_name: str
+    weight_kg: float
+    reference_kg: float | None      # the previous max, or the prescribed attempt when none was recorded
+    promoted: bool
+    first: bool = False             # no max was recorded for the lift before
+
+
 async def maybe_promote_max(
     conn, athlete_id: int, session_exercise_id: int, weight_kg: float, log_date: date,
     make_rate: float | None = None,
-) -> bool:
+) -> MaxAttempt | None:
     """If this session exercise is a max attempt, upsert athlete_maxes when weight is a new PR.
 
     Every later program's kg loads come from that row, so a weight is promoted
     only when it was plausibly lifted (BUG-12): not when the logged make rate is
     0 (a miss — None means "not logged" and still promotes), not above `MAX_KG`
     (the bound the maxes form applies; the log form has none, so 1050 typed for
-    105.0 went in). `log_date` is the training log's date, not the server's
-    today. Returns True if a new max was recorded.
+    105.0 went in), and not above `MAX_PROMOTION_RATIO` × the current max
+    (BUG-49). `log_date` is the training log's date, not the server's today.
+    None when there is nothing to tell: no max attempt, a miss, or no PR.
     """
     from web.async_db import async_fetch_one
     from web.queries.program import _write_athlete_max
 
-    if not weight_kg or weight_kg <= 0 or weight_kg > MAX_KG:
-        return False
+    if not weight_kg or weight_kg <= 0:
+        return None
     if make_rate is not None and make_rate <= 0:
-        return False
+        return None
 
     se = await async_fetch_one(
         conn,
-        "SELECT exercise_id, is_max_attempt FROM session_exercises WHERE id = $1",
+        "SELECT exercise_id, is_max_attempt, exercise_name, absolute_weight_kg FROM session_exercises WHERE id = $1",
         session_exercise_id,
     )
     if not se or not se["is_max_attempt"] or not se["exercise_id"]:
-        return False
+        return None
 
     exercise_id = se["exercise_id"]
 
@@ -305,13 +384,157 @@ async def maybe_promote_max(
         athlete_id, exercise_id,
     )
     if current and float(current["weight_kg"]) >= weight_kg:
-        return False
+        return None
 
-    await _write_athlete_max(
-        conn, athlete_id, exercise_id, weight_kg, log_date,
-        notes="Auto-promoted from max testing session",
+    raw_reference = current["weight_kg"] if current else se.get("absolute_weight_kg")
+    reference = float(raw_reference) if raw_reference else None
+    plausible = weight_kg <= MAX_KG and (reference is None or weight_kg <= reference * MAX_PROMOTION_RATIO)
+    if plausible:
+        await _write_athlete_max(
+            conn, athlete_id, exercise_id, weight_kg, log_date,
+            notes="Auto-promoted from max testing session",
+        )
+    return MaxAttempt(se.get("exercise_name") or "this lift", weight_kg, reference, plausible, first=not current)
+
+
+async def ensure_session_log(conn, athlete_id: int, session_id: int, log_date: date) -> dict:
+    """The session's training log, created on the first exercise save (UX-17).
+
+    An existing log comes back unchanged — `create_session_log` would blank its
+    RPE and wellness. The no-op update locks the row until the request commits,
+    so a double-tapped "As prescribed" waits here and then sees the first tap's
+    entry instead of adding a second."""
+    from web.async_db import async_fetch_one
+    row = await async_fetch_one(
+        conn,
+        """
+        INSERT INTO training_logs (athlete_id, session_id, log_date)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (session_id) WHERE session_id IS NOT NULL DO UPDATE
+            SET log_date = training_logs.log_date
+        RETURNING *
+        """,
+        athlete_id, session_id, log_date,
     )
-    return True
+    if row is None:
+        raise RuntimeError(f"no training log came back for session {session_id}")
+    return row
+
+
+# ── The log page's view ───────────────────────────────────────────────────────
+
+def _number(v) -> str:
+    """A form value: "" for none / 0, no trailing ".0"."""
+    return f"{float(v):g}" if v else ""
+
+
+def prescribed_form(ex: dict) -> dict[str, str]:
+    """The form "✓ As prescribed" stands for: the row's own sets, reps and load,
+    in kg. No RPE and no make rate — the tap measures neither, and the target
+    stored as the actual RPE would read as a deviation of 0 (NULL is skipped)."""
+    return {
+        "sets_completed": str(ex["sets"]),
+        "reps_per_set": ",".join([str(ex["reps"])] * int(ex["sets"])),
+        "weight_kg": _number(ex.get("absolute_weight_kg")),
+    }
+
+
+def blank_fields(unit: str) -> dict[str, str]:
+    """The extra-exercise form's values, and the keys every other form has."""
+    return {"unit": unit, **dict.fromkeys(
+        ("sets_completed", "reps_per_set", "weight_kg", "rpe", "makes", "attempts", "notes"), "")}
+
+
+def prescription_fields(ex: dict, unit: str) -> dict[str, str]:
+    """The Edit form's starting values for an exercise not logged yet. RPE starts
+    blank, or saving a changed weight would store the target as the athlete's."""
+    weight = ex.get("absolute_weight_kg")
+    return {**blank_fields(unit), **prescribed_form(ex),
+            "weight_kg": _number(shown_weight(weight, unit)) if weight else ""}
+
+
+def entry_fields(tle: dict, unit: str) -> dict[str, str]:
+    """The Edit form's starting values for a logged entry."""
+    makes = shown_makes(tle.get("make_rate"), tle.get("reps_per_set"))
+    weight = tle.get("weight_kg")
+    return {
+        "unit": unit,
+        "sets_completed": str(tle.get("sets_completed") or ""),
+        "reps_per_set": ",".join(str(r) for r in tle.get("reps_per_set") or []),
+        "weight_kg": _number(shown_weight(weight, unit)) if weight else "",
+        "rpe": _number(tle.get("rpe")),
+        "makes": str(makes[0]) if makes else "",
+        "attempts": str(makes[1]) if makes else "",
+        "notes": tle.get("technical_notes") or "",
+    }
+
+
+def warmup_ramps(session: dict) -> dict[int, list[dict]]:
+    """FEAT-14: session exercise id → warm-up sets up to that row's load, for
+    the first working row of each competition-lift family.
+
+    Only for an athlete who warms up on their own (`prefs.warmups` = own): the
+    other programs write the warm-ups as rows. `competition_day`'s ladder runs
+    from 50 % of the max to just under the working load. A family with a
+    written warm-up row, and a max-test session, already have theirs."""
+    exercises = session.get("exercises") or []
+    if session.get("warmups") != "own" or any(ex.get("is_max_attempt") for ex in exercises):
+        return {}
+    ramps: dict[int, list[dict]] = {}
+    seen: set[str] = set()
+    for ex in exercises:
+        ref, pct, kg = ex.get("intensity_reference"), ex.get("intensity_pct"), ex.get("absolute_weight_kg")
+        family = lift_family(ref)
+        if family is None or family in seen or ex.get("complex_id") or not is_competition_lift(ex["exercise_name"], ref):
+            continue
+        if not pct or not kg:
+            continue
+        seen.add(family)
+        if is_warmup_set(ref, pct):
+            continue
+        lift = "snatch" if family == "snatch" else "clean_and_jerk"
+        best = float(kg) / (float(pct) / 100)
+        ramps[ex["id"]] = [w for w in warmup_plan(lift, best, float(kg)) if w["kg"] < float(kg)]
+    return ramps
+
+
+def shown_bodyweight(log: dict | None, unit: str) -> str:
+    """The logged bodyweight for the form, to 0.1 in either unit."""
+    kg = (log or {}).get("bodyweight_kg")
+    if not kg:
+        return ""
+    return _number(round(float(kg) * LB_PER_KG, 1) if unit == "lb" else kg)
+
+
+def entry_view(tle: dict, unit: str) -> dict:
+    return {**tle, "fields": entry_fields(tle, unit)}
+
+
+def log_view(session: dict | None, logged: list[dict], unit: str) -> dict:
+    """What the log page shows: one row per prescribed exercise with its logged
+    entries, then the entries that belong to no row (extras, or everything once
+    the program is deleted)."""
+    exercises = (session or {}).get("exercises") or []
+    ramps = warmup_ramps(session) if session else {}
+    entries = [entry_view(tle, unit) for tle in logged]
+    rows = []
+    for ex in exercises:
+        ref = ex.get("intensity_reference")
+        rows.append({
+            **ex,
+            "entries": [t for t in entries if t.get("session_exercise_id") == ex["id"]],
+            "fields": prescription_fields(ex, unit),
+            "ramp": ramps.get(ex["id"]),
+            "is_warmup": is_competition_lift(ex["exercise_name"], ref) and is_warmup_set(ref, ex.get("intensity_pct")),
+        })
+    ids = {ex["id"] for ex in exercises}
+    return {
+        "rows": rows,
+        "extras": [t for t in entries if t.get("session_exercise_id") not in ids],
+        "done": sum(1 for r in rows if r["entries"]),
+        "unit": unit,
+        "blank": blank_fields(unit),
+    }
 
 
 async def update_session_log(conn, log_id: int, form: dict, today: date | None = None):
@@ -332,7 +555,7 @@ async def update_session_log(conn, log_id: int, form: dict, today: date | None =
         log_date,
         _rpe(form.get("overall_rpe")),
         _int(form.get("duration"), lo=1),
-        _bodyweight(form.get("bodyweight")),
+        _bodyweight(form),
         _int(form.get("sleep_quality"), lo=1, hi=5),
         _int(form.get("stress_level"), lo=1, hi=5),
         form.get("notes") or None,
@@ -365,16 +588,16 @@ async def create_exercise_log(conn, log_id: int, form: dict) -> int:
     # name the row instead of storing a blank one (WEB-L12).
     exercise_name = parse_text(form.get("exercise_name"), EXERCISE_NAME_MAX_CHARS,
                                default="Unnamed exercise")
-    weight_kg = _weight(form.get("weight_kg"))
     rpe = _rpe(form.get("rpe"))
-    prescribed_weight = _weight(form.get("prescribed_weight_kg"))
+    prescribed_weight = _weight(form.get("prescribed_weight_kg"))    # always kg, whatever the form's unit
+    weight_kg = _entered_weight(form, prescribed_weight)
     # a hidden field the client fills — bounded like rpe, or the deviation
     # overflows rpe_deviation NUMERIC(3,1)
     prescribed_rpe = _rpe(form.get("prescribed_rpe"))
 
     reps_per_set = _parse_reps(form.get("reps_per_set"))
 
-    make_rate = _make_rate(form.get("make_rate"))
+    make_rate = _entered_make_rate(form, reps_per_set)
 
     weight_deviation = round(weight_kg - prescribed_weight, 2) if (weight_kg and prescribed_weight) else None
     rpe_deviation = round(rpe - prescribed_rpe, 1) if (rpe and prescribed_rpe) else None

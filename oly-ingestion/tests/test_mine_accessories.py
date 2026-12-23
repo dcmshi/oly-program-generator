@@ -243,6 +243,31 @@ def test_insertable_after_a_library_check_needs_the_library():
     assert insertable([listed, unlisted], min_sources=2) == [listed, unlisted]
 
 
+def test_a_batch_costs_what_was_billed_or_the_full_estimate(monkeypatch):
+    """UTIL-3: the bill when the reply has one, else an estimate that counts the
+    cache tokens and the service tier."""
+    from types import SimpleNamespace
+
+    import mine_accessories as ma
+
+    import shared.llm
+
+    usage = {"input_tokens": 1000, "output_tokens": 100}
+
+    def cost(model, **extra):
+        reply = SimpleNamespace(content=[SimpleNamespace(type="text", text='{"mentions": []}')], stop_reason="end_turn",
+                                usage=SimpleNamespace(**usage, **extra))
+        monkeypatch.setattr(shared.llm, "create_message_growing", lambda *a, **kw: reply)
+        return ma._extract_batch(None, model, [(1, "Rows and planks.", [5])])[1]
+
+    haiku = "claude-haiku-4-5-20251001"
+    assert cost(haiku, model_extra={"cost": 0.0123}) == 0.0123
+    assert cost(haiku) == shared.llm.estimate_cost(1000, 100, haiku)
+    assert cost(haiku, cache_read_input_tokens=5000) == shared.llm.estimate_cost(1000, 100, haiku, cache_read_tokens=5000)
+    assert cost("openai/gpt-6.1-sol", service_tier="default") == \
+        shared.llm.estimate_cost(1000, 100, "openai/gpt-6.1-sol", service_tier="default")
+
+
 def test_batch_key_names_every_chunk_in_the_batch():
     """BUG-71: "<first id>-<last id>" matched a batch with other members after a
     quarantine change, and --resume skipped its new chunks."""

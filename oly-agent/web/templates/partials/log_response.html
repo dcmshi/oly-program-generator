@@ -1,0 +1,33 @@
+{# Every HTMX answer of the log page: `main` replaces the target; the status line
+   and the progress count sit in the sticky bar, outside anything swapped, so a
+   screen reader hears them (UX-54). A tab without them ignores the extras. #}
+{% include main %}
+<div id="log-status" hx-swap-oob="innerHTML">
+  {% if attempt %}
+  {% if attempt.promoted %}
+  <div class="mb-2 px-3 py-2 bg-amber-50 border border-amber-200 rounded-lg">
+    <p class="text-sm font-semibold text-amber-800"><span aria-hidden="true">🏆</span> New PR — {{ attempt.exercise_name }}: {{ attempt.weight_kg | fmt_weight }}</p>
+    <p class="text-xs text-amber-700">
+      {% if attempt.first %}First recorded max.{% else %}{{ (attempt.weight_kg - attempt.reference_kg) | fmt_weight_delta }} from {{ attempt.reference_kg | fmt_weight }}.{% endif %}
+      It is your current max now.
+    </p>
+  </div>
+  {% else %}
+  <div class="mb-2 px-3 py-2 bg-amber-50 border border-amber-200 rounded-lg">
+    <p class="text-sm font-semibold text-amber-800">{{ attempt.exercise_name }} max not updated</p>
+    <p class="text-xs text-amber-700">
+      {{ attempt.weight_kg | fmt_weight }} is far above {% if attempt.reference_kg %}{{ attempt.reference_kg | fmt_weight }}{% else %}any plausible lift{% endif %}. Check the entry;
+      if it is right, <a href="/" class="underline">set the max on the dashboard</a>.
+    </p>
+  </div>
+  {% endif %}
+  {% elif notice %}
+  <p class="text-sm text-green-800">✓ {{ notice }}</p>
+  {% endif %}
+  {% if makes_dropped %}
+  <p class="text-sm text-amber-800">The make rate wasn't saved: more lifts made than attempted.</p>
+  {% endif %}
+</div>
+{% if view %}
+<span id="log-progress" hx-swap-oob="innerHTML">{% include "partials/log_progress.html" %}</span>
+{% endif %}

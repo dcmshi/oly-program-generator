@@ -1,0 +1,42 @@
+{# The sets / reps / load / RPE / makes / notes inputs, shared by a prescribed
+   row's Edit form, a logged entry's and the extra-exercise form. `f` holds the
+   starting values (queries/log_session: prescription_fields, entry_fields) and
+   `pid` keeps the ids of repeated forms apart. The load is in the viewer's unit;
+   the hidden `unit` tells the server which one that was (UX-28). #}
+<input type="hidden" name="unit" value="{{ f.unit }}">
+<div>
+  <label for="{{ pid }}-sets" class="field-label">Sets</label>
+  <input type="number" name="sets_completed" id="{{ pid }}-sets" inputmode="numeric" min="1" max="999" required
+         value="{{ f.sets_completed }}" class="field w-full">
+</div>
+<div>
+  <label for="{{ pid }}-reps" class="field-label">Reps per set</label>
+  <input type="text" name="reps_per_set" id="{{ pid }}-reps" placeholder="3,3,3"
+         value="{{ f.reps_per_set }}" class="field w-full">
+</div>
+<div>
+  <label for="{{ pid }}-weight" class="field-label">Weight ({{ f.unit }})</label>
+  <input type="number" name="weight_kg" id="{{ pid }}-weight" inputmode="decimal" min="0" step="any"
+         value="{{ f.weight_kg }}" class="field w-full">
+</div>
+<div>
+  <label for="{{ pid }}-rpe" class="field-label">RPE (optional)</label>
+  <input type="number" name="rpe" id="{{ pid }}-rpe" inputmode="decimal" min="1" max="10" step="0.5"
+         value="{{ f.rpe }}" class="field w-full">
+</div>
+<div>
+  {# UX-43: blank "made" stores no make rate; blank "of" means the reps above #}
+  <label for="{{ pid }}-makes" class="field-label">Lifts made (optional)</label>
+  <div class="flex items-center gap-2">
+    <input type="number" name="makes" id="{{ pid }}-makes" inputmode="numeric" min="0" max="999"
+           value="{{ f.makes }}" class="field w-full min-w-0">
+    <span class="text-sm text-ink-muted">of</span>
+    <input type="number" name="attempts" inputmode="numeric" min="1" max="9999" placeholder="all reps"
+           aria-label="Lifts attempted; blank means all the reps" value="{{ f.attempts }}" class="field w-full min-w-0">
+  </div>
+</div>
+<div>
+  <label for="{{ pid }}-notes" class="field-label">Notes (optional)</label>
+  <input type="text" name="technical_notes" id="{{ pid }}-notes" placeholder="e.g. missed jerk catch"
+         value="{{ f.notes }}" class="field w-full">
+</div>

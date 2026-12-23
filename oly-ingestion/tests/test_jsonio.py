@@ -137,6 +137,32 @@ def test_the_chunk_dedup_key_is_pinned():
     assert len({content_hash(t) for t in ("a", "a ", "a\n", "a\r\n")}) == 4
 
 
+def test_the_loader_and_the_section_processor_use_the_pinned_dedup_key():
+    from unittest.mock import MagicMock
+
+    from loaders.vector_loader import VectorLoader
+    from processors.chunker import Chunk
+    from processors.section_processor import SectionProcessor
+
+    digests = ["ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+               "4a99557e4033c3539de2eb65472017cad5f9557f7a0625a09f1c3f6e2ba69c4c"]
+    chunks = [Chunk(content="[Source: A] abc", raw_content="abc"), Chunk(content="[Source: A] é", raw_content="é")]
+    vl = VectorLoader.__new__(VectorLoader)
+    vl.conn = MagicMock()
+    cur = vl.conn.cursor.return_value
+    cur.fetchall.return_value = []
+    vl._embed_batch = lambda texts: [[0.0] for _ in texts]
+    assert list(vl.embed_new_chunks(chunks)) == digests
+
+    cur.fetchall.return_value = [(h, n) for n, h in enumerate(digests)]     # both stored already
+    assert vl.load_chunks(chunks, source_id=7) == 0
+    processor = SectionProcessor.__new__(SectionProcessor)
+    processor.vector_loader = vl
+    assert processor.unstored_chunks(chunks) == []
+    looked_up = [c.args[1] for c in cur.execute.call_args_list if "content_hash = ANY" in c.args[0]]
+    assert looked_up == [(digests,)] * 3
+
+
 def test_short_and_file_hashes_agree_with_the_text_hash(tmp_path):
     f = tmp_path / "f"
     f.write_bytes(b"x" * 200_000)                     # more than one read block

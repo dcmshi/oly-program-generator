@@ -21,8 +21,10 @@ Checks, one function each, run in this order by validate_session (AUD-6):
 
 from collections import Counter
 
-from complexes import comp_reps_per_set, counts_as_competition_lift, reps_for_prilepin
+from complexes import counts_as_competition_lift, reps_for_prilepin
+from exercise_rows import intensity_pct
 from models import ValidationResult, WeekTarget
+from volume import session_comp_reps
 
 from shared.constants import (
     DEFAULT_SESSION_DURATION_MINUTES,
@@ -34,15 +36,19 @@ from shared.constants import (
     PRILEPIN_PER_SET_SEVERITY,
     RPE_FLOOR_BY_INTENSITY,
     SESSION_DURATION_TOLERANCE,
-    SQUAT_MAX_REFS,
     STORABLE_INTENSITY_PCT_MAX,
     STRENGTH_CURVE_TOLERANCE_PCT,
     SUPRAMAX_INTENSITY_WARN_PCT,
     WARMUP_INTENSITY_CUTOFF_PCT,
-    WARMUP_VOLUME_EXCLUSION_PCT,
     WEEKLY_REP_BUDGET_TOLERANCE,
 )
-from shared.exercise_mapping import COMP_LIFT_REFS, is_accessory, is_competition_lift, is_warmup_set, lift_family
+from shared.exercise_mapping import (
+    is_accessory,
+    is_competition_lift,
+    is_warmup_set,
+    lift_family,
+    strength_category,  # moved there (REFAC-41); still importable from here
+)
 from shared.formulas import estimate_session_minutes
 from shared.prilepin import get_prilepin_data, get_prilepin_zone
 
@@ -56,19 +62,6 @@ _LIMITER_KEYWORDS: dict[str, list[str]] = {
     "clean_limited":        ["clean"],
     "positional_strength":  ["pause", "tempo", "slow"],
 }
-
-
-def _numeric_pct(ex: dict) -> float | None:
-    """intensity_pct as float, or None when absent/non-numeric.
-
-    Check 0 files the "not numeric" error; the later checks must not crash on
-    the same value before the ValidationResult is returned (audit2-L3).
-    """
-    try:
-        pct = ex.get("intensity_pct")
-        return float(pct) if pct is not None else None
-    except (TypeError, ValueError):
-        return None
 
 
 def _check_db_constraints(session_exercises: list[dict], errors: list[str]) -> None:
@@ -146,34 +139,6 @@ def _check_db_constraints(session_exercises: list[dict], errors: list[str]) -> N
             seen_orders.add(order_val)
 
 
-def _session_comp_lift_reps(session_exercises: list[dict]) -> dict[str, int]:
-    """Working competition-lift reps per Prilepin zone for this session."""
-    comp_lift_reps: dict[str, int] = {}
-    for ex in session_exercises:
-        # a complex counts by its competition-lift components (PLAN-3a)
-        if not counts_as_competition_lift(ex):
-            continue
-        pct = _numeric_pct(ex)
-        if not pct:
-            continue
-        # Warmup ramping isn't training volume: the prompt MANDATES 2-3 warmup
-        # sets at 50-60% before each comp lift, and counting the 55-60 ones
-        # against Prilepin/weekly working budgets made well-formed sessions
-        # warn routinely (audit2-L2). Only the mandated band is excluded —
-        # 61-65% working sets still count toward the 55-65 zone (audit3-M1).
-        if pct <= WARMUP_VOLUME_EXCLUSION_PCT:
-            continue
-        zone = get_prilepin_zone(pct)
-        if zone is None:
-            continue
-        try:
-            total = int(ex.get("sets") or 0) * comp_reps_per_set(ex)
-        except (TypeError, ValueError):
-            continue  # Check 0 already errored on the malformed field
-        comp_lift_reps[zone] = comp_lift_reps.get(zone, 0) + total
-    return comp_lift_reps
-
-
 def _check_prilepin_session_volume(comp_lift_reps: dict[str, int], errors: list[str],
                                    warnings: list[str]) -> None:
     """Check 1: Prilepin's per-session volume compliance.
@@ -238,7 +203,7 @@ def _check_intensity_envelope(session_exercises: list[dict], week_target: dict,
     intensity_ceiling = week_target.get("intensity_ceiling", 100)
     intensity_floor = week_target.get("intensity_floor", 0)
     for ex in session_exercises:
-        pct = _numeric_pct(ex)
+        pct = intensity_pct(ex)
         if pct is None:
             continue
         comp_lift = counts_as_competition_lift(ex)
@@ -271,7 +236,7 @@ def _check_reps_per_set(session_exercises: list[dict], errors: list[str], warnin
     for ex in session_exercises:
         if not counts_as_competition_lift(ex):
             continue
-        pct = _numeric_pct(ex) or 0
+        pct = intensity_pct(ex) or 0
         # a complex: the largest competition-lift component (the Snatch ×1 in
         # Snatch + OHS 1+2), not the complex's 3 total reps (PLAN-3a)
         reps = reps_for_prilepin(ex)
@@ -335,11 +300,11 @@ def _check_warmup_order(session_exercises: list[dict], warnings: list[str]) -> N
         fam = lift_family(ex.get("intensity_reference"))
         if fam is None or not is_competition_lift(ex.get("exercise_name"), ex.get("intensity_reference")):
             continue
-        if not is_warmup_set(ex.get("intensity_reference"), _numeric_pct(ex)):
+        if not is_warmup_set(ex.get("intensity_reference"), intensity_pct(ex)):
             first_working.setdefault(fam, ex.get("exercise_order") or 0)
     for ex in ordered:
         fam = lift_family(ex.get("intensity_reference"))
-        if (fam in first_working and is_warmup_set(ex.get("intensity_reference"), _numeric_pct(ex))
+        if (fam in first_working and is_warmup_set(ex.get("intensity_reference"), intensity_pct(ex))
                 and (ex.get("exercise_order") or 0) > first_working[fam]):
             warnings.append(
                 f"{ex.get('exercise_name')}: warm-up set ordered after the {fam} family's first working set "
@@ -384,7 +349,7 @@ def _check_rpe_vs_intensity(session_exercises: list[dict], warnings: list[str]) 
     low RPE to a heavy set it likely miscalibrated the prescription.
     """
     for ex in session_exercises:
-        pct = _numeric_pct(ex) or 0
+        pct = intensity_pct(ex) or 0
         rpe = ex.get("rpe_target")
         if rpe is None or pct == 0:
             continue
@@ -446,22 +411,6 @@ def _check_strength_limiters(session_exercises: list[dict], athlete: dict, warni
             )
 
 
-
-def strength_category(ex: dict) -> str | None:
-    """"squat" (loaded off a squat max), "pull" (off a competition lift), else None.
-    Complexes and overhead squats are excluded — they are not strength work."""
-    if ex.get("complex"):
-        return None
-    name = (ex.get("exercise_name") or "").lower()
-    ref = ex.get("intensity_reference")
-    if "squat" in name and "overhead" not in name and ref in SQUAT_MAX_REFS:
-        return "squat"
-    is_pull = ("pull" in name or "deadlift" in name) and "pull-up" not in name and "pullup" not in name
-    if is_pull and ref in COMP_LIFT_REFS:
-        return "pull"
-    return None
-
-
 def _check_strength_curve(session_exercises: list[dict], week_target: dict, warnings: list[str]) -> None:
     """Check 13: squats / pulls vs the week's strength-curve band (PLAN-3c).
 
@@ -471,7 +420,7 @@ def _check_strength_curve(session_exercises: list[dict], week_target: dict, warn
     for ex in session_exercises:
         cat = strength_category(ex)
         band = bands.get(cat) if cat else None
-        pct = _numeric_pct(ex)
+        pct = intensity_pct(ex)
         if not band or pct is None or pct <= WARMUP_INTENSITY_CUTOFF_PCT:
             continue
         lo, hi = band["floor"] - STRENGTH_CURVE_TOLERANCE_PCT, band["ceiling"] + STRENGTH_CURVE_TOLERANCE_PCT
@@ -541,7 +490,7 @@ def validate_session(
     errors: list[str] = []
     warnings: list[str] = []
     _check_db_constraints(session_exercises, errors)
-    comp_lift_reps = _session_comp_lift_reps(session_exercises)
+    comp_lift_reps = session_comp_reps(session_exercises)
     # Prilepin's per-session zone caps belong to the Prilepin table; under the
     # Medvedev table the weekly budget (check 2) governs volume (PLAN-3d).
     if (week_target or {}).get("volume_table", "prilepin") == "prilepin":

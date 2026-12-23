@@ -7,7 +7,7 @@ each scanned book with an OCR cache, the 5-page ingest group (aligned like
 `_extract_with_vision`'s groups) whose cached text holds the most digits — the
 tables are where a transcription loses a program — and the group nearest the
 book's median length with the fewest digits (prose). Each group goes through
-`PDFExtractor._ocr_request` / `_ocr_response_pages`, the ingest's own request
+`PDFExtractor.ocr_request` / `ocr_response_pages`, the ingest's own request
 and page splitter; only `vision_model` changes.
 
 There is no ground truth for a scan, so pages are scored the way the OCR-QA
@@ -43,11 +43,14 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent))
+from paths import SOURCES_DIR, ocr_cache_path
+
+from shared.constants import OCR_PAGES_PER_REQUEST
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-GROUP = 5                      # = pdf_extractor._VISION_BATCH_SIZE
+GROUP = OCR_PAGES_PER_REQUEST  # the page groups an ingest sends
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)?")
 
 
@@ -80,11 +83,9 @@ def majority_numbers(texts: list[str]) -> Counter:
 # ── Page selection ───────────────────────────────────────────
 
 def scanned_books() -> list[tuple[Path, dict]]:
-    from extractors.ocr_cache import CACHE_DIRNAME, file_sha256
-    root = Path(__file__).parent / "sources"
     out = []
-    for pdf in sorted(root.glob("*.pdf")):
-        cache = root / CACHE_DIRNAME / f"{file_sha256(pdf)}.json"
+    for pdf in sorted(SOURCES_DIR.glob("*.pdf")):
+        cache = ocr_cache_path(pdf)
         if cache.exists():
             out.append((pdf, json.loads(cache.read_text(encoding="utf-8"))))
     return out
@@ -126,11 +127,9 @@ def run_model(model: str, books: list[tuple[Path, dict]], plan: list[dict], reas
     from extractors.pdf_extractor import PDFExtractor
 
     from shared.llm import (
-        billed_cost,
         create_llm_client,
         create_message_growing,
-        estimate_cost,
-        served_tier,
+        response_cost,
         usage_tokens,
     )
 
@@ -149,32 +148,28 @@ def run_model(model: str, books: list[tuple[Path, dict]], plan: list[dict], reas
         try:
             with fitz.open(by_name[g["book"]]) as doc:
                 if split_spreads:
-                    from extractors.spreads import spread_gutters
-                    ext._gutters = spread_gutters(doc, len(doc))
-                params = ext._ocr_request(doc, start, end)
+                    ext.detect_spreads(doc, len(doc))
+                params = ext.ocr_request(doc, start, end)
             if reasoning == "default":
                 params.pop("thinking", None)
                 params.pop("output_config", None)
-            msg = create_message_growing(ext._client, label=f"compare OCR {model_id} {g['label']}",
+            msg = create_message_growing(ext.client, label=f"compare OCR {model_id} {g['label']}",
                                          spend_role="ocr_compare", **params)
             stop_reason = getattr(msg, "stop_reason", None)
             ext.refused_pages = set()
-            pages = ext._ocr_response_pages(msg, start, end)   # a decline comes back as blank pages
+            pages = ext.ocr_response_pages(msg, start, end)   # a decline comes back as blank pages
             declined = bool(ext.refused_pages)
             u = usage_tokens(msg.usage)
-            billed = billed_cost(msg.usage)
-            cost = billed if billed is not None else estimate_cost(
-                u["input"], u["output"], model_id, service_tier=served_tier(msg.usage),
-                cache_read_tokens=u["cache_read"], cache_creation_tokens=u["cache_creation"])
+            cost, billed = response_cost(msg, model_id)
             error = None
         except Exception as e:                           # noqa: BLE001 — a failed group is a result
-            pages, u, cost, billed, error = [""] * GROUP, {"input": 0, "output": 0}, 0.0, None, str(e)
+            pages, u, cost, billed, error = [""] * GROUP, {"input": 0, "output": 0}, 0.0, False, str(e)
             stop_reason, declined = None, False
         dt = time.perf_counter() - t0
         groups.append({"label": g["label"], "pages": pages, "latency_s": round(dt, 1),
                        "stop_reason": stop_reason, "declined": declined,
                        "input_tokens": u["input"], "output_tokens": u["output"],
-                       "cost_usd": round(cost, 4), "cost_billed": billed is not None, "error": error})
+                       "cost_usd": round(cost, 4), "cost_billed": billed, "error": error})
         if checkpoint is not None and error is None:     # a failed group is re-run on --resume
             checkpoint.put(key, groups[-1])
         logger.info(f"{model_id} {g['label']}: {sum(1 for p in pages if p.strip())}/{GROUP} pages, "

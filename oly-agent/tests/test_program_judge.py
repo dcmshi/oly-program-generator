@@ -27,6 +27,7 @@ from eval.program_judge import (
     parse_compare,
     render_session,
 )
+from tests.factories import exercise
 
 from shared.checkpoint import Checkpoint
 
@@ -36,8 +37,7 @@ _SNAPSHOT = {"name": "Real Person", "email": "someone@example.com", "notes": "pr
 
 
 def _ex(name, sets, reps, pct, ref=None, why=""):
-    return {"exercise_name": name, "sets": sets, "reps": reps, "intensity_pct": pct,
-            "intensity_reference": ref, "selection_rationale": why}
+    return exercise(name, sets, reps, pct, ref, selection_rationale=why)
 
 
 def _view(pid, coach=None, sessions=None, rsets=None, texts=None, rationale="# Rationale\nVolume builds."):

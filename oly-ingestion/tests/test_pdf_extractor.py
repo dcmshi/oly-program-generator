@@ -19,7 +19,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-_INTEGRATION = os.getenv("INTEGRATION_TESTS", "").lower() in ("1", "true")
+_INTEGRATION = any(os.getenv(v, "").lower() in ("1", "true") for v in ("INTEGRATION_TESTS", "INTEGRATION_PAID"))
 
 
 class _Skip(Exception):
@@ -296,7 +296,7 @@ def test_vision_batch_mode_sends_one_message_batch_and_keeps_page_order():
             "pages-6-7": BatchRequestFailed("pages-6-7", "errored"),
         }
 
-    with patch.object(extractor, "_ocr_request", side_effect=fake_request), \
+    with patch.object(extractor, "ocr_request", side_effect=fake_request), \
          patch("extractors.pdf_extractor.run_message_batch", side_effect=fake_batch):
         pages = extractor._ocr_groups_batched(doc, [(0, 5), (5, 7)])
 
@@ -316,7 +316,7 @@ def test_vision_sync_path_grows_the_budget_on_truncation():
     client = MagicMock()
     client.messages.create.side_effect = [cut, ok]
     extractor = PDFExtractor(anthropic_client=client, vision_model="claude-sonnet-5")
-    with patch.object(extractor, "_ocr_request", return_value={"model": "claude-sonnet-5", "max_tokens": 8192, "messages": []}):
+    with patch.object(extractor, "ocr_request", return_value={"model": "claude-sonnet-5", "max_tokens": 8192, "messages": []}):
         assert extractor._ocr_batch(MagicMock(), 0, 1) == ["hello"]
     assert [c.kwargs["max_tokens"] for c in client.messages.create.call_args_list] == [8192, 16384]
     assert client.messages.create.call_args.kwargs["model"] == "claude-sonnet-5"
@@ -625,6 +625,19 @@ def test_vision_model_is_required():
     assert PDFExtractor(vision_model="moonshotai/kimi-k3")._vision_model == "moonshotai/kimi-k3"
 
 
+def test_the_public_names_and_their_old_private_aliases_agree():
+    """REFAC-20 / 29: `client` (once `anthropic_client=`) and the request
+    builder / reply parser the compare harness drives."""
+    client = MagicMock()
+    assert PDFExtractor(client, vision_model="m").client is client
+    assert PDFExtractor(anthropic_client=client, vision_model="m").client is client
+    assert PDFExtractor._ocr_request is PDFExtractor.ocr_request
+    assert PDFExtractor._ocr_response_pages is PDFExtractor.ocr_response_pages
+    ex = PDFExtractor(vision_model="m")
+    with patch("extractors.spreads.spread_gutters", return_value={2: 0.5}):
+        assert ex.detect_spreads(MagicMock(), 3) == {2: 0.5} == ex._gutters
+
+
 def test_declined_ocr_group_becomes_blank_pages_not_text():
     """MODEL-4: Sonnet 5.5 answered a transcription request with "I can't
     transcribe these pages …" (stop_reason end_turn). Stored as page text it
@@ -741,7 +754,7 @@ def test_pages_of_a_failed_batch_group_are_not_cached_as_blank(tmp_path):
         type="text", text="".join(f"=== Page {i} ===\n{_LONG_TEXT}\n" for i in range(1, 5)) + "=== Page 5 ===\n")])
     replies = {"pages-1-5": ok, "pages-6-7": BatchRequestFailed("pages-6-7", "errored")}
     with _vision_doc(7), patch("extractors.ocr_cache.CACHE_DIRNAME", "cache"), \
-         patch.object(ex, "_ocr_request", return_value={}), patch.object(ex, "_page_has_ink", return_value=False), \
+         patch.object(ex, "ocr_request", return_value={}), patch.object(ex, "_page_has_ink", return_value=False), \
          patch.object(ex, "_gate_view", return_value=""), \
          patch("extractors.pdf_extractor.run_message_batch", return_value=replies):
         ex._extract_with_vision(pdf)

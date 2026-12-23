@@ -95,11 +95,10 @@ def test_apply_rejects_a_past_meet_date():
 
 def test_plan_forced_phase_skips_the_decision_tree_and_the_meet_date():
     from plan import plan
-    from tests.test_plan import _FakeSettings
     ctx = _ctx(previous_program={"id": 1, "phase": "accumulation", "outcome_summary": {}}, weeks_to_competition=20)
     with patch("plan.fetch_all", return_value=[]):
-        p = plan(ctx, None, _FakeSettings(), duration_weeks=5, phase="intensification")
-        default = plan(ctx, None, _FakeSettings(), phase="realization")
+        p = plan(ctx, None, duration_weeks=5, phase="intensification")
+        default = plan(ctx, None, phase="realization")
     assert p.phase == "intensification" and p.duration_weeks == 5 and len(p.weekly_targets) == 5
     assert default.phase == "realization" and default.duration_weeks >= 1
 
@@ -115,12 +114,11 @@ def test_intensity_cap_validates_its_range():
 
 def test_plan_intensity_cap_clamps_every_week_ceiling_and_floor():
     from plan import plan
-    from tests.test_plan import _FakeSettings
     ctx = _ctx(previous_program={"id": 1, "phase": "intensification", "outcome_summary": {}})
     with patch("plan.fetch_all", return_value=[]):
-        free = plan(ctx, None, _FakeSettings(), phase="realization")
-        capped = plan(ctx, None, _FakeSettings(), phase="realization", intensity_cap=85)
-        block = plan(ctx, None, _FakeSettings(), block={"phase": "realization", "weeks": 3}, intensity_cap=85)
+        free = plan(ctx, None, phase="realization")
+        capped = plan(ctx, None, phase="realization", intensity_cap=85)
+        block = plan(ctx, None, block={"phase": "realization", "weeks": 3}, intensity_cap=85)
     assert max(w.intensity_ceiling for w in free.weekly_targets) > 85      # the phase runs above the cap
     for p in (capped, block):
         assert all(w.intensity_ceiling <= 85 and w.intensity_floor <= w.intensity_ceiling for w in p.weekly_targets)
@@ -136,16 +134,15 @@ def test_max_test_is_skipped_under_a_cap_below_100():
 
     import orchestrator
     from plan import plan
-    from tests.test_plan import _FakeSettings
     ctx = _ctx(previous_program={"id": 1, "phase": "intensification", "outcome_summary": {}})
     ctx.athlete["exercise_preferences"]["prefs"]["max_test"] = "always"
     with patch("plan.fetch_all", return_value=[]):
-        p = plan(ctx, None, _FakeSettings(), phase="realization")
+        p = plan(ctx, None, phase="realization")
     for cap, expected in ((90, 0), (100, 1), (None, 1)):
         c = dataclasses.replace(ctx, coach_constraints={"intensity_cap": cap} if cap else None)
         sessions: list[dict] = []
-        with patch.object(orchestrator, "_build_max_test_session", return_value=[]), \
-             patch.object(orchestrator, "_save_session", return_value=7):
+        with patch.object(orchestrator, "build_max_test_session", return_value=[]), \
+             patch.object(orchestrator, "save_session", return_value=7):
             orchestrator._add_max_test_session(None, 1, c, p, {}, sessions)
         assert len(sessions) == expected, cap
 
@@ -258,8 +255,7 @@ def test_lowest_intensity_cap_still_counts_working_sets():
     pass. The lowest cap the range allows must leave a working set at the cap counted."""
     from plan import plan
     from program_audit import comp_reps
-    from tests.test_plan import _FakeSettings
-    from validate import _session_comp_lift_reps
+    from volume import session_comp_reps
 
     from shared.constants import INTENSITY_CAP_RANGE, WARMUP_VOLUME_EXCLUSION_PCT
     from shared.exercise_mapping import is_warmup_set
@@ -267,12 +263,12 @@ def test_lowest_intensity_cap_still_counts_working_sets():
     assert lowest > WARMUP_VOLUME_EXCLUSION_PCT
     ctx = _ctx()
     with patch("plan.fetch_all", return_value=[]):
-        capped = plan(ctx, None, _FakeSettings(), phase="accumulation", intensity_cap=lowest)
+        capped = plan(ctx, None, phase="accumulation", intensity_cap=lowest)
     assert max(w.intensity_ceiling for w in capped.weekly_targets) == lowest
     working = [{"exercise_name": "Snatch", "sets": 5, "reps": 3, "intensity_pct": float(lowest),
                 "intensity_reference": "snatch"}]
     assert comp_reps(working) == 15                                  # the audit's weekly volume
-    assert sum(_session_comp_lift_reps(working).values()) == 15      # the validator's session volume
+    assert sum(session_comp_reps(working).values()) == 15      # the validator's session volume
     assert not is_warmup_set("snatch", lowest)
 
 

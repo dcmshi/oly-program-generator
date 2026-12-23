@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-_INTEGRATION = os.getenv("INTEGRATION_TESTS", "").lower() in ("1", "true")
+_INTEGRATION = any(os.getenv(v, "").lower() in ("1", "true") for v in ("INTEGRATION_TESTS", "INTEGRATION_DB"))
 
 
 class _Skip(Exception):

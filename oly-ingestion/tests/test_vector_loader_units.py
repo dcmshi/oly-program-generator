@@ -359,6 +359,37 @@ def test_query_embedding_cache_is_shared_by_loaders_and_threads():
         assert all(v == [0.1, 0.2] for v in pool.map(lambda i: first._embed(f"q{i % 20}"), range(400)))
     assert len(VectorLoader._query_cache) <= 8
 
+
+def test_warm_query_cache_embeds_only_what_is_missing_in_one_call():
+    """PERF-4: a program's session queries go out together, and the searches
+    then find them. A provider with its own query encoding is left alone."""
+    from loaders.embedders import Embedder
+
+    class _Plain(Embedder):
+        provider = "openai"
+        calls: list[list[str]] = []
+
+        def embed_documents(self, texts):
+            self.calls.append(list(texts))
+            return [[float(len(t))] for t in texts]
+
+    class _WithInstruction(_Plain):
+        def embed_query(self, text):
+            return [0.5]
+
+    vl = VectorLoader.__new__(VectorLoader)
+    vl.embedder = _Plain("m", 1)
+    assert vl._embed("a") == [1.0]
+    assert vl.warm_query_cache(["a", "bb", "ccc", "bb"]) == 2
+    assert _Plain.calls == [["a"], ["bb", "ccc"]]
+    assert vl._embed("ccc") == [3.0] and vl.warm_query_cache(["a", "bb"]) == 0
+    assert len(_Plain.calls) == 2, "every query was served from the cache"
+
+    vl.embedder = _WithInstruction("n", 1)
+    assert vl.warm_query_cache(["a"]) == 0 and len(_Plain.calls) == 2
+    assert vl._embed("a") == [0.5]
+
+
 # ── Dedup provenance (RAG-L5) ────────────────────────────────────────────────
 
 def _loading_loader(existing_rows):
@@ -467,6 +498,31 @@ def test_only_new_chunks_are_embedded_and_duplicates_still_get_provenance():
     assert vl.last_skipped_count == 2 and embedded == ["[Source: A] text 0", "[Source: A] text 2"]
     prov = [c.args[1] for c in cur.execute.call_args_list if "INTO chunk_sources" in c.args[0]]
     assert prov == [(4242, 7), (999, 7, 1000, 7)]
+
+
+def test_vectors_embedded_ahead_are_stored_without_a_second_call():
+    """PERF-19: `embed_new_chunks` embeds what several sections hold in one call
+    — nothing stored, repeated or empty — and `load_chunks(vectors=…)` embeds
+    only what is missing from it."""
+    import hashlib
+
+    vl, cur, Chunk = _loading_loader([(hashlib.sha256(b"text 1").hexdigest(), 4242)])
+    calls = []
+    vl._embed_batch = lambda texts: calls.append(texts) or [[float(t[-1]), 0.0] for t in texts]
+    chunks = _numbered_chunks(Chunk, 3)
+    vectors = vl.embed_new_chunks([*chunks, chunks[0], Chunk(content=" ", raw_content="blank")])
+    assert calls == [["[Source: A] text 0", "[Source: A] text 2"]]
+    assert sorted(v[0] for v in vectors.values()) == [0.0, 2.0]
+    assert not any("INSERT" in c.args[0] for c in cur.execute.call_args_list)
+
+    cur.fetchall.return_value = []
+    assert vl.load_chunks([chunks[0], chunks[2]], source_id=7, vectors=vectors) == 2
+    assert len(calls) == 1                                                   # nothing embedded twice
+    insert = next(c.args[1] for c in cur.execute.call_args_list if "INTO knowledge_chunks" in c.args[0])
+    assert insert[3::13] == [[0.0, 0.0], [2.0, 0.0]]                       # each chunk got its own vector
+    cur.fetchall.return_value = []
+    assert vl.load_chunks(_numbered_chunks(Chunk, 4)[2:], source_id=7, vectors=vectors) == 2
+    assert calls[1:] == [["[Source: A] text 3"]]
 
 
 def test_a_failed_batch_keeps_the_committed_ones_and_does_not_commit():

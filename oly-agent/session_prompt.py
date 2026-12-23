@@ -20,13 +20,16 @@ from collections import Counter
 
 from coach import coach_prompt_section
 from complexes import complex_line
+from demographics import demographics_line
 from models import (
     AthleteContext,
     BlockAnchor,
+    ProgramPlan,
     RetrievalContext,
     SessionTemplate,
     WeekTarget,
 )
+from prefs import training_preferences
 from principle_matcher import prompt_recommendation
 from pydantic import ValidationError
 from schemas import OutcomeSummary
@@ -44,11 +47,13 @@ from shared.constants import (
     PROMPT_CACHE_MIN_CHARS,
     PROMPT_LENGTH_WARN_CHARS,
     PROMPT_STATIC_DYNAMIC_MARKER,
+    RECENT_LOG_DAYS,
     SNIPPET_MAX_CHARS,
 )
 from shared.excerpt import focused_excerpt
 from shared.exercise_mapping import is_accessory
 from shared.prilepin import PRILEPIN_ZONES, get_prilepin_data
+from shared.volume_tables import medvedev_distribution_lines
 
 logger = logging.getLogger(__name__)
 
@@ -269,7 +274,7 @@ def _block_template_section(block_template: str | None, day_number: int,
 
     Week N is generated without week N−1 (weeks run concurrently), so the
     anchor is the first week of its wave — week 1, or the week after a
-    mid-block deload (DOG-2e); see orchestrator._run_weeks for the trade-off.
+    mid-block deload (DOG-2e); see week_scheduler.run_weeks for the trade-off.
     `new_wave` marks that post-deload week itself: it sees the previous
     wave's anchor and is told to keep the structure but rotate the variants.
     With the defaults the text is exactly the pre-DOG-2e section."""
@@ -338,7 +343,7 @@ You MUST NOT:
 - Prescribe the same accessory exercise (back extensions, presses, rows, RDLs, core work) in more than {MAX_ACCESSORY_SESSIONS_PER_WEEK} sessions of a week — vary accessories across the week"""
 
 
-def _athlete_profile_section(athlete_context: AthleteContext, sessions_per_week: int | None) -> str:
+def _athlete_profile_section(athlete_context: AthleteContext, sessions_per_week: int) -> str:
     athlete = athlete_context.athlete
     faults_str = ", ".join(athlete_context.technical_faults) or "none identified"
     injuries_str = ", ".join(athlete_context.injuries) or "none"
@@ -348,7 +353,6 @@ def _athlete_profile_section(athlete_context: AthleteContext, sessions_per_week:
     available_equipment = athlete.get("available_equipment") or []
     equipment_str = ", ".join(available_equipment) if available_equipment else "standard (barbell, plates, rack)"
     # AUD-5: sex / age band / bodyweight / class — program-level, so static prefix.
-    from demographics import demographics_line
     demographics = demographics_line(athlete_context)
     demographics_line_str = f"\n{demographics}" if demographics else ""
     # Only when set, so the golden prompts (and every athlete without it) are unchanged.
@@ -358,7 +362,7 @@ def _athlete_profile_section(athlete_context: AthleteContext, sessions_per_week:
     return f"""## Athlete Profile
 Name: {athlete['name']}
 Level: {athlete_context.level}{demographics_line_str}
-Sessions/week: {sessions_per_week or athlete_context.sessions_per_week}
+Sessions/week: {sessions_per_week}
 Session duration: {athlete.get('session_duration_minutes', DEFAULT_SESSION_DURATION_MINUTES)} min
 Lift emphasis: {lift_emphasis} (snatch_biased = more snatch volume/variants; cj_biased = more C&J volume/variants; balanced = equal)
 Strength limiters: {strength_limiters_str}
@@ -448,7 +452,8 @@ def _previous_program_section(prev_prog: dict | None) -> str:
                 f"reduce intensity on those lifts 3–5% below the week ceiling."
             )
     prev_lines += [
-        f"  Avg RPE deviation: {outcome.avg_rpe_deviation:+.2f}",
+        "  Avg RPE deviation: "
+        f"{'not logged' if outcome.avg_rpe_deviation is None else format(outcome.avg_rpe_deviation, '+.2f')}",
         f"  RPE trend: {outcome.rpe_trend}",
         f"  Make rate trend: {outcome.make_rate_trend}",
     ]
@@ -464,7 +469,7 @@ def _recent_training_section(recent_logs) -> str:
     lines = summarize_recent_logs(recent_logs)
     if not lines:
         return ""                                       # DOG-2n: no empty section
-    return "## Recent Training (last 14 days)\n" + "\n".join(lines)
+    return f"## Recent Training (last {RECENT_LOG_DAYS} days)\n" + "\n".join(lines)
 
 
 def _available_exercises_section(available_exercises: list[dict]) -> str:
@@ -549,10 +554,9 @@ def _deload_rule(week_target: WeekTarget, deload_style: str) -> str:
             "prioritize movement quality over load")
 
 
-def _program_plan_body(phase: str, week_number: int, duration_weeks: int,
-                       week_target: WeekTarget, deload_rule: str) -> str:
+def _program_plan_body(plan: ProgramPlan, week_target: WeekTarget, deload_rule: str) -> str:
     """The Program Plan lines — the heading itself is PROMPT_STATIC_DYNAMIC_MARKER."""
-    return f"""Phase: {phase} — Week {week_number} of {duration_weeks}
+    return f"""Phase: {plan.phase} — Week {week_target.week_number} of {plan.duration_weeks}
 Intensity range: {week_target.intensity_floor}% – {week_target.intensity_ceiling}%
 Intensity ceiling (hard limit for competition lifts): {week_target.intensity_ceiling}%
 Volume modifier: {week_target.volume_modifier:.2f} (1.0 = baseline)
@@ -565,10 +569,10 @@ def _reps_per_set_line(week_target: WeekTarget) -> str:
     range when the plan set one (CLASSIC_LIFT_REPS_PER_SET), and their
     variants theirs (VARIANT_LIFT_REPS_PER_SET, DOSE-1a)."""
     lo, hi = week_target.reps_per_set_range[0], week_target.reps_per_set_range[1]
-    classic = getattr(week_target, "classic_reps_per_set_range", None)
+    classic = week_target.classic_reps_per_set_range
     if not classic:
         return f"Reps per set (comp lifts): {lo}–{hi}"
-    variant = getattr(week_target, "variant_reps_per_set_range", None)
+    variant = week_target.variant_reps_per_set_range
     if variant:
         lo, hi = variant[0], variant[1]
     return (f"Reps per set: {classic[0]}–{classic[1]} on the snatch, clean and jerk "
@@ -578,7 +582,7 @@ def _reps_per_set_line(week_target: WeekTarget) -> str:
 
 def _strength_curve_lines(week_target: WeekTarget) -> str:
     """The week's squat / pull bands (PLAN-3c), or "" for a WeekTarget without them."""
-    st = getattr(week_target, "strength_targets", None) or {}
+    st = week_target.strength_targets or {}
     lines = []
     for key, label in (("squat", "Squats (% of the squat max)"), ("pull", "Pulls (% of the lift's max)")):
         band = st.get(key)
@@ -601,9 +605,9 @@ def _session_template_section(session_template: SessionTemplate, session_rep_tar
     ]
     if session_template.secondary_movements:
         lines.append(f"Supporting work: {', '.join(session_template.secondary_movements)}")
-    families = getattr(session_template, "accessory_families", None) or []
-    if families:
-        lines.append(f"Accessories (after the main work, one exercise per family): {', '.join(families)}")
+    if session_template.accessory_families:
+        lines.append("Accessories (after the main work, one exercise per family): "
+                     + ", ".join(session_template.accessory_families))
     if session_template.notes:
         lines.append(f"Session note: {session_template.notes}")
     if is_deload:
@@ -617,8 +621,7 @@ def _session_template_section(session_template: SessionTemplate, session_rep_tar
 def _volume_table_section(week_target: WeekTarget, phase: str) -> str:
     """Prilepin's chart, or Medvedyev's zone distribution when the athlete
     chose that volume table (PLAN-3d)."""
-    if getattr(week_target, "volume_table", "prilepin") == "medvedev":
-        from shared.volume_tables import medvedev_distribution_lines
+    if week_target.volume_table == "medvedev":
         return "## Volume Table (Medvedyev)\n" + "\n".join(medvedev_distribution_lines(phase))
     return _prilepin_section(week_target)
 
@@ -753,25 +756,52 @@ def _warn_if_prompt_large(prompt: str, week_number: int, day_number: int) -> Non
         )
 
 
+class SessionPrompt(str):
+    """A session prompt that remembers where its cached prefix ends (REFAC-43).
+
+    It is the whole text — so it logs, stores and compares like any string —
+    built from `static` (the same for every session of a program) and `dynamic`
+    (from PROMPT_STATIC_DYNAMIC_MARKER on). Appending text, as a repair retry
+    does, extends the dynamic part."""
+
+    static: str
+    dynamic: str
+
+    def __new__(cls, static: str, dynamic: str) -> "SessionPrompt":
+        self = super().__new__(cls, static + dynamic)
+        self.static, self.dynamic = static, dynamic
+        return self
+
+    def __add__(self, suffix: str) -> "SessionPrompt":
+        return SessionPrompt(self.static, self.dynamic + suffix)
+
+    @property
+    def text(self) -> str:
+        return self.static + self.dynamic
+
+
 def build_session_prompt(
     athlete_context: AthleteContext,
+    plan: ProgramPlan,
     week_target: WeekTarget,
     session_template: SessionTemplate,
     retrieval_context: RetrievalContext,
-    week_number: int,
-    duration_weeks: int,
     already_prescribed: list[dict],
     session_rep_target: int,
     cumulative_comp_reps: int,
     effective_maxes: dict[str, float] | None = None,
-    phase: str = "unspecified",
-    sessions_per_week: int | None = None,
     active_principles: list[dict] | None = None,
     context_chunks: list[dict] | None = None,
     block_anchor: BlockAnchor | None = None,
     session_note: str | None = None,
-) -> str:
+) -> SessionPrompt:
     """Assemble the full prompt for one session generation call.
+
+    plan gives the phase, the block length and the sessions per week — the
+    PLAN's actual day count, not the athlete's preference: the template
+    distribution may have fallen back to a different frequency, and the prompt
+    must describe the program being generated (audit2-L4). The week is
+    week_target.week_number.
 
     session_note (FEAT-1) is a regenerate request for this one slot — the
     version being replaced and the coach's change — rendered as the last
@@ -782,7 +812,7 @@ def build_session_prompt(
     built by its own `_*_section` helper and joined by a blank line (RAG-L3).
 
     block_anchor (models.BlockAnchor) carries the anchor week's same-day
-    sessions in compact form (``orchestrator.summarize_block_template``),
+    sessions in compact form (``week_scheduler.summarize_block_template``),
     passed for weeks 2..N so exercise selection stays consistent across the
     block (AUD-4). It is week/session-level text, so it renders below
     PROMPT_STATIC_DYNAMIC_MARKER; no anchor, or no template for this day,
@@ -790,12 +820,6 @@ def build_session_prompt(
     week after a mid-block deload for the rest of that wave — and `new_wave`
     marks a post-deload wave's first week, which is shown the previous anchor
     and asked to rotate variants (DOG-2e).
-
-    sessions_per_week is the PLAN's actual day count — the template
-    distribution may have fallen back to a different frequency than the
-    athlete's preference, and the prompt must describe the program being
-    generated, not the preference (audit2-L4). Falls back to the athlete's
-    value when not provided.
 
     active_principles is the per-session selection from
     `principle_matcher.select_principles` (RAG-H3) — only rules whose every
@@ -812,44 +836,41 @@ def build_session_prompt(
     if active_principles is None:
         active_principles = retrieval_context.active_principles
     # PLAN-2 §3.4 / §3.5: warm-up and deload rules follow the athlete's preferences.
-    from plan import training_preferences
     prefs = training_preferences(athlete_context.athlete)
     display_maxes = effective_maxes if effective_maxes is not None else athlete_context.maxes
 
     static = "\n\n".join(s for s in [
         _rules_section(prefs["warmups"]),
-        _athlete_profile_section(athlete_context, sessions_per_week),
+        _athlete_profile_section(athlete_context, plan.sessions_per_week),
         _maxes_section(display_maxes, _projected_lifts(athlete_context, effective_maxes)),
         _ratios_section(display_maxes),
         _previous_program_section(athlete_context.previous_program),
         _recent_training_section(athlete_context.recent_logs),
         _available_exercises_section(retrieval_context.available_exercises),
-        _available_complexes_section(getattr(retrieval_context, "available_complexes", None)),
+        _available_complexes_section(retrieval_context.available_complexes),
         _fault_correction_section(athlete_context.technical_faults, retrieval_context.fault_exercises),
         _avoid_section(athlete_context.athlete),
         _substitutions_section(retrieval_context.available_substitutions),
         # COACH-1: program-level, so above the marker; "" (omitted) on a normal run
-        coach_prompt_section(getattr(athlete_context, "coach_note", None),
-                             getattr(athlete_context, "coach_constraints", None)),
+        coach_prompt_section(athlete_context.coach_note, athlete_context.coach_constraints),
     ] if s)
     anchor = block_anchor or BlockAnchor()
     block_section = _block_template_section(anchor.templates.get(session_template.day_number),
                                             session_template.day_number, anchor.week, anchor.new_wave).strip("\n")
     dynamic = "\n\n".join(s for s in [
-        _program_plan_body(phase, week_number, duration_weeks, week_target,
-                           _deload_rule(week_target, prefs["deload_style"])),
+        _program_plan_body(plan, week_target, _deload_rule(week_target, prefs["deload_style"])),
         _session_template_section(session_template, session_rep_target, bool(week_target.is_deload)),
         block_section,
-        _volume_table_section(week_target, phase),
+        _volume_table_section(week_target, plan.phase),
         _already_prescribed_section(already_prescribed, week_target, cumulative_comp_reps),
         _principles_section(active_principles),
         _programming_context_section(list(context_chunks or [])[:MAX_CONTEXT_CHUNKS]),
-        _templates_section(retrieval_context.template_references, week_number),
+        _templates_section(retrieval_context.template_references, week_target.week_number),
         _session_note_section(session_note),
         _INSTRUCTIONS_SECTION,
     ] if s)
-    prompt = static + PROMPT_STATIC_DYNAMIC_MARKER + dynamic
-    _warn_if_prompt_large(prompt, week_number, session_template.day_number)
+    prompt = SessionPrompt(static, PROMPT_STATIC_DYNAMIC_MARKER + dynamic)
+    _warn_if_prompt_large(prompt, week_target.week_number, session_template.day_number)
     return prompt
 
 
@@ -860,7 +881,10 @@ def split_prompt_for_caching(prompt: str) -> tuple[str, str]:
     PROMPT_STATIC_DYNAMIC_MARKER — everything before `## Program Plan` is the
     same for all sessions of a program (rules, athlete, maxes, history,
     exercise catalogue, avoid list, substitutions); everything from there on is
-    per week / per session. Returns ("", prompt) when the marker is absent."""
+    per week / per session. A SessionPrompt knows its split; a plain string
+    (a stored prompt) is split at the marker, ("", prompt) when it has none."""
+    if isinstance(prompt, SessionPrompt):
+        return prompt.static, prompt.dynamic
     idx = prompt.find(PROMPT_STATIC_DYNAMIC_MARKER)
     if idx < 0:
         return "", prompt

@@ -22,7 +22,8 @@ from shared.db import execute_returning, fetch_all
 from shared.formulas import estimate_session_minutes
 
 # Account / bookkeeping columns kept out of generated_programs.athlete_snapshot.
-SNAPSHOT_EXCLUDE = frozenset({"created_at", "updated_at", "password_hash", "username", "is_admin"})
+SNAPSHOT_EXCLUDE = frozenset({"created_at", "updated_at", "password_hash", "username", "is_admin",
+                              "session_version"})
 
 # Every session_exercises column a writer may set, in INSERT order, with the
 # default a writer that doesn't know the field gets.

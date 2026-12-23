@@ -37,6 +37,7 @@ from shared.constants import (
     EMBED_REQUEST_TIMEOUT_S,
     EMBED_RETRY_AFTER_MAX_S,
 )
+from shared.retry import backoff_delay, parse_retry_after
 from shared.spend import record_embedding
 
 logger = logging.getLogger(__name__)
@@ -75,16 +76,6 @@ class Embedder(ABC):
         return self.embed_documents([text])[0]
 
 
-def _retry_after_s(exc: Exception) -> float | None:
-    """The Retry-After an error reply carries, in seconds, else None (no reply,
-    no header, or an HTTP date)."""
-    headers = getattr(getattr(exc, "response", None), "headers", None) or {}
-    try:
-        return float(headers.get("retry-after") or 0) or None
-    except (TypeError, ValueError):
-        return None
-
-
 class _OpenAIStyleEmbedder(Embedder):
     """Shared body for the OpenAI API and any OpenAI-compatible endpoint.
 
@@ -107,17 +98,18 @@ class _OpenAIStyleEmbedder(Embedder):
         for i in range(0, len(texts), EMBED_BATCH_SIZE):
             batch = texts[i:i + EMBED_BATCH_SIZE]
             logger.info(f"  Embedding batch {i // EMBED_BATCH_SIZE + 1} ({len(batch)} texts)")
-            for attempt in range(EMBED_REQUEST_ATTEMPTS):
+            for attempt in range(1, EMBED_REQUEST_ATTEMPTS + 1):
                 try:
                     response = self.client.embeddings.create(model=self.model_name, input=batch, **self._kwargs())
                     record_embedding(self.model_name, getattr(response, "usage", None))
                     out.extend(item.embedding for item in response.data)
                     break
                 except retryable as e:
-                    retry_after = _retry_after_s(e) or 0.0
-                    if attempt == EMBED_REQUEST_ATTEMPTS - 1 or retry_after > EMBED_RETRY_AFTER_MAX_S:
+                    # no response on a timeout / connection error
+                    retry_after = parse_retry_after(getattr(getattr(e, "response", None), "headers", None))
+                    if attempt == EMBED_REQUEST_ATTEMPTS or (retry_after or 0.0) > EMBED_RETRY_AFTER_MAX_S:
                         raise
-                    wait = max(2.0 ** attempt, retry_after)
+                    wait = backoff_delay(attempt, retry_after, base=1.0)
                     logger.warning(f"  Embedding call failed ({type(e).__name__}), retrying in {wait:.0f}s...")
                     time.sleep(wait)
         return fit_dimension(out, self.dim) if out else out

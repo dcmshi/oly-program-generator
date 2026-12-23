@@ -17,13 +17,13 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from explain import _build_explain_prompt, explain
 from models import AthleteContext, ProgramPlan, SessionTemplate, WeekTarget
 
+from shared.config import Settings
+
 # ── Fixtures ────────────────────────────────────────────────────────────────
 
-class _FakeSettings:
-    explanation_model = "claude-sonnet-4-6"
-    explanation_temperature = 0.7
-    max_generation_retries = 2
-    retry_delay_seconds = 0.0
+def _settings(**overrides):
+    return Settings(**{"explanation_model": "claude-sonnet-4-6", "explanation_temperature": 0.7,
+                       "max_generation_retries": 2, "retry_delay_seconds": 0.0, **overrides})
 
 def _ctx(level="intermediate", faults=None, weeks_to_comp=None, goal="general_strength",
          sessions_per_week=4):
@@ -55,7 +55,7 @@ def _plan(phase="accumulation", duration_weeks=4, deload_week=4):
     return ProgramPlan(
         phase=phase, duration_weeks=duration_weeks, sessions_per_week=4,
         deload_week=deload_week, weekly_targets=weekly_targets,
-        session_templates=session_templates, active_principles=[], supporting_chunks=[],
+        session_templates=session_templates, active_principles=[],
     )
 
 def _sessions():
@@ -133,7 +133,7 @@ def test_explain_returns_rationale_text():
 
     # explain returns (rationale, input_tokens, output_tokens) so the
     # orchestrator can count its spend (AGT-L7)
-    rationale, in_tok, out_tok, _cost = explain(_ctx(), _plan(), _sessions(), mock_client, _FakeSettings())
+    rationale, in_tok, out_tok, _cost = explain(_ctx(), _plan(), _sessions(), mock_client, _settings())
     assert rationale == "This is the rationale."
     assert (in_tok, out_tok) == (100, 50)
 
@@ -144,7 +144,7 @@ def test_explain_calls_llm_with_correct_model():
     mock_response.usage = MagicMock(input_tokens=50, output_tokens=30)
     mock_client.messages.create.return_value = mock_response
 
-    explain(_ctx(), _plan(), _sessions(), mock_client, _FakeSettings())
+    explain(_ctx(), _plan(), _sessions(), mock_client, _settings())
     call_kwargs = mock_client.messages.create.call_args[1]
     assert call_kwargs["model"] == "claude-sonnet-4-6"
 
@@ -155,7 +155,7 @@ def test_explain_makes_no_call_past_the_deadline_and_bounds_one_near_it():
     import time as _time
 
     mock_client = MagicMock()
-    rationale, in_tok, out_tok, cost = explain(_ctx(), _plan(), _sessions(), mock_client, _FakeSettings(),
+    rationale, in_tok, out_tok, cost = explain(_ctx(), _plan(), _sessions(), mock_client, _settings(),
                                                deadline=_time.monotonic() - 1)
     assert rationale.startswith("[Rationale generation failed") and "deadline" in rationale
     assert (in_tok, out_tok, cost) == (0, 0, 0.0)
@@ -165,7 +165,7 @@ def test_explain_makes_no_call_past_the_deadline_and_bounds_one_near_it():
     mock_response.content = [MagicMock(text="Rationale.")]
     mock_response.usage = MagicMock(input_tokens=50, output_tokens=30)
     mock_client.messages.create.return_value = mock_response
-    rationale, *_ = explain(_ctx(), _plan(), _sessions(), mock_client, _FakeSettings(),
+    rationale, *_ = explain(_ctx(), _plan(), _sessions(), mock_client, _settings(),
                             deadline=_time.monotonic() + 20)
     assert rationale == "Rationale."
     assert 0 < mock_client.messages.create.call_args.kwargs["timeout"] <= 20
@@ -175,7 +175,7 @@ def test_explain_returns_error_string_on_llm_failure():
     mock_client = MagicMock()
     mock_client.messages.create.side_effect = RuntimeError("API down")
 
-    rationale, in_tok, out_tok, _cost = explain(_ctx(), _plan(), _sessions(), mock_client, _FakeSettings())
+    rationale, in_tok, out_tok, _cost = explain(_ctx(), _plan(), _sessions(), mock_client, _settings())
     assert "failed" in rationale.lower() or "error" in rationale.lower()
     assert (in_tok, out_tok) == (0, 0)
 
@@ -187,11 +187,8 @@ def test_explain_returns_error_string_on_llm_failure():
 def test_explain_drops_temperature_and_reads_text_blocks_on_opus_5():
     from types import SimpleNamespace
 
-    class _V5Settings(_FakeSettings):
-        explanation_model = "claude-opus-5"
-        explanation_thinking = "adaptive"
-        explanation_effort = "medium"
-        explanation_max_tokens = 2048
+    v5 = _settings(explanation_model="claude-opus-5", explanation_thinking="adaptive", explanation_effort="medium",
+                   explanation_max_tokens=2048)
 
     mock_client = MagicMock()
     mock_response = MagicMock()
@@ -201,7 +198,7 @@ def test_explain_drops_temperature_and_reads_text_blocks_on_opus_5():
     mock_response.stop_reason = "end_turn"
     mock_client.messages.create.return_value = mock_response
 
-    rationale, _, _, _ = explain(_ctx(), _plan(), _sessions(), mock_client, _V5Settings())
+    rationale, _, _, _ = explain(_ctx(), _plan(), _sessions(), mock_client, v5)
     assert rationale == "Rationale from v5."
     kwargs = mock_client.messages.create.call_args[1]
     assert "temperature" not in kwargs
@@ -217,7 +214,7 @@ def test_explain_keeps_temperature_on_sonnet_4_6():
     mock_response.usage = MagicMock(input_tokens=50, output_tokens=30)
     mock_client.messages.create.return_value = mock_response
 
-    explain(_ctx(), _plan(), _sessions(), mock_client, _FakeSettings())
+    explain(_ctx(), _plan(), _sessions(), mock_client, _settings())
     kwargs = mock_client.messages.create.call_args[1]
     assert kwargs["temperature"] == 0.7 and kwargs["max_tokens"] == 2048   # config default (CLEAN-8)
     assert "thinking" not in kwargs and "output_config" not in kwargs
@@ -231,7 +228,7 @@ def test_explain_surfaces_a_refusal_as_the_error_string():
     mock_response.usage = MagicMock(input_tokens=12, output_tokens=3)
     mock_client.messages.create.return_value = mock_response
 
-    rationale, in_tok, out_tok, cost = explain(_ctx(), _plan(), _sessions(), mock_client, _FakeSettings())
+    rationale, in_tok, out_tok, cost = explain(_ctx(), _plan(), _sessions(), mock_client, _settings())
     assert rationale.startswith("[Rationale generation failed:") and "refusal" in rationale
     assert (in_tok, out_tok) == (12, 3) and cost > 0    # a refusal is still billed (FIX-4)
 
@@ -252,7 +249,7 @@ def test_explain_retries_with_a_bigger_budget_when_truncated():
 
     mock_client = MagicMock()
     mock_client.messages.create.side_effect = [truncated, ok]
-    rationale, in_tok, out_tok, _cost = explain(_ctx(), _plan(), _sessions(), mock_client, _FakeSettings())
+    rationale, in_tok, out_tok, _cost = explain(_ctx(), _plan(), _sessions(), mock_client, _settings())
     assert rationale == "Full rationale."
     assert (in_tok, out_tok) == (20, 1424)               # the truncated attempt was paid too (FIX-4)
     assert [c.kwargs["max_tokens"] for c in mock_client.messages.create.call_args_list] == [2048, 4096]
@@ -261,16 +258,13 @@ def test_explain_retries_with_a_bigger_budget_when_truncated():
 def test_explain_gives_up_growing_at_the_ceiling():
     from shared.constants import LLM_MAX_TOKENS_CEILING
 
-    class _BigSettings(_FakeSettings):
-        explanation_max_tokens = LLM_MAX_TOKENS_CEILING
-
     truncated = MagicMock()
     truncated.content = [MagicMock(text="partial…")]
     truncated.usage = MagicMock(input_tokens=10, output_tokens=LLM_MAX_TOKENS_CEILING)
     truncated.stop_reason = "max_tokens"
     mock_client = MagicMock()
     mock_client.messages.create.return_value = truncated
-    rationale, _, _, _ = explain(_ctx(), _plan(), _sessions(), mock_client, _BigSettings())
+    rationale, _, _, _ = explain(_ctx(), _plan(), _sessions(), mock_client, _settings(explanation_max_tokens=LLM_MAX_TOKENS_CEILING))
     assert rationale == "partial…" and mock_client.messages.create.call_count == 1
 
 # ── DOG-1e: the rationale prompt names the previous block ────────────────────
@@ -340,14 +334,6 @@ def test_explain_prompt_shows_later_weeks_not_just_a_sample():
     prompt = _build_explain_prompt(_ctx(), _plan(), sessions)
     assert "Sample Session" not in prompt
     assert "W4 D1 Deload: Power Snatch 3×2 @70%" in prompt
-
-
-def test_explain_max_tokens_falls_back_to_the_config_default():
-    """CLEAN-8: a settings object without the field used to get 1,024."""
-    from explain import _explanation_max_tokens
-
-    from shared.config import Settings
-    assert _explanation_max_tokens(object()) == Settings.explanation_max_tokens == 2048
 
 
 def test_explain_prompt_carries_the_audit_summary():

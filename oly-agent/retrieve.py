@@ -4,7 +4,7 @@ Step 3: RETRIEVE — Pull knowledge for exercise selection.
 
 Three retrieval paths:
   A) Fault-based exercise lookup (structured DB query)
-  B) Template references (published program templates)
+  B) The athlete's own completed programs, shaped like templates (FIX-5)
   C) Contextual reasoning (vector similarity search)
 
 Also loads available exercises and substitution mappings.
@@ -14,11 +14,14 @@ import logging
 import math
 import threading
 from collections import Counter
-from decimal import Decimal
+from collections.abc import Iterable
 
+from demographics import athlete_populations
 from models import AthleteContext, ProgramPlan, RetrievalContext, SessionTemplate, WeekTarget
 
 from shared.constants import (
+    FAULT_EXERCISE_FAMILIES,
+    FAULT_EXERCISES_PER_FAMILY,
     HYBRID_SEARCH_ENABLED,
     INTENSITY_BAND_WIDTH_PCT,
     MAX_CHUNKS_PER_SOURCE_IN_CONTEXT,
@@ -33,7 +36,7 @@ from shared.constants import (
     VECTOR_SEARCH_DEFAULT_TOP_K,
     VECTOR_SEARCH_MIN_SIMILARITY,
 )
-from shared.db import fetch_all
+from shared.db import fetch_all, plain_row
 from shared.exercise_mapping import is_competition_lift, is_warmup_set, needs_blocks
 
 logger = logging.getLogger(__name__)
@@ -386,7 +389,6 @@ def retrieve_session_context(
     state = state if state is not None else context_state_for(cache)
     reranker = reranker if reranker is not None else default_reranker(cache)
     top_k = top_k or VECTOR_SEARCH_DEFAULT_TOP_K
-    from demographics import athlete_populations
     query = build_session_query(athlete_context, plan, session_template, week_target)
     if query in cache:
         candidates = cache[query]
@@ -413,61 +415,144 @@ def retrieve_session_context(
     return [{**c, "session_query": query} for c in composed]
 
 
-def fetch_fault_chunks(vector_loader, faults: list[str], level: str, top_k: int, reranker=None) -> list[dict]:
-    """Fault-correction chunks for every fault (deduped across faults), each
-    tagged with the fault that surfaced it and its query. A failed search for
-    one fault is logged and skipped."""
-    out: list[dict] = []
-    fault_seen: set = set()
-    for fault in faults:
-        fault_query = build_fault_query(fault, level)
-        try:
-            chunks = vector_loader.similarity_search(
-                query=fault_query,
-                top_k=max(top_k, RERANK_TOP_N) if reranker is not None else top_k,
-                preferred_chunk_types=FAULT_PREFERRED_TYPES,
-                min_similarity=VECTOR_SEARCH_MIN_SIMILARITY,
-                hybrid=HYBRID_SEARCH_ENABLED,
-            )
-            chunks = rerank_candidates(fault_query, chunks, reranker, top_k=top_k)
-            for c in chunks:
-                if c.get("id") not in fault_seen:
-                    fault_seen.add(c["id"])
-                    # remember which fault surfaced it so the session context
-                    # can round-robin across faults (RAG-H4); its query focuses
-                    # the prompt excerpt (AUD-2)
-                    out.append({**c, "fault": fault, "retrieval_query": fault_query})
-        except Exception as e:
-            logger.warning(f"Vector search failed for fault '{fault}': {e}")
-    return out
+def prewarm_session_queries(vector_loader, queries: Iterable[str]) -> int:
+    """Embed a program's distinct session queries (`build_session_query`) in one
+    call before week 1 (PERF-4), so each later search finds its vector in the
+    loader's query cache instead of making its own HTTP call. Returns how many
+    were embedded. An optimisation only: with no loader, or on any error, the
+    searches embed one by one as before. `queries` may be a generator: it is
+    read only when there is a loader, and an error in it is caught too."""
+    if vector_loader is None:
+        return 0
+    try:
+        distinct = list(dict.fromkeys(q for q in queries if q))
+        return vector_loader.warm_query_cache(distinct) if distinct else 0
+    except Exception as e:                               # noqa: BLE001 — never worth failing a run
+        logger.warning(f"Could not embed the session queries together ({type(e).__name__}: {e}) — "
+                       "each search will embed its own")
+        return 0
 
 
-
-def fetch_population_chunks(vector_loader, populations: list[str], top_k: int, reranker=None) -> list[dict]:
-    """Chunks for each of the athlete's populations (RAGX-8), deduped across
-    them, each tagged with its `population` (compose round-robins on it) and its
-    `retrieval_query` (the prompt excerpt focuses on it, AUD-2). No population
-    penalty here: these searches are meant to find population sources. A failed
-    search for one population is logged and skipped."""
+def _search_tagged(vector_loader, tagged_queries: list[tuple[str, str]], preferred_types: list[str],
+                   top_k: int, reranker, tag_key: str) -> list[dict]:
+    """One search per (tag, query), deduped across them (REFAC-36). Each chunk
+    keeps the tag that surfaced it first under `tag_key` — compose round-robins
+    on it (RAG-H4) — and its `retrieval_query`, which focuses the prompt excerpt
+    (AUD-2). A failed search for one tag is logged and skipped."""
     out: list[dict] = []
     seen: set = set()
-    for population in populations:
-        query = build_population_query(population)
+    for tag, query in tagged_queries:
         try:
             chunks = vector_loader.similarity_search(
                 query=query,
                 top_k=max(top_k, RERANK_TOP_N) if reranker is not None else top_k,
-                preferred_chunk_types=SESSION_PREFERRED_TYPES,
+                preferred_chunk_types=preferred_types,
                 min_similarity=VECTOR_SEARCH_MIN_SIMILARITY,
                 hybrid=HYBRID_SEARCH_ENABLED,
             )
-            chunks = rerank_candidates(query, chunks, reranker, top_k=top_k)
-            for c in chunks:
+            for c in rerank_candidates(query, chunks, reranker, top_k=top_k):
                 if c.get("id") not in seen:
                     seen.add(c["id"])
-                    out.append({**c, "population": population, "retrieval_query": query})
+                    out.append({**c, tag_key: tag, "retrieval_query": query})
         except Exception as e:
-            logger.warning(f"Vector search failed for population '{population}': {e}")
+            logger.warning(f"Vector search failed for {tag_key} '{tag}': {e}")
+    return out
+
+
+def fetch_fault_chunks(vector_loader, faults: list[str], level: str, top_k: int, reranker=None) -> list[dict]:
+    """Fault-correction chunks for every fault, each tagged with its `fault`."""
+    return _search_tagged(vector_loader, [(f, build_fault_query(f, level)) for f in faults],
+                          FAULT_PREFERRED_TYPES, top_k, reranker, "fault")
+
+
+def fetch_population_chunks(vector_loader, populations: list[str], top_k: int, reranker=None) -> list[dict]:
+    """Chunks for each of the athlete's populations (RAGX-8), each tagged with
+    its `population`. No population penalty here: these searches are meant to
+    find population sources."""
+    return _search_tagged(vector_loader, [(p, build_population_query(p)) for p in populations],
+                          SESSION_PREFERRED_TYPES, top_k, reranker, "population")
+
+
+# ── Catalogue queries (REFAC-36) ─────────────────────────────────
+
+def _equipped(rows: list[dict], athlete_context: AthleteContext) -> list[dict]:
+    """`rows` without the from-blocks lifts when the athlete has no blocks
+    (DOG-2n). The prompt then never lists them and name validation rejects
+    them. A rule saying "no blocks" under a list that offered them cost prompt
+    space and still let the model pick them."""
+    if "blocks" in (athlete_context.athlete.get("available_equipment") or []):
+        return rows
+    return [r for r in rows if not needs_blocks(r.get("name"))]
+
+
+def _fault_exercises(conn, athlete_context: AthleteContext, max_complexity: int) -> dict[str, list[dict]]:
+    """{movement family: catalogue rows addressing any of the athlete's faults};
+    a family with none is left out."""
+    out: dict[str, list[dict]] = {}
+    if not athlete_context.technical_faults:
+        return out
+    for family in FAULT_EXERCISE_FAMILIES:
+        rows = fetch_all(
+            conn,
+            """
+            SELECT e.name, e.category, e.primary_purpose,
+                   e.faults_addressed, e.complexity_level,
+                   e.typical_intensity_low, e.typical_intensity_high,
+                   e.typical_sets_low, e.typical_sets_high,
+                   e.typical_reps_low, e.typical_reps_high
+            FROM exercises e
+            WHERE e.faults_addressed && %s
+              AND e.complexity_level <= %s
+              AND e.movement_family = %s
+            ORDER BY e.complexity_level,
+                     array_length(e.faults_addressed, 1) DESC
+            LIMIT %s
+            """,
+            (athlete_context.technical_faults, max_complexity, family, FAULT_EXERCISES_PER_FAMILY),
+        )
+        rows = _equipped(rows, athlete_context)
+        if rows:
+            out[family] = rows
+    return out
+
+
+def _available_exercises(conn, athlete_context: AthleteContext, max_complexity: int) -> list[dict]:
+    """The catalogue the model may pick from: at or below the plan's complexity
+    cap, minus what the athlete lacks the equipment for."""
+    return _equipped(fetch_all(
+        conn,
+        """
+        SELECT e.id, e.name, e.movement_family, e.category, e.primary_purpose,
+               e.complexity_level, e.faults_addressed,
+               e.typical_intensity_low, e.typical_intensity_high,
+               e.typical_sets_low, e.typical_sets_high,
+               e.typical_reps_low, e.typical_reps_high
+        FROM exercises e
+        WHERE e.complexity_level <= %s
+        ORDER BY e.movement_family, e.complexity_level
+        """,
+        (max_complexity,),
+    ), athlete_context)
+
+
+def _substitutions(conn, athlete_context: AthleteContext) -> dict[str, list]:
+    """{original exercise: substitute rows}, for an injured athlete only."""
+    out: dict[str, list] = {}
+    if not athlete_context.injuries:
+        return out
+    for row in fetch_all(
+        conn,
+        """
+        SELECT es.exercise_id, e_orig.name AS original_name,
+               e_sub.name AS substitute_name, e_sub.primary_purpose,
+               es.substitution_context, es.notes
+        FROM exercise_substitutions es
+        JOIN exercises e_orig ON es.exercise_id = e_orig.id
+        JOIN exercises e_sub  ON es.substitute_exercise_id = e_sub.id
+        WHERE es.substitution_context IN ('injury_modification', 'equipment_limitation')
+        """,
+    ):
+        out.setdefault(row["original_name"], []).append(row)
     return out
 
 
@@ -487,10 +572,9 @@ def _fetch_complexes(conn, max_complexity: int) -> list[dict]:
             """,
             (max_complexity,),
         ) or []
-        # NUMERIC columns arrive as Decimal; annotate_complexes attaches the row
-        # to a prescribed exercise, which generation_log serialises with json.dumps.
-        rows = [{k: float(v) if isinstance(v, Decimal) else v for k, v in row.items()} for row in rows]
-        return rows
+        # plain rows: annotate_complexes attaches the row to a prescribed
+        # exercise, which generation_log serialises with json.dumps.
+        return [plain_row(row) for row in rows]
     except Exception as e:                               # noqa: BLE001 — optional catalogue
         logger.warning(f"Complexes unavailable ({e}) — generating without them")
         try:
@@ -605,43 +689,9 @@ def retrieve(
         settings: Optional settings object. Reads ``vector_search_top_k`` (default 5).
     """
     top_k = getattr(settings, "vector_search_top_k", VECTOR_SEARCH_DEFAULT_TOP_K)
-    # DOG-2n: from-blocks lifts leave the catalogue for an athlete without
-    # blocks. The prompt then never lists them and name validation rejects
-    # them. A rule saying "no blocks" under a list that offered them cost
-    # prompt space and still let the model pick them.
-    has_blocks = "blocks" in (athlete_context.athlete.get("available_equipment") or [])
-
-    def _equipped(rows: list[dict]) -> list[dict]:
-        return rows if has_blocks else [r for r in rows if not needs_blocks(r.get("name"))]
 
     # ── Path A: Fault-based exercise lookup ──────────────────
-    fault_exercises: dict[str, list[dict]] = {}
-    if athlete_context.technical_faults:
-        # jerk + squat too: the selectable jerk fault (dip_forward) is addressed
-        # only by jerk-family exercises, and squat correctives never surfaced —
-        # the prompt then showed "no exercises" and disabled Check 8 (audit5-M3)
-        for family in ("snatch", "clean", "jerk", "squat"):
-            rows = fetch_all(
-                conn,
-                """
-                SELECT e.name, e.category, e.primary_purpose,
-                       e.faults_addressed, e.complexity_level,
-                       e.typical_intensity_low, e.typical_intensity_high,
-                       e.typical_sets_low, e.typical_sets_high,
-                       e.typical_reps_low, e.typical_reps_high
-                FROM exercises e
-                WHERE e.faults_addressed && %s
-                  AND e.complexity_level <= %s
-                  AND e.movement_family = %s
-                ORDER BY e.complexity_level,
-                         array_length(e.faults_addressed, 1) DESC
-                LIMIT 10
-                """,
-                (athlete_context.technical_faults, plan.max_complexity, family),
-            )
-            rows = _equipped(rows)
-            if rows:
-                fault_exercises[family] = rows
+    fault_exercises = _fault_exercises(conn, athlete_context, plan.max_complexity)
 
     # ── Path B: the athlete's own completed programs (FIX-5) ──
     template_references = completed_program_references(athlete_context, plan, conn)
@@ -668,7 +718,6 @@ def retrieve(
 
         # Population knowledge (RAGX-8): one query per female / youth / masters
         # population, composed into its own context slot
-        from demographics import athlete_populations
         populations = athlete_populations(athlete_context)
         if populations:
             population_chunks = fetch_population_chunks(vector_loader, populations, top_k, reranker)
@@ -676,46 +725,13 @@ def retrieve(
     else:
         logger.info("No vector_loader provided — skipping similarity search")
 
-    # ── Available exercises ───────────────────────────────────
-    available_exercises = fetch_all(
-        conn,
-        """
-        SELECT e.id, e.name, e.movement_family, e.category, e.primary_purpose,
-               e.complexity_level, e.faults_addressed,
-               e.typical_intensity_low, e.typical_intensity_high,
-               e.typical_sets_low, e.typical_sets_high,
-               e.typical_reps_low, e.typical_reps_high
-        FROM exercises e
-        WHERE e.complexity_level <= %s
-        ORDER BY e.movement_family, e.complexity_level
-        """,
-        (plan.max_complexity,),
-    )
-    available_exercises = _equipped(available_exercises)
-
+    # ── The catalogue the model may prescribe from ────────────
+    available_exercises = _available_exercises(conn, athlete_context, plan.max_complexity)
     available_complexes = select_available_complexes(
         _fetch_complexes(conn, plan.max_complexity), available_exercises,
         (athlete_context.athlete.get("exercise_preferences") or {}).get("avoid", []),
     )
-
-    # ── Substitutions (for injured athletes) ──────────────────
-    available_substitutions: dict[str, list] = {}
-    if athlete_context.injuries:
-        sub_rows = fetch_all(
-            conn,
-            """
-            SELECT es.exercise_id, e_orig.name AS original_name,
-                   e_sub.name AS substitute_name, e_sub.primary_purpose,
-                   es.substitution_context, es.notes
-            FROM exercise_substitutions es
-            JOIN exercises e_orig ON es.exercise_id = e_orig.id
-            JOIN exercises e_sub  ON es.substitute_exercise_id = e_sub.id
-            WHERE es.substitution_context IN ('injury_modification', 'equipment_limitation')
-            """,
-        )
-        for row in sub_rows:
-            orig = row["original_name"]
-            available_substitutions.setdefault(orig, []).append(row)
+    available_substitutions = _substitutions(conn, athlete_context)
 
     logger.info(
         f"Retrieved: {sum(len(v) for v in fault_exercises.values())} fault exercises, "

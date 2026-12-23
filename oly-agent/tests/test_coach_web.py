@@ -25,7 +25,8 @@ def _client(session: dict, follow=True) -> TestClient:
 def _resolve(session: dict, linked: bool, method: str = "GET") -> int:
     from web.auth import get_current_athlete_id
     with patch("web.queries.coach.is_linked", new=AsyncMock(return_value=linked)):
-        return asyncio.run(get_current_athlete_id(SimpleNamespace(session=session, method=method), conn=object()))
+        return asyncio.run(get_current_athlete_id(SimpleNamespace(session=session, method=method), conn=object(),
+                                                  account=session["athlete_id"]))
 
 
 def test_acting_resolves_to_the_coached_athlete_only_while_linked():

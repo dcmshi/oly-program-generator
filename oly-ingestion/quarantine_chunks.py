@@ -25,7 +25,6 @@ may hold quarantined ids as graded-relevant; they count as misses).
 """
 
 import argparse
-import asyncio
 import logging
 import sys
 from pathlib import Path
@@ -33,85 +32,22 @@ from pathlib import Path
 import psycopg2
 
 sys.path.insert(0, str(Path(__file__).parent))
+from cli_mode import add_write_flags, print_mode
 from config import Settings
-
-from shared.constants import JUNK_QUARANTINE_THRESHOLD
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger(__name__)
-
-PASSAGE_CHARS = 1200
-REASON = "jev_junk"
-JUNK_INSTRUCTIONS = (
-    "Is this passage NOT usable coaching content — e.g. a table of contents, index or reference list, "
-    "a title/copyright page, a bare list of URLs or figure captions, navigation boilerplate, or otherwise "
-    "fragments with no instructional meaning?"
+from processors.quarantine import (  # noqa: F401 — the library half (REFAC-16), re-exported
+    JUNK_INSTRUCTIONS,
+    PASSAGE_CHARS,
+    REASON,
+    apply_plan,
+    plan,
+    quarantine_source,
+    score_chunks,
 )
 
+from shared import spend
+from shared.constants import JUNK_HIGH_CONFIDENCE, JUNK_QUARANTINE_THRESHOLD
 
-async def score_chunks_async(passages: dict[int, str], concurrency: int = 8) -> dict[int, float]:
-    """{id: passage} → {id: P(junk)}; a failed call is logged and left out."""
-    from typesafe_sdk import AsyncTypeSafeClient, Noul
-
-    question = Noul(instructions=JUNK_INSTRUCTIONS)
-    out: dict[int, float] = {}
-    sem = asyncio.Semaphore(concurrency)
-    async with AsyncTypeSafeClient() as client:
-        async def one(cid: int, text: str) -> None:
-            async with sem:
-                try:
-                    r = await client.system_one(state={"passage": text}, questions={"junk": question})
-                except Exception as e:
-                    logger.warning(f"Jev junk score failed for chunk {cid}: {type(e).__name__}: {e}")
-                    return
-            out[cid] = float(r.nouls["junk"].noul)
-        await asyncio.gather(*(one(c, t) for c, t in passages.items()))
-    return out
-
-
-def score_chunks(passages: dict[int, str], **kwargs) -> dict[int, float]:
-    return asyncio.run(score_chunks_async(passages, **kwargs))
-
-
-def plan(probabilities: dict[int, float], current: dict[int, bool], threshold: float) -> tuple[list[int], list[int]]:
-    """(ids to quarantine, ids to release) so the table matches `probability >= threshold`."""
-    quarantine = [cid for cid, p in probabilities.items() if p >= threshold and not current.get(cid, False)]
-    release = [cid for cid, p in probabilities.items() if p < threshold and current.get(cid, False)]
-    return quarantine, release
-
-
-def apply_plan(cur, probabilities: dict[int, float], to_q: list[int], to_r: list[int]) -> None:
-    """Write a `plan`: store the fresh probabilities, quarantine `to_q`, release
-    `to_r`. The caller commits."""
-    if probabilities:
-        cur.executemany("UPDATE knowledge_chunks SET junk_probability = %s WHERE id = %s",
-                        [(p, cid) for cid, p in probabilities.items()])
-    if to_q:
-        cur.execute("UPDATE knowledge_chunks SET quarantined = TRUE, quarantine_reason = %s WHERE id = ANY(%s)", (REASON, to_q))
-    if to_r:
-        cur.execute("UPDATE knowledge_chunks SET quarantined = FALSE, quarantine_reason = NULL WHERE id = ANY(%s)", (to_r,))
-
-
-def quarantine_source(source_id: int, settings: Settings, threshold: float = JUNK_QUARANTINE_THRESHOLD) -> int:
-    """Score one source's chunks with Jev and quarantine those at/above the
-    threshold — what pipeline.py runs at the end of every ingest. Returns the
-    number quarantined."""
-    conn = psycopg2.connect(settings.database_url)
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT id, left(raw_content, %s), quarantined FROM knowledge_chunks WHERE source_id = %s ORDER BY id",
-                    (PASSAGE_CHARS, source_id))
-        rows = cur.fetchall()
-        if not rows:
-            return 0
-        probabilities = score_chunks({r[0]: r[1] for r in rows})
-        to_q, to_r = plan(probabilities, {r[0]: bool(r[2]) for r in rows}, threshold)
-        apply_plan(cur, probabilities, to_q, to_r)
-        conn.commit()
-        logger.info(f"Quarantine pass: source {source_id}: {len(rows)} chunks scored, {len(to_q)} quarantined, {len(to_r)} released")
-        return len(to_q)
-    finally:
-        conn.close()
+logger = logging.getLogger(__name__)
 
 
 def main(argv=None) -> int:
@@ -119,11 +55,14 @@ def main(argv=None) -> int:
     ap.add_argument("--threshold", type=float, default=JUNK_QUARANTINE_THRESHOLD)
     ap.add_argument("--source-id", type=int, default=None, help="only this source")
     ap.add_argument("--limit", type=int, default=0, help="only the first N chunks (smoke test)")
-    ap.add_argument("--dry-run", action="store_true", help="score and report; write nothing")
+    add_write_flags(ap, dry_run_help="score and report; write nothing")
     ap.add_argument("--rescore-from-db", action="store_true",
                     help="reuse stored junk_probability instead of calling Jev (threshold change)")
     ap.add_argument("--release", action="store_true", help="clear quarantined + junk_probability for the selection")
     args = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    print_mode(not args.dry_run, "knowledge_chunks quarantine flags", how="--dry-run to preview")
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
 
     settings = Settings()
     conn = psycopg2.connect(settings.database_url)
@@ -164,7 +103,7 @@ def main(argv=None) -> int:
     to_q, to_r = plan(probabilities, current, args.threshold)
     n_hi = sum(1 for p in probabilities.values() if p >= args.threshold)
     print(f"{'DRY RUN — ' if args.dry_run else ''}threshold {args.threshold}: {n_hi} chunks at/above it "
-          f"({sum(1 for p in probabilities.values() if p >= 0.9)} at >= 0.9); quarantine {len(to_q)}, release {len(to_r)}")
+          f"({sum(1 for p in probabilities.values() if p >= JUNK_HIGH_CONFIDENCE)} at >= {JUNK_HIGH_CONFIDENCE}); quarantine {len(to_q)}, release {len(to_r)}")
     for cid in sorted(to_q, key=lambda c: -probabilities[c])[:10]:
         text = next(r[1] for r in rows if r[0] == cid)
         print(f"  {probabilities[cid]:.2f} #{cid}: {text[:90]!r}")

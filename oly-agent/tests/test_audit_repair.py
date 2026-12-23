@@ -51,36 +51,38 @@ def test_accept_only_fewer_errors_and_none_new():
 # ── the orchestrator round ───────────────────────────────────────────────────
 
 def _g():
-    from orchestrator import _GenerationRun, _SpendGuard
+    from week_scheduler import GenerationRun, SpendGuard
     template = SimpleNamespace(day_number=2, label="Clean day", primary_movement="clean")
-    return _GenerationRun(
+    return GenerationRun(
         settings=Settings(), program_id=50, athlete_context=SimpleNamespace(level="intermediate", athlete={}),
         program_plan=SimpleNamespace(session_templates=[template]),
         retrieval_context=SimpleNamespace(available_exercises=[], fault_exercises={}),
         effective_maxes={}, exercise_lookup={}, llm_client=None, vector_loader=None, deadline=None,
-        cost_limit=1.0, spend=_SpendGuard(1.0))
+        cost_limit=1.0, spend=SpendGuard(1.0))
 
 
 def _repair(after_reports, candidate_exercises):
     import orchestrator as o
+    import week_scheduler as ws
     report = {"findings": [_err("slots", 1, 2)]}
-    outcome = SimpleNamespace(sessions=[{"week": 1, "day": 2, "session_id": None, "exercises": candidate_exercises}])
+    outcome = SimpleNamespace(sessions=[{"week": 1, "day": 2, "session_id": None, "exercises": candidate_exercises}],
+                              flagged=[])
     conn = MagicMock()
 
     def fetch(conn_, sql, params=None):
         return [{"id": 400}] if "MAX(id)" in sql else []
     with patch.object(o, "AUDIT_REPAIR_ENABLED", True), \
          patch.object(o, "session_plans_from_plan", return_value=[_plan(1, 2, 10)]), \
-         patch.object(o, "load_program_sessions", return_value=[]), \
-         patch.object(o, "fetch_all", side_effect=fetch), \
-         patch.object(o, "_load_saved_sessions", return_value=({}, None, [])), \
-         patch.object(o, "_schedule_weeks", return_value=[(SimpleNamespace(week_number=1), 2)]), \
-         patch.object(o, "_run_weeks", return_value=[outcome]) as run_weeks, \
-         patch.object(o.program_store, "insert_session", return_value=(1, [])) as insert, \
+         patch.object(o, "fetch_all", side_effect=fetch), patch.object(ws, "fetch_all", side_effect=fetch), \
+         patch.object(o, "load_saved_sessions", return_value=({}, None, [])), \
+         patch.object(ws, "schedule_weeks", return_value=[ws.ScheduledWeek(SimpleNamespace(week_number=1), 2)]), \
+         patch.object(ws, "run_weeks", return_value=[outcome]) as run_weeks, \
+         patch.object(ws.program_store, "insert_session", return_value=(1, [])) as insert, \
          patch.object(o, "_audit_report", side_effect=after_reports), \
-         patch.object(o, "execute") as execute:
-        current, repaired = o._repair_from_audit(_g(), conn, report)
-    return current, repaired, conn, execute, insert, run_weeks
+         patch.object(o, "execute") as execute, patch.object(ws, "execute", execute):
+        current, repaired = o._repair_from_audit(_g(), conn, report, [])
+    assert all(slot.exercises == candidate_exercises for slot in repaired.values())
+    return current, set(repaired), conn, execute, insert, run_weeks
 
 
 def test_round_keeps_a_candidate_that_clears_the_error():
@@ -109,8 +111,9 @@ def test_round_with_an_empty_candidate_changes_nothing():
 
 def _repair_two(run_weeks, reports, stored):
     """The round over two empty slots, W1D1 and W1D2; `run_weeks(rg)` stands in for
-    generation and `stored` is what `_load_saved_sessions` reads at that moment."""
+    generation and `stored` is the program as `conn` holds it."""
     import orchestrator as o
+    import week_scheduler as ws
     report = {"findings": [_err("slots", 1, 2), _err("slots", 1, 1)]}     # unordered on purpose
     g = _g()
     g.program_plan.session_templates.insert(0, SimpleNamespace(day_number=1, label="Snatch day",
@@ -132,22 +135,22 @@ def _repair_two(run_weeks, reports, stored):
     conn.rollback.side_effect = rollback
     with patch.object(o, "AUDIT_REPAIR_ENABLED", True), \
          patch.object(o, "session_plans_from_plan", return_value=[_plan(1, 1, 10), _plan(1, 2, 10)]), \
-         patch.object(o, "load_program_sessions", return_value=[]), \
-         patch.object(o, "fetch_all", side_effect=fetch), \
-         patch.object(o, "_load_saved_sessions", side_effect=lambda *_: (dict(stored), None, [])), \
-         patch.object(o, "_schedule_weeks", return_value=[(SimpleNamespace(week_number=1), 2)]), \
-         patch.object(o, "_run_weeks", side_effect=lambda rg, *_: run_weeks(rg)), \
-         patch.object(o.program_store, "insert_session", side_effect=insert), \
+         patch.object(o, "fetch_all", side_effect=fetch), patch.object(ws, "fetch_all", side_effect=fetch), \
+         patch.object(o, "load_saved_sessions", side_effect=lambda *_: (dict(stored), None, [])), \
+         patch.object(ws, "schedule_weeks", return_value=[ws.ScheduledWeek(SimpleNamespace(week_number=1), 2)]), \
+         patch.object(ws, "run_weeks", side_effect=lambda rg, *_: run_weeks(rg)), \
+         patch.object(ws.program_store, "insert_session", side_effect=insert), \
          patch.object(o, "_audit_report", side_effect=reports), \
-         patch.object(o, "execute") as execute:
-        current, repaired = o._repair_from_audit(g, conn, report)
+         patch.object(o, "execute") as execute, patch.object(ws, "execute", execute):
+        current, repaired = o._repair_from_audit(g, conn, report, [])
+    assert set(repaired) == set(stored)                 # what the caller is told is what is stored
     superseded = [c.args[2] for c in execute.call_args_list if "_superseded" in c.args[1]]
-    return current, repaired, superseded
+    return current, set(repaired), superseded
 
 
 def _outcomes_for(slot):
     return [SimpleNamespace(sessions=[{"week": slot[0], "day": slot[1], "session_id": None,
-                                       "exercises": [_snatch(5)]}])]
+                                       "exercises": [_snatch(5)]}], flagged=[])]
 
 
 def test_each_repair_is_generated_against_what_is_stored():

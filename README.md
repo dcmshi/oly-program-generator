@@ -4,7 +4,7 @@
 
 Generates personalised Olympic weightlifting mesocycles from a RAG pipeline built on ~7,550 live chunks of coaching literature — 23 books, 31 research papers and ~700 web articles (current counts: [docs/CORPUS.md](docs/CORPUS.md)). A 6-step agent pipeline — ASSESS → PLAN → RETRIEVE → GENERATE → VALIDATE → EXPLAIN — applies Prilepin's chart programmatically to enforce per-session volume and intensity constraints before writing each session to the database. Ships with a full FastAPI + HTMX web UI, ARQ background job queue, session logging with PR detection, and a no-key test suite for both subsystems (`make test`).
 
-**Stack:** Python 3.11 · FastAPI · HTMX · asyncpg · Postgres 16 + pgvector · Redis · ARQ · LLMs via OpenRouter (Kimi K3 / DeepSeek V4.1 Flash by default) or Anthropic Claude · OpenAI `text-embedding-3-large` embeddings · Alembic · uv · Docker
+**Stack:** Python 3.11 · FastAPI · HTMX · asyncpg · Postgres 16 + pgvector · Redis · ARQ · LLMs via OpenRouter (GPT-6.1 Sol / Kimi K3 / DeepSeek V4.1 Flash by default) or Anthropic Claude · OpenAI `text-embedding-3-large` embeddings · Alembic · uv · Docker
 
 ![Dashboard](screenshots/02-dashboard.png)
 
@@ -104,7 +104,7 @@ flowchart TB
         FEEDBACK["feedback.py<br/>outcome + max promotion"]
     end
 
-    CLAUDE(["LLM via LLM_PROVIDER<br/>default: Kimi K3 on OpenRouter"])
+    CLAUDE(["LLM via LLM_PROVIDER<br/>default: GPT-6.1 Sol on OpenRouter"])
 
     Sources --> EXT
     EXT --> CLASS
@@ -138,14 +138,14 @@ Each program generation runs 6 steps in sequence:
 |------|--------|-------------|
 | 1 · ASSESS | `assess.py` | Load athlete profile, maxes, active goal, recent training history, technical faults |
 | 2 · PLAN | `plan.py` | Select phase (accumulation / intensification / realization / general prep) and duration; build per-week intensity and volume targets using Prilepin's chart |
-| 3 · RETRIEVE | `retrieve.py` | Fetch fault-targeted exercises via structured lookup; per-session knowledge retrieval — hybrid pgvector + tsvector search fused by reciprocal rank, chunk_type as a soft preference, cosine floor 0.45 |
+| 3 · RETRIEVE | `retrieve.py` | Fetch fault-targeted exercises via structured lookup; per-session knowledge retrieval — pgvector search, chunk_type as a soft preference, cosine floor 0.45 |
 | 4 · GENERATE | `generate.py` | One LLM call per session with a static-first, prefix-cached prompt (labelled `[Cn]` context chunks, per-session principles, the matching template week); retries on JSON parse or validation failures |
 | 5 · VALIDATE | `validate.py` | Enforce Prilepin rep ranges, intensity envelope, reps-per-set limits, avoid-list, and principle adherence |
 | 6 · EXPLAIN | `explain.py` | One LLM call producing a structured rationale with per-section headings |
 
-A 4-week, 4-session/week program = 16 sessions × ~1–2 LLM calls + 1 explain call. Measured on the default Kimi K3 via OpenRouter: **$0.24** for a full 16-session program (vs $0.42 on Claude Sonnet 5; TODO.md MODEL-2).
+A 4-week, 4-session/week program = 16 sessions × ~1–2 LLM calls + 1 explain call. Measured on the default GPT-6.1 Sol via OpenRouter: about **$0.011** per session (vs $0.017 on Kimi K3; TODO.md MODEL-3).
 
-**Models.** `LLM_PROVIDER` picks the endpoint and the per-role defaults (`shared/config.py`): `openrouter` (default) runs generation, explanation and ingestion on Kimi K3, light tasks on DeepSeek V4.1 Flash and the retrieval-eval judge on GLM-5.3 Flash; `anthropic` runs Claude Sonnet 5 / Haiku 4.5 and is the only provider with Message Batches for ingestion. Every role can be overridden by env var.
+**Models.** `LLM_PROVIDER` picks the endpoint and the per-role defaults (`shared/config.py`): `openrouter` (default) runs generation, explanation, template parsing and vision OCR on GPT-6.1 Sol, principle extraction on Kimi K3, light tasks on DeepSeek V4.1 Flash and the retrieval-eval judge on GLM-5.3 Flash; `anthropic` runs Claude Sonnet 5 / Haiku 4.5 and is the only provider with Message Batches for ingestion. Every role can be overridden by env var.
 
 ---
 
@@ -198,7 +198,7 @@ Live chunks (quarantined non-content excluded) and extracted principles, 2026-12
 | **Total** | | **7,552** | **5,099** |
 
 > Source ids, chunk-size profiles, and ingestion notes: [docs/CORPUS.md](docs/CORPUS.md)
-> Retrieval quality — graded golden set (57 queries) and the regression gate: [docs/RETRIEVAL_EVAL.md](docs/RETRIEVAL_EVAL.md)
+> Retrieval quality — graded golden set (72 queries) and the regression gate: [docs/RETRIEVAL_EVAL.md](docs/RETRIEVAL_EVAL.md)
 
 ---
 
@@ -212,7 +212,7 @@ FastAPI + Jinja2 + HTMX — no JavaScript build at runtime; the Tailwind CSS is 
 | Dashboard | `/` | Current week, adherence, active warnings, lift ratio analysis |
 | Programs | `/program` | Every program with its phase and status |
 | Program detail | `/program/{id}` | Week accordions, exercise tables, rationale; activate / complete / abandon; CSV export |
-| Log session | `/log/{session_id}` | Prescribed exercises prefilled; inline add/edit/delete; PR banner |
+| Log session | `/log/{session_id}` | Each prescribed exercise saved on its own: "✓ As prescribed" or edited; extras, delete, PR banner |
 | Exercise history | `/history` | Per-exercise trend across all logged sessions |
 | Generate | `/generate` | Background job via ARQ + Redis; HTMX polls every 3 s |
 | Profile | `/profile` | Edit athlete fields, change password/username, download training log CSV |

@@ -22,7 +22,8 @@ DRM code itself. The DeDRM plugin install is left to the user (see `check`).
     uv run python kobo_import.py export --ids 7-11     # library → sources/<Author - Title (Year, Publisher)>.epub
     uv run python kobo_import.py verify sources/*.epub # real text? encryption.xml gone?
 
-`fulfil` refuses to run while the Calibre GUI is open (it holds the library
+`fulfil` exits 1 when a file could not be fulfilled or its DRM not stripped, and
+`--delete` keeps that file. It refuses to run while the Calibre GUI is open (it holds the library
 lock; calibredb would fail). Kobo's .acsm links expire within hours — fulfil
 them the day you download them, and re-download a title from kobo.com → My
 Books if fulfilment reports an E_ADEPT error.
@@ -40,8 +41,9 @@ import textwrap
 import zipfile
 from pathlib import Path
 
+from paths import SOURCES_DIR
+
 CALIBRE_DIR = Path(os.environ.get("CALIBRE_DIR", r"C:\Program Files\Calibre2"))
-SOURCES_DIR = Path(__file__).parent / "sources"
 DEDRM_URL = "https://github.com/noDRM/DeDRM_tools/releases/download/v10.0.9/DeDRM_tools_10.0.9.zip"
 DEACSM_URL = "https://github.com/Leseratte10/acsm-calibre-plugin/releases"
 
@@ -165,7 +167,7 @@ def cmd_fulfil(args) -> int:
     files = [f for pat in args.acsm for f in glob.glob(os.path.expanduser(pat))]
     if not files:
         sys.exit("no .acsm files matched")
-    added = []
+    added, failed = [], []
     for f in files:
         r = _run([_exe("calibredb"), "add", f])
         out = r.stdout + r.stderr
@@ -178,10 +180,14 @@ def cmd_fulfil(args) -> int:
                   "\n    (expired link? re-download the .acsm from kobo.com → My Books)")
         if m:
             added += [int(x) for x in m.group(1).split(",") if x.strip()]
-        if args.delete and fulfilled:
+        if not (fulfilled and stripped and m):
+            failed.append(Path(f).name)
+        elif args.delete:
             os.remove(f)
+    if failed:
+        print(f"FAILED for {len(failed)} of {len(files)} file(s), .acsm kept: {', '.join(failed)}")
     print("library ids:", added, "→ next: `kobo_import.py export --ids", ",".join(map(str, added)) + "`")
-    return 0
+    return 1 if failed else 0
 
 
 # ── export ─────────────────────────────────────────────────────
@@ -252,7 +258,7 @@ def main() -> int:
     a.add_argument("--backup-dir", default=str(Path.home() / "Downloads"))
     f = sub.add_parser("fulfil")
     f.add_argument("acsm", nargs="+")
-    f.add_argument("--delete", action="store_true", help="delete each .acsm after a successful fulfilment")
+    f.add_argument("--delete", action="store_true", help="delete each .acsm once its book is fulfilled, stripped of DRM and in the library")
     e = sub.add_parser("export")
     e.add_argument("--ids", required=True, help="e.g. 7-11 or 7,9,11")
     e.add_argument("--dest", default=str(SOURCES_DIR))

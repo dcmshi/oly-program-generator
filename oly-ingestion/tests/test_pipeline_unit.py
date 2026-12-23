@@ -39,13 +39,13 @@ def _make_llm_response(data: dict) -> MagicMock:
 
 
 def _make_pipeline(mock_client) -> MagicMock:
-    """Create a minimal mock pipeline self with a controlled Anthropic client.
+    """Create a minimal mock pipeline self with a controlled LLM client.
 
-    No spec= — IngestionPipeline sets principle_extractor in __init__ so spec
+    No spec= — IngestionPipeline sets its loaders in __init__ so spec
     would block attribute access before our assignment.
     """
     pipeline = MagicMock()
-    pipeline.principle_extractor._get_client.return_value = mock_client
+    pipeline.llm_client.return_value = mock_client
     pipeline.settings.llm_model = "claude-sonnet-4-6"
     pipeline.settings.template_model = ""          # blank → follows llm_model
     pipeline.settings.llm_max_tokens = 4096
@@ -406,7 +406,7 @@ def test_flush_principle_batch_loads_per_section_and_counts():
     pipeline.structured_loader.load_principles.side_effect = [None, RuntimeError("bad row"), None]
 
     total = IngestionPipeline._flush_principle_batch(
-        pipeline, [(3, "text a"), (7, "text b"), (9, "text c")], _make_source("Book"), 42, run_id=5, resume_from=0
+        pipeline, [(3, "text a"), (7, "text b"), (9, "text c")], _make_source("Book"), 42
     )
 
     assert pipeline.principle_extractor.extract_batch.call_args.args[0] == [
@@ -432,7 +432,7 @@ def test_flush_principle_batch_reports_failed_sections():
     loaded: dict[int, int] = {}
 
     total = IngestionPipeline._flush_principle_batch(
-        pipeline, [(3, "a"), (7, "b"), (9, "c")], _make_source("Book"), 42, run_id=5, resume_from=0,
+        pipeline, [(3, "a"), (7, "b"), (9, "c")], _make_source("Book"), 42,
         failed=failed, loaded=loaded,
     )
 
@@ -440,25 +440,6 @@ def test_flush_principle_batch_reports_failed_sections():
     assert [f["index"] for f in failed] == [7, 9]
     assert failed[0]["error"] == "RuntimeError: bad row" and "9-w0" in failed[1]["error"]
     assert pipeline.structured_loader.load_principles.call_count == 2      # section 9 never loaded
-
-
-def test_flush_principle_batch_failure_rewinds_checkpoint_and_raises():
-    """A failed batch rewinds the checkpoint to the first queued section (not
-    to resume_from — section 2 finished in this run, RESUME-1) so a resumed run
-    re-queues them instead of skipping them."""
-    pipeline = MagicMock()
-    pipeline.principle_extractor.extract_batch.side_effect = TimeoutError("batch never ended")
-    try:
-        IngestionPipeline._flush_principle_batch(
-            pipeline, [(3, "a")], _make_source(), 1, run_id=5, resume_from=2
-        )
-        raise AssertionError("expected the batch error to propagate")
-    except TimeoutError:
-        pass
-    pipeline.structured_loader.update_run_progress.assert_called_once_with(
-        5, pages_processed=3, last_processed_page=3
-    )
-    pipeline.structured_loader.load_principles.assert_not_called()
 
 
 def test_prepare_pdf_pages_joins_pages_and_strips_running_heads():

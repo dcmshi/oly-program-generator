@@ -19,9 +19,44 @@ async def sources_by_session(conn, program_id: int) -> dict[str, dict]:
     validation_error attempt — shows its sources too (BUG-6)."""
     from program_audit import final_attempts_sql
     from web.async_db import async_fetch_all
-    rows = [r for r in await async_fetch_all(
+    rows = await async_fetch_all(
         conn, final_attempts_sql("week_number, day_number, retrieval_set", "$1"), program_id)
-        if r["outcome"] != "failed" and r["retrieval_set"] is not None]
+    return {f"{r['week_number']}-{r['day_number']}": labels for r, labels in await _cited_sources(conn, rows)}
+
+
+async def session_sources(conn, program_id: int, week: int, day: int) -> dict[str, dict]:
+    """`sources_by_session` for one session, {"C1": …} — the log page's "Why" (UX-27)."""
+    from program_audit import final_attempts_sql
+    from web.async_db import async_fetch_all
+    attempts = final_attempts_sql("week_number, day_number, retrieval_set", "$1")
+    rows = await async_fetch_all(
+        conn, f"SELECT * FROM ({attempts}) AS final WHERE week_number = $2 AND day_number = $3", program_id, week, day)
+    return next((labels for _, labels in await _cited_sources(conn, rows)), {})
+
+
+async def sources_by_program(conn, program_ids: list[int]) -> dict[int, dict[str, dict]]:
+    """`sources_by_session` for several programs in the same two queries
+    (PERF-12): the shared final-attempt query once per id, inside one statement."""
+    from program_audit import final_attempts_sql
+    from web.async_db import async_fetch_all
+    attempts = final_attempts_sql("week_number, day_number, retrieval_set", "asked.id")
+    rows = await async_fetch_all(
+        conn,
+        f"SELECT asked.id AS program_id, final.* FROM unnest($1::int[]) AS asked(id) "
+        f"CROSS JOIN LATERAL ({attempts}) AS final",
+        program_ids,
+    )
+    out: dict[int, dict[str, dict]] = {pid: {} for pid in program_ids}
+    for r, labels in await _cited_sources(conn, rows):
+        out[r["program_id"]][f"{r['week_number']}-{r['day_number']}"] = labels
+    return out
+
+
+async def _cited_sources(conn, attempts: list[dict]) -> list[tuple[dict, dict]]:
+    """(attempt, {"C1": {title, author, type}, …}) for each final attempt that
+    was stored and logged a retrieval set."""
+    from web.async_db import async_fetch_all
+    rows = [r for r in attempts if r["outcome"] != "failed" and r["retrieval_set"] is not None]
     source_ids = {item.get("source_id") for r in rows for item in (r["retrieval_set"] or [])
                   if isinstance(item, dict) and item.get("source_id")}
     titles = {}
@@ -29,12 +64,9 @@ async def sources_by_session(conn, program_id: int) -> dict[str, dict]:
         for s in await async_fetch_all(conn, "SELECT id, title, author, source_type FROM sources WHERE id = ANY($1::int[])",
                                        sorted(source_ids)):
             titles[s["id"]] = {"title": s["title"], "author": s["author"], "type": s["source_type"]}
-    out: dict[str, dict] = {}
-    for r in rows:
-        labels = {item["label"]: titles[item["source_id"]] for item in (r["retrieval_set"] or [])
-                  if isinstance(item, dict) and item.get("label") and item.get("source_id") in titles}
-        out[f"{r['week_number']}-{r['day_number']}"] = labels
-    return out
+    return [(r, {item["label"]: titles[item["source_id"]] for item in (r["retrieval_set"] or [])
+                 if isinstance(item, dict) and item.get("label") and item.get("source_id") in titles})
+            for r in rows]
 
 
 _CITATION = re.compile(r"\s*\[((?:C?\d+)(?:\s*,\s*C?\d+)*)\]")
@@ -102,20 +134,25 @@ async def build_share_data(conn, athlete_id: int, program_ids: list[int]) -> dic
         athlete_id,
     )
 
+    # One query each for all the programs, not one per program (PERF-12)
+    macro_ids = sorted({p["macrocycle_id"] for p in by_id.values() if p.get("macrocycle_id")})
+    blocks = {m["id"]: m["blocks"] for m in await async_fetch_all(
+        conn, "SELECT id, blocks FROM macrocycles WHERE id = ANY($1::int[]) AND athlete_id = $2",
+        macro_ids, athlete_id)} if macro_ids else {}
+    costs = {r["program_id"]: r["cost"] for r in await async_fetch_all(
+        conn, "SELECT program_id, SUM(estimated_cost_usd) AS cost FROM generation_log "
+              "WHERE program_id = ANY($1::int[]) GROUP BY program_id", ids)}
+    all_sources = await sources_by_program(conn, ids)
+    all_weeks = await pq.get_weeks_by_program(conn, ids)
+
     programs = []
     for pid in ids:
         p = by_id[pid]
         params = p.pop("generation_params") or {}
-        macro = None
-        if p.get("macrocycle_id"):
-            m = await async_fetch_one(conn, "SELECT blocks FROM macrocycles WHERE id = $1 AND athlete_id = $2",
-                                      p["macrocycle_id"], athlete_id)
-            macro = {"blocks": (m or {}).get("blocks") or []}
-        cost = await async_fetch_one(
-            conn, "SELECT SUM(estimated_cost_usd) AS cost FROM generation_log WHERE program_id = $1", pid)
-        sources = await sources_by_session(conn, pid)
+        macro = {"blocks": blocks.get(p["macrocycle_id"]) or []} if p.get("macrocycle_id") else None
+        sources = all_sources[pid]
         sessions = []
-        for week in await pq.get_program_weeks(conn, pid):
+        for week in all_weeks[pid]:
             for s in week["sessions"]:
                 sessions.append({
                     "week_number": s["week_number"], "day_number": s["day_number"],
@@ -135,7 +172,7 @@ async def build_share_data(conn, athlete_id: int, program_ids: list[int]) -> dic
             "start_date": str(p["start_date"]) if p["start_date"] else None,
             "rationale": p["rationale"], "coach": params.get("coach"), "model": params.get("model"),
             "macrocycle": macro, "macrocycle_block_index": p.get("macrocycle_block_index"),
-            "generation_cost_usd": float((cost or {}).get("cost") or 0),
+            "generation_cost_usd": float(costs.get(pid) or 0),
             "sessions": sessions,
         })
 

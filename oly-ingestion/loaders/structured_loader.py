@@ -440,6 +440,9 @@ class StructuredLoader:
             "target_table": "exercises" | "percentage_schemes" | "prilepin_chart",
             "records": [ { ... }, { ... } ]
         }
+
+        Returns the rows stored, not the records read: one that failed or that a
+        conflict skipped is not counted (REFAC-10).
         """
         # Explicit UTF-8 so non-ASCII exercise names/notes don't mojibake or
         # raise under cp1252 when PYTHONUTF8 isn't set (I-L5).
@@ -450,18 +453,17 @@ class StructuredLoader:
         records = data.get("records", [])
 
         if target == "exercises":
-            for rec in records:
-                rec["source_id"] = source_id
-                self.load_exercise(rec)
+            loaded = sum(self.load_exercise({**rec, "source_id": source_id}) is not None for rec in records)
         elif target == "percentage_schemes":
-            self.load_percentage_schemes(records, source_id)
+            loaded = self.load_percentage_schemes(records, source_id)
         elif target == "prilepin_chart":
-            self.load_prilepin_rows(records)
+            loaded = self.load_prilepin_rows(records)
         else:
             logger.warning(f"Unknown target_table in JSON: {target}")
             return 0
-
-        return len(records)
+        if loaded < len(records):
+            logger.warning(f"{path.name}: {loaded} of {len(records)} {target} record(s) stored")
+        return loaded
 
     # ── Ingestion run tracking ────────────────────────────────
 

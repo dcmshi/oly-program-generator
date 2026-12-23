@@ -7,19 +7,26 @@ and session structure. All deterministic — no LLM involved at this step.
 """
 
 import dataclasses
-import json
 import logging
 from typing import Any
 
 from models import AthleteContext, ProgramPlan, SessionTemplate, WeekTarget
-from phase_profiles import build_weekly_targets, classic_reps_range, strength_targets, variant_reps_range
+from phase_profiles import (
+    PHASE_PROFILES,
+    build_weekly_targets,
+    classic_reps_range,
+    strength_targets,
+    variant_reps_range,
+)
 from phase_progression import compute_load_deltas, decide_next_phase
+from prefs import training_preferences  # moved there (REFAC-41); still importable from here
 from pydantic import ValidationError
 from schemas import OutcomeSummary
 from session_templates import get_session_templates
 
 from shared.constants import (
     BLOCK_WEEKS_DEFAULT_BY_LEVEL,
+    BLOCK_WEEKS_FALLBACK,
     BLOCK_WEEKS_MAX_BY_LEVEL,
     BLOCK_WEEKS_MIN,
     COLD_START_CEILING_BEGINNER_PCT,
@@ -27,12 +34,14 @@ from shared.constants import (
     COLD_START_MAX_COMPLEXITY,
     COLD_START_MAX_COMPLEXITY_BEGINNER,
     COLD_START_MAX_WEEKS,
-    DELOAD_EVERY_WEEKS_OPTIONS,
     EXERCISE_COMPLEXITY_MAX,
+    GOAL_START_PHASES,
     MAX_PRINCIPLE_CANDIDATES,
+    MEET_ACCUMULATION_MIN_WEEKS,
+    MEET_INTENSIFICATION_MIN_WEEKS,
+    MEET_REALIZATION_WEEKS_MAX,
+    OUTCOME_VOLUME_MODIFIER_FLOOR,
     PROMPT_PRINCIPLE_CATEGORIES,
-    TRAINING_PREFERENCE_DEFAULTS,
-    TRAINING_PREFERENCE_OPTIONS,
 )
 from shared.db import fetch_all
 from shared.volume_tables import session_rep_target
@@ -40,17 +49,16 @@ from shared.volume_tables import session_rep_target
 logger = logging.getLogger(__name__)
 
 
-def plan(athlete_context: AthleteContext, conn, settings, duration_weeks: int | None = None,
+def plan(athlete_context: AthleteContext, conn, duration_weeks: int | None = None,
          block: dict | None = None, phase: str | None = None,
          intensity_cap: float | None = None) -> ProgramPlan:
     """Determine the program shape from athlete context.
 
     Decision tree:
     - Has competition date?
-      - >12 weeks -> accumulation (4 wks)
-      - 8-12 weeks -> accumulation (4 wks)
-      - 4-8 weeks  -> intensification (4 wks)
-      - <4 weeks   -> realization
+      - >= MEET_ACCUMULATION_MIN_WEEKS (8)    -> accumulation (4 wks)
+      - >= MEET_INTENSIFICATION_MIN_WEEKS (4) -> intensification (4 wks)
+      - nearer                                -> realization (1-3 wks, to the meet)
     - No competition date:
       - First program (cold start) -> map goal_type to phase, cap intensity
       - Has previous program -> advance phase along progression, adjust by outcome
@@ -80,7 +88,7 @@ def plan(athlete_context: AthleteContext, conn, settings, duration_weeks: int | 
         phase, duration_weeks = block["phase"], int(block["weeks"])
     elif phase is not None:
         duration_weeks = resolve_block_length(
-            phase, 4, dataclasses.replace(athlete_context, weeks_to_competition=None), duration_weeks)
+            phase, BLOCK_WEEKS_FALLBACK, dataclasses.replace(athlete_context, weeks_to_competition=None), duration_weeks)
     else:
         phase, default_weeks = _select_phase_and_duration(athlete_context)
         duration_weeks = resolve_block_length(phase, default_weeks, athlete_context, duration_weeks)
@@ -98,7 +106,7 @@ def plan(athlete_context: AthleteContext, conn, settings, duration_weeks: int | 
     if athlete_context.previous_program is None:
         # Recently tested maxes make the loads trustworthy: skip the ceiling
         # cap, keep the duration / complexity caps (PLAN-3b, assumption 3.3).
-        tested = getattr(athlete_context, "recent_tested_maxes", False)
+        tested = athlete_context.recent_tested_maxes
         beginner = athlete_context.level == "beginner"
         ceiling_cap = None if tested else (COLD_START_CEILING_BEGINNER_PCT if beginner else COLD_START_CEILING_PCT)
         intensity_ceiling_override = ceiling_cap
@@ -212,32 +220,9 @@ def plan(athlete_context: AthleteContext, conn, settings, duration_weeks: int | 
         weekly_targets=weekly_targets,
         session_templates=session_templates,
         active_principles=principles,
-        supporting_chunks=[],
         intensity_ceiling_override=intensity_ceiling_override,
         max_complexity=max_complexity,
     )
-
-
-def training_preferences(athlete: dict) -> dict:
-    """The athlete's training preferences with defaults filled in (PLAN-2):
-    `warmups`, `deload_style`, `max_test`, `deload_every_weeks` (int | None).
-    Unknown values fall back to the default so a hand-edited row can't break
-    planning."""
-    raw = ((athlete or {}).get("exercise_preferences") or {}).get("prefs") or {}
-    if isinstance(raw, str):
-        # rows saved before the double-encoding fix hold the prefs as a JSON string
-        try:
-            raw = json.loads(raw)
-        except ValueError:
-            raw = {}
-    if not isinstance(raw, dict):
-        raw = {}
-    prefs = {}
-    for key, options in TRAINING_PREFERENCE_OPTIONS.items():
-        prefs[key] = raw.get(key) if raw.get(key) in options else TRAINING_PREFERENCE_DEFAULTS[key]
-    every = raw.get("deload_every_weeks")
-    prefs["deload_every_weeks"] = int(every) if isinstance(every, (int, float)) and int(every) in DELOAD_EVERY_WEEKS_OPTIONS else None
-    return prefs
 
 
 def resolve_block_length(phase: str, default_weeks: int, ctx: AthleteContext, requested: int | None) -> int:
@@ -273,12 +258,12 @@ def _select_phase_and_duration(ctx: AthleteContext) -> tuple[str, int]:
     goal = ctx.active_goal.get("goal") if ctx.active_goal else None
 
     if weeks_out is not None:
-        if weeks_out >= 8:
-            return "accumulation", 4
-        elif weeks_out >= 4:
-            return "intensification", 4
+        if weeks_out >= MEET_ACCUMULATION_MIN_WEEKS:
+            return "accumulation", BLOCK_WEEKS_FALLBACK
+        elif weeks_out >= MEET_INTENSIFICATION_MIN_WEEKS:
+            return "intensification", BLOCK_WEEKS_FALLBACK
         else:
-            return "realization", min(3, max(1, weeks_out))
+            return "realization", min(MEET_REALIZATION_WEEKS_MAX, max(1, weeks_out))
 
     # Advance phase from previous program when no competition date
     if ctx.previous_program is not None:
@@ -293,15 +278,7 @@ def _select_phase_and_duration(ctx: AthleteContext) -> tuple[str, int]:
         logger.info(f"Phase progression: {prev_phase} -> {next_phase} ({next_duration} wks)")
         return next_phase, next_duration
 
-    goal_to_phase = {
-        "general_strength": ("accumulation",    4),
-        "technique_focus":  ("accumulation",    4),
-        "pr_attempt":       ("intensification", 4),
-        "work_capacity":    ("general_prep",    5),
-        "return_to_sport":  ("general_prep",    3),
-        "competition_prep": ("intensification", 4),
-    }
-    return goal_to_phase.get(goal, ("accumulation", 4))
+    return GOAL_START_PHASES.get(goal or "", ("accumulation", BLOCK_WEEKS_FALLBACK))
 
 
 def _advance_phase(prev_phase: str | None, outcome: OutcomeSummary, goal: str | None) -> tuple[str, int]:
@@ -311,26 +288,26 @@ def _advance_phase(prev_phase: str | None, outcome: OutcomeSummary, goal: str | 
     drift from feedback._compute_phase_verdict (see A-H3). Here we just attach the
     phase's default duration.
     """
-    from phase_profiles import PHASE_PROFILES
-
     next_phase, advanced, status = decide_next_phase(
         prev_phase, outcome.adherence_pct, outcome.avg_make_rate, outcome.avg_rpe_deviation
     )
     if not advanced:
         logger.info(f"Phase not advanced ({status}): {prev_phase} → {next_phase}")
 
-    duration = PHASE_PROFILES.get(next_phase, {}).get("default_weeks", 4)
+    duration = PHASE_PROFILES.get(next_phase, {}).get("default_weeks", BLOCK_WEEKS_FALLBACK)
     return next_phase, duration
 
 
 def _apply_outcome_adjustments(raw_targets: list[dict], previous_program: dict) -> list[dict]:
     """Nudge volume modifiers and intensity ceilings based on previous program outcome.
 
-    Adjustments (applied to non-deload weeks only):
-    - Poor adherence (<70%): reduce volume_modifier by 10% to make program more manageable
-    - Low make rate (<0.75): reduce intensity_ceiling by 3% (loads were too heavy)
-    - High RPE deviation (>1.0): reduce volume_modifier by 5% (program was too fatiguing)
-    - Excellent performance (adherence >90%, make_rate >0.85): small intensity boost (+2%)
+    The deltas come from `phase_progression.compute_load_deltas` (the same call
+    behind the feedback verdict's labels), each proportional to the miss up to
+    its OUTCOME_* step in shared/constants.py: low adherence and a high RPE
+    deviation cut volume, a low make rate cuts the ceiling, and an excellent
+    block raises the ceiling by a flat step. Deload weeks are left alone; the
+    volume modifier stays at or above OUTCOME_VOLUME_MODIFIER_FLOOR and the
+    ceiling between the week's floor and 100 %.
     """
     raw_outcome = previous_program.get("outcome_summary") or {}
     if not raw_outcome:
@@ -358,7 +335,7 @@ def _apply_outcome_adjustments(raw_targets: list[dict], previous_program: dict) 
         if t["is_deload"]:
             adjusted.append(t)
             continue
-        new_vol = round(max(0.4, t["volume_modifier"] + vol_delta), 2)
+        new_vol = round(max(OUTCOME_VOLUME_MODIFIER_FLOOR, t["volume_modifier"] + vol_delta), 2)
         # Clamp to [intensity_floor, 100] — repeated negative nudges must not
         # push the ceiling below the week's floor
         new_ceil = round(max(t.get("intensity_floor", 0.0), min(100.0, t["intensity_ceiling"] + int_delta)), 1)

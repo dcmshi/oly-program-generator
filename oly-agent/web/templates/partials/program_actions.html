@@ -12,22 +12,19 @@
           hx-target="#resume-status"
           hx-swap="innerHTML"
           hx-confirm="Resume generation? Sessions already generated are kept; only the missing ones are paid for."
-          class="w-full sm:w-auto bg-navy-700 text-white text-sm px-4 py-2 rounded-lg hover:bg-navy-800">
+          class="btn-primary w-full sm:w-auto">
     Resume generation
   </button>
   {% endif %}
   {% if program.status == 'draft' %}
   {# UX-3: a draft whose rationale says it is unfinished or needs review asks first.
-     The markers are the ones the orchestrator writes (_abort_reason,
-     _prefix_rationale_warnings) and is_resumable reads. #}
-  {% set rationale = (program.rationale or '') | trim %}
-  {% if program|resumable
-        or rationale.startswith(('# Generation Aborted', '# Generation Warning', '# Rationale Skipped'))
-        or '[Rationale generation failed' in rationale %}
+     `draft_notice` reads the markers the pipeline writes (rationale_markers.py). #}
+  {% set notice = 'stopped' if program|resumable else program.rationale|draft_notice %}
+  {% if notice == 'stopped' %}
     {% set activate_warning = "This draft's generation stopped early or left sessions empty — see the rationale. Activate it anyway?" %}
-  {% elif '# Partial Program' in rationale %}
+  {% elif notice == 'partial' %}
     {% set activate_warning = "This draft was capped for a model baseline run and is missing sessions. Activate it anyway?" %}
-  {% elif '# Review Before Activating' in rationale %}
+  {% elif notice == 'review' %}
     {% set activate_warning = "Some sessions were saved with unresolved validation errors — check them in the rationale first. Activate anyway?" %}
   {% else %}
     {% set activate_warning = none %}
@@ -45,7 +42,7 @@
           hx-target="#program-actions"
           hx-swap="outerHTML"
           {% if activate_confirm %}hx-confirm="{{ activate_confirm }}"{% endif %}
-          class="w-full sm:w-auto {{ 'bg-amber-600 hover:bg-amber-700' if activate_warning else 'bg-green-600 hover:bg-green-700' }} text-white text-sm px-4 py-2 rounded-lg">
+          class="{{ 'btn-warn' if activate_warning else 'btn-primary' }} w-full sm:w-auto">
     Activate{% if activate_warning %} anyway…{% endif %}
   </button>
   {% endif %}
@@ -63,7 +60,7 @@
           hx-target="#outcome-area"
           hx-swap="innerHTML"
           hx-confirm="{{ complete_confirm }}"
-          class="w-full sm:w-auto bg-blue-600 text-white text-sm px-4 py-2 rounded-lg hover:bg-blue-700">
+          class="btn-primary w-full sm:w-auto">
     Complete program
   </button>
   {% endif %}
@@ -73,7 +70,7 @@
           hx-target="#program-actions"
           hx-swap="outerHTML"
           hx-confirm="Abandon this program? This cannot be undone."
-          class="flex-1 sm:flex-none bg-paper border border-line-dark text-ink-sec text-sm px-4 py-2 rounded-lg hover:bg-paper-150">
+          class="btn-danger flex-1 sm:flex-none">
     Abandon
   </button>
   {% endif %}
@@ -81,7 +78,7 @@
   {# CSV, PDF and the SHARE-1 page in one menu (a plain <details>; program.html
      closes it on an outside click or Escape) #}
   <details data-menu class="relative flex-1 sm:flex-none">
-    <summary class="list-none [&::-webkit-details-marker]:hidden cursor-pointer w-full inline-flex items-center justify-center gap-1.5 border border-line-dark text-ink-sec text-sm px-3 py-2 rounded-lg hover:bg-paper-150 transition-colors">
+    <summary class="btn-secondary list-none [&::-webkit-details-marker]:hidden w-full">
       <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
         <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
       </svg>

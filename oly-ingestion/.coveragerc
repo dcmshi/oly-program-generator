@@ -1,5 +1,9 @@
 [run]
-source = .
+# shared/ is outside this directory; each subsystem's report shows what its own
+# suite covers of it (TEST-33)
+source =
+    .
+    ../shared
 omit =
     tests/*
     .venv/*
@@ -12,4 +16,5 @@ exclude_lines =
     pragma: no cover
     if __name__ == .__main__.:
     raise NotImplementedError
+    if TYPE_CHECKING:
     \.\.\.

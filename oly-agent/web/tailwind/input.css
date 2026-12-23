@@ -41,6 +41,111 @@
   background-color: theme('colors.navy.700');
 }
 
+/* UX-63: the button hierarchy, links and form fields. One primary per view
+   (navy), secondary for everything beside it, danger for what removes or ends
+   something, warn for a primary action the page advises against. These come
+   after the utilities, so they win over a same-property utility on the element:
+   size with .btn-sm, not with px-* / text-*. Width, margin, flex and `hidden`
+   utilities still apply (nothing here sets them; use a wrapper to hide one). */
+.btn-primary,
+.btn-secondary,
+.btn-danger,
+.btn-warn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.5rem 1rem;
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 500;
+  text-align: center;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.btn-primary {
+  background-color: theme('colors.navy.DEFAULT');
+  color: #fff;
+}
+.btn-primary:hover {
+  background-color: theme('colors.navy.700');
+}
+.btn-secondary {
+  background-color: theme('colors.paper.DEFAULT');
+  border-color: theme('colors.line.dark');
+  color: theme('colors.ink.sec');
+}
+.btn-secondary:hover {
+  background-color: theme('colors.paper.150');
+}
+.btn-danger {
+  background-color: theme('colors.paper.DEFAULT');
+  border-color: theme('colors.red.200');
+  color: theme('colors.red.700');
+}
+.btn-danger:hover {
+  background-color: theme('colors.red.50');
+}
+.btn-warn {
+  background-color: theme('colors.amber.700');
+  color: #fff;
+}
+.btn-warn:hover {
+  background-color: theme('colors.amber.800');
+}
+.btn-sm {
+  padding: 0.375rem 0.75rem;
+  font-size: 0.75rem;
+  line-height: 1rem;
+}
+.btn-primary:focus-visible,
+.btn-secondary:focus-visible,
+.btn-danger:focus-visible,
+.btn-warn:focus-visible {
+  outline: 2px solid theme('colors.navy.DEFAULT');
+  outline-offset: 2px;
+}
+
+.link {
+  color: theme('colors.blue.700');
+}
+.link:hover {
+  text-decoration: underline;
+}
+
+/* UX-66: the one form-control look (input, select, textarea). Its width is a
+   utility at the call site (w-full, w-28). */
+.field {
+  background-color: theme('colors.paper.DEFAULT');
+  border: 1px solid theme('colors.line.dark');
+  border-radius: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+}
+.field:focus {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px theme('colors.navy.DEFAULT');
+}
+.field[aria-invalid="true"] {
+  border-color: theme('colors.red.600');
+}
+.field:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.field-label {
+  display: block;
+  margin-bottom: 0.25rem;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 500;
+  color: theme('colors.ink.sec');
+}
+
 /* In-flight state. htmx puts .htmx-request on whichever element issued the
    request — a button for hx-post/hx-delete, the form for a submit — so this
    covers every action without per-template markup. Scoped to buttons and forms
@@ -49,7 +154,8 @@
    button" rather than [type="submit"]; otherwise a future form whose submit
    omits the attribute would silently get no busy state. */
 button.htmx-request,
-form.htmx-request button:not([type="button"]) {
+form.htmx-request button:not([type="button"]),
+form.is-submitting button:not([type="button"]) { /* UX-46: partials/submit_guard.html */
   opacity: 0.6;
   pointer-events: none;
   cursor: progress;
@@ -74,4 +180,27 @@ form.htmx-request button.icon-btn:not([type="button"])::after {
 }
 @keyframes oly-spin {
   to { transform: rotate(360deg); }
+}
+
+/* UX-57: with reduced motion asked for, nothing spins, slides or fades. The
+   busy state still reads: the button dims and the ring stays, unmoving. The
+   doubled class outranks the single-class utilities without a priority flag. */
+@media (prefers-reduced-motion: reduce) {
+  button.htmx-request::after,
+  form.htmx-request button:not([type="button"])::after,
+  .animate-spin.animate-spin {
+    animation: none;
+  }
+  .transition.transition,
+  .transition-all.transition-all,
+  .transition-colors.transition-colors,
+  .transition-shadow.transition-shadow,
+  .transition-transform.transition-transform,
+  .btn-navy.btn-navy,
+  .btn-primary.btn-primary,
+  .btn-secondary.btn-secondary,
+  .btn-danger.btn-danger,
+  .btn-warn.btn-warn {
+    transition: none;
+  }
 }

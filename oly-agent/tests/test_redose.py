@@ -1,8 +1,16 @@
 """FEAT-4 / GEN-3: mid-block re-dosing in code (redose.py)."""
 
+import asyncio
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from max_test import build_max_test_session
 from redose import Adaptation, adaptation_from_logs, apply_adaptation, redose_for_maxes, summarize
+from web.queries.session_edit import apply_swap
 
 from shared.constants import MIDBLOCK_ADAPT_MIN_INTENSITY_PCT, MIDBLOCK_ADAPT_MIN_LOGGED_SESSIONS
+from shared.formulas import round_kg
 
 
 def _row(i, name, ref, pct, kg, sets=4, week=2, day=1):
@@ -31,6 +39,31 @@ def test_redose_fills_a_missing_kg_when_the_max_now_exists():
     assert changes[0].new_kg == 84.0
 
 
+def test_max_test_and_swapped_loads_are_what_a_redose_computes():
+    """Both rounded `max * pct / 100` themselves; `kg_for` multiplies by
+    `pct / 100`, which lands on the other side of some ties, so an unchanged
+    max was offered as a 0.5 kg change."""
+    ctx = SimpleNamespace(maxes={})
+    for max_kg in (n / 2 for n in range(40, 601)):
+        ctx.maxes = {"snatch": max_kg, "clean_and_jerk": max_kg}
+        rows = [{**ex, "id": i, "week_number": 1, "day_number": 5}
+                for i, ex in enumerate(build_max_test_session(ctx, {}))]
+        assert len(rows) == 18 and redose_for_maxes(rows, ctx.maxes) == [], max_kg
+
+    ties = 0
+    for max_kg in range(20, 200):
+        for pct in (Decimal("62.50"), Decimal("77.50"), Decimal("82.50"), Decimal("102.50")):
+            maxes = {"snatch": float(max_kg)}
+            row = {"id": 1, "exercise_name": "Snatch", "intensity_reference": "snatch", "intensity_pct": pct,
+                   "absolute_weight_kg": Decimal("1")}
+            with patch("web.queries.session_edit.async_fetch_one", new=AsyncMock()) as update:
+                asyncio.run(apply_swap(MagicMock(), row, "Power Snatch", maxes))
+            (kg,) = [a for a in update.await_args.args if isinstance(a, float)]
+            assert redose_for_maxes([_row(1, "Power Snatch", "snatch", pct, kg)], maxes) == [], (max_kg, pct)
+            ties += kg != round_kg(max_kg * float(pct) / 100)
+    assert ties                       # the sweep covers loads the old formula rounded the other way
+
+
 # ── GEN-3: logs ──────────────────────────────────────────────────────────────
 
 def test_too_few_logged_sessions_means_no_adaptation():
@@ -47,6 +80,13 @@ def test_high_rpe_and_low_make_rate_cut_volume_and_intensity():
     assert a is not None and a.volume_delta < 0 and a.intensity_delta < 0
     assert a.avg_rpe_deviation == 2.0 and a.avg_make_rate == 0.5
     assert all("excellent" not in lb for lb in a.labels)
+
+
+def test_no_rpe_logged_leaves_the_cut_to_the_make_rate():
+    a = adaptation_from_logs([], [0.5] * 6, 4)
+    assert a is not None and a.intensity_delta < 0 and a.volume_delta == 0
+    assert a.avg_rpe_deviation is None and a.avg_make_rate == 0.5 and not any("RPE" in lb for lb in a.labels)
+    assert adaptation_from_logs([], [0.95] * 6, 4) is None and adaptation_from_logs([], [], 4) is None   # cuts only
 
 
 def test_adaptation_touches_only_working_competition_lift_sets():

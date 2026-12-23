@@ -197,7 +197,10 @@ def main(argv=None) -> int:
         cands = [{"id": int(c), "raw_content": text[int(c)]} for c in sorted(chunks, key=int) if int(c) in text]
         got: dict[int, PassageJudgment] = grade_candidates_v2(client, model, query_text[q], cands, cost=cost)
         judged[q] = {str(cid): {**j.model_dump(exclude={"id"}), "derived_grade": derived_grade(j)} for cid, j in got.items()}
-        checkpoint.put(q, judged[q])
+        if got or not cands:
+            checkpoint.put(q, judged[q])
+        else:                              # every batch failed: --resume asks again
+            checkpoint.failed(q)
         done_pairs += len(judged[q])
         logger.info(f"{q:<44} {len(got)}/{len(cands)} judged · ${cost.usd:.3f}")
 
@@ -211,9 +214,8 @@ def main(argv=None) -> int:
                       f"{s['over']:>6}{s['under']:>6}")
     args.out.write_text(json.dumps({"model": model, "prompt_sha": prompt_hash, "cost_usd": round(cost.usd, 4),
                                     "report": rep, "judged": judged}, indent=1), encoding="utf-8")
-    checkpoint.finish()
     print(f"  written {args.out}")
-    return 0
+    return 0 if checkpoint.finish() else 1
 
 
 if __name__ == "__main__":

@@ -4,8 +4,10 @@
      hx-get="/program/{{ program_id }}/session/{{ week }}/{{ day }}/regenerate/{{ job_id }}"
      hx-trigger="every 3s" hx-swap="outerHTML"
      {% endif %}
-     class="text-xs mt-2">
-  {% if job.status == 'running' %}
+     data-announce class="text-xs mt-2">
+  {% if job.get('no_worker') %}
+    <span class="text-amber-700">The background worker isn't running, so this is waiting in the queue. It starts by itself once whoever runs the app starts the worker.</span>
+  {% elif job.status == 'running' %}
     <span class="text-ink-sec">Regenerating week {{ week }} day {{ day }}… the other sessions are kept as they are.</span>
   {% else %}
     <span class="text-red-700">{{ job.error or 'The regenerate failed' }}. The session was not changed.</span>

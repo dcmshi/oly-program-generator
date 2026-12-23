@@ -24,9 +24,10 @@ from urllib.robotparser import RobotFileParser
 import requests
 from paths import WEB_CACHE_DIR
 
-from shared.constants import WEB_HOST_DOWN_AFTER_URLS
+from shared.constants import WEB_HOST_DOWN_AFTER_URLS, WEB_MIN_REQUEST_INTERVAL_S, WEB_RETRY_AFTER_MAX_S
 from shared.hashing import text_sha256
 from shared.jsonio import write_json_atomic
+from shared.retry import backoff_delay, parse_retry_after
 
 logger = logging.getLogger(__name__)
 
@@ -53,8 +54,10 @@ SESSION.headers.update({
 # is off until a CLI calls `configure_web_fetching()`, which keeps library
 # callers and the unit tests from sleeping or writing a cache.
 # The cache is `paths.WEB_CACHE_DIR` (sources/.web_cache, gitignored with the sources).
-WEB_MIN_REQUEST_INTERVAL_S = 3.0
-RETRY_AFTER_MAX_S = 300.0          # longest Retry-After we wait out; beyond it the host is left for the next run
+# `_throttle` is the only place a request is spaced (REFAC-25): a caller that
+# wants a longer pause between units of work calls `hold_requests`, which costs
+# nothing when the next page comes from the cache.
+RETRY_AFTER_MAX_S = WEB_RETRY_AFTER_MAX_S
 
 
 class _WebPolicy:
@@ -62,6 +65,7 @@ class _WebPolicy:
         self.enabled = False
         self.min_interval_s = 0.0
         self.cache_dir: Path | None = None
+        self.hold_until = 0.0               # no request to any host before this (time.monotonic)
         self.last_request: dict[str, float] = {}
         self.robots: dict[str, RobotFileParser | None] = {}
         self.down_hosts: set[str] = set()
@@ -91,10 +95,17 @@ def _host(url: str) -> str:
 def _throttle(host: str) -> None:
     rp = _policy.robots.get(host)
     interval = max(_policy.min_interval_s, float((rp.crawl_delay(BOT_UA_TOKEN) if rp else None) or 0))
-    wait = _policy.last_request.get(host, 0.0) + interval - time.monotonic()
+    wait = max(_policy.last_request.get(host, 0.0) + interval, _policy.hold_until) - time.monotonic()
     if wait > 0:
         time.sleep(wait)
     _policy.last_request[host] = time.monotonic()
+
+
+def hold_requests(seconds: float) -> None:
+    """Keep the next live request, to any host, at least `seconds` from now, on
+    top of the per-host interval. Nothing sleeps here: the wait happens in
+    `_throttle`, so a page read from the cache isn't delayed."""
+    _policy.hold_until = max(_policy.hold_until, time.monotonic() + seconds)
 
 
 def _robots_for(url: str) -> RobotFileParser | None:
@@ -156,22 +167,6 @@ class _CachedResponse:
 _RETRYABLE_HTTP_STATUSES = {403, 408, 429, 500, 502, 503, 504}
 
 
-def _retry_after_s(resp) -> float | None:
-    """Seconds a 429/503 asks us to wait (Retry-After: delta-seconds or an
-    HTTP date); None when absent or unparseable."""
-    value = (getattr(resp, "headers", None) or {}).get("Retry-After")
-    if not isinstance(value, str) or not value.strip():
-        return None
-    value = value.strip()
-    if value.isdigit():
-        return float(value)
-    try:
-        from email.utils import parsedate_to_datetime
-        return max(0.0, (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds())
-    except (TypeError, ValueError):
-        return None
-
-
 def _get_with_retry(url: str, timeout: int = 30, attempts: int = 3, params: dict | None = None,
                     cache: bool = False):
     """GET with exponential backoff on transient failures (Wayback + live sites).
@@ -226,7 +221,7 @@ def _get_with_retry(url: str, timeout: int = 30, attempts: int = 3, params: dict
                 logger.warning(f"Permanent HTTP {status} for {url}")
                 return None, True
             err = e
-            retry_after = _retry_after_s(e.response)
+            retry_after = parse_retry_after(getattr(e.response, "headers", None))
         except requests.RequestException as e:
             err = e
             retry_after = None
@@ -236,8 +231,8 @@ def _get_with_retry(url: str, timeout: int = 30, attempts: int = 3, params: dict
                 logger.warning(f"{host} asks for a {retry_after:.0f}s pause — leaving it for the next run")
                 gave_up_on_host = True
                 break
-            wait = max(2 ** attempt, retry_after or 0)
-            logger.warning(f"Fetch failed ({err}); retrying in {wait}s ({attempt}/{attempts})")
+            wait = backoff_delay(attempt, retry_after)
+            logger.warning(f"Fetch failed ({err}); retrying in {wait:.0f}s ({attempt}/{attempts})")
             time.sleep(wait)
     logger.warning(f"Transient failure persists for {url} — leaving pending for next run")
     if _policy.enabled:

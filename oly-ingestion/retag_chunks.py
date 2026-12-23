@@ -16,6 +16,7 @@ from pathlib import Path
 import psycopg2
 
 sys.path.insert(0, str(Path(__file__).parent))
+from cli_mode import add_write_flags, print_mode
 from config import Settings
 from processors.chunker import CHUNK_TYPE_DEFAULT_TOPICS, keyword_tag
 
@@ -84,9 +85,14 @@ def retag(source_id: int | None, dry_run: bool) -> None:
     conn.close()
 
 
-if __name__ == "__main__":
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Re-tag knowledge_chunks with updated KEYWORD_TO_TOPIC")
     parser.add_argument("--source-id", type=int, help="Limit to a single source")
-    parser.add_argument("--dry-run", action="store_true", help="Preview changes without writing")
-    args = parser.parse_args()
+    add_write_flags(parser, dry_run_help="Preview changes without writing")
+    args = parser.parse_args(argv)
+    print_mode(not args.dry_run, "knowledge_chunks.topics", how="--dry-run to preview")
     retag(args.source_id, args.dry_run)
+
+
+if __name__ == "__main__":
+    main()

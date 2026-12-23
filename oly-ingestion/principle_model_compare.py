@@ -2,7 +2,7 @@
 """
 Head-to-head principle extraction across models on the same text (MODEL-2 revisit).
 
-Each window is one production-sized extraction window (`_PRINCIPLE_WINDOW`,
+Each window is one production-sized extraction window (`PRINCIPLE_WINDOW_CHARS`,
 8,000 chars) sent through `PrincipleExtractor`'s own request builder and
 parser, so the prompt, schema and post-processing are exactly what an ingest
 uses; only `llm_model` changes. Windows are chosen by a rule that doesn't look
@@ -42,9 +42,11 @@ from principle_audit import (
     source_files,
     text_numbers,
 )
-from processors.principle_extractor import _PRINCIPLE_WINDOW, PrincipleExtractor
+from processors.principle_extractor import PrincipleExtractor
 
-from shared.llm import billed_cost, create_message_growing, estimate_cost, served_tier, usage_tokens
+from shared.constants import PRINCIPLE_WINDOW_CHARS
+from shared.hashing import short_hash
+from shared.llm import create_message_growing, response_cost, usage_tokens
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -63,7 +65,7 @@ BOOK_SOURCES: tuple[tuple[str, str | None], ...] = (
 WEB_HOSTS = ("catalystathletics.com", "sportivnypress.com", "strongerbyscience.com")
 
 
-def densest_window(text: str, size: int = _PRINCIPLE_WINDOW) -> str:
+def densest_window(text: str, size: int = PRINCIPLE_WINDOW_CHARS) -> str:
     """The `size`-char window (step size/2) with the most '%' signs."""
     if len(text) <= size:
         return text
@@ -127,8 +129,6 @@ def run_model(model: str, windows: list[dict], checkpoint=None) -> dict:
     """Extract principles from every window with `model`; a clean window goes
     to `checkpoint` as it lands and one already there (same model and window
     text) is not re-run (RESUME-1)."""
-    import hashlib
-
     from config import Settings
     settings = Settings(llm_model=model)
     ext = PrincipleExtractor(settings)
@@ -137,24 +137,23 @@ def run_model(model: str, windows: list[dict], checkpoint=None) -> dict:
     per_window: list[dict[str, Any]] = []
     try:
         for w in windows:
-            key = f"{settings.llm_model}|{w['label']}|{hashlib.sha256(w['text'].encode()).hexdigest()[:16]}"
+            key = f"{settings.llm_model}|{w['label']}|{short_hash(w['text'], 16)}"
             if checkpoint is not None and key in checkpoint:
                 per_window.append(checkpoint.get(key))
                 continue
             repairs_before = repairs.count
-            msg = None
             t0 = time.perf_counter()
             try:
-                msg = create_message_growing(ext._get_client(), label=f"compare {model} {w['label']}",
+                msg = create_message_growing(ext.client, label=f"compare {model} {w['label']}",
                                              spend_role="principle_compare",
-                                             **ext._request_params(w["text"], w["title"]))
-                principles = ext._parse_response(msg, w["title"])
+                                             **ext.request_params(w["text"], w["title"]))
+                principles = ext.parse_response(msg, w["title"])
                 u = usage_tokens(msg.usage)
-                billed = billed_cost(msg.usage)
+                cost, billed = response_cost(msg, settings.llm_model)
                 error = None
             except Exception as e:                       # noqa: BLE001 — a failed window is a result
                 principles, u, error = [], {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0}, str(e)
-                billed = None
+                cost, billed = 0.0, False
             dt = time.perf_counter() - t0
             nums = text_numbers(w["text"])
             claims = unsup = with_numbers = empty = 0
@@ -170,10 +169,7 @@ def run_model(model: str, windows: list[dict], checkpoint=None) -> dict:
                 "window": w["label"], "principles": len(principles), "with_numbers": with_numbers,
                 "claims": claims, "unsupported": unsup, "empty_recommendation": empty,
                 "latency_s": round(dt, 1), "input_tokens": u["input"], "output_tokens": u["output"],
-                "cost_usd": round(billed if billed is not None else estimate_cost(
-                    u["input"], u["output"], settings.llm_model, service_tier=served_tier(getattr(msg, "usage", None)),
-                    cache_read_tokens=u["cache_read"], cache_creation_tokens=u["cache_creation"]), 4),
-                "cost_billed": billed is not None,
+                "cost_usd": round(cost, 4), "cost_billed": billed,
                 "error": error, "unsupported_claims": flagged,
                 "principle_names": [p.principle_name for p in principles],
                 "parser_repairs": repairs.count - repairs_before,

@@ -62,8 +62,10 @@ def _athlete_timezone_utc():
     await. A test that cares about the zone patches it again inside — the
     innermost patch wins."""
     with patch("web.queries.dashboard.get_athlete_timezone", return_value="UTC"), \
+         patch("web.queries.dashboard.get_training_weekdays", return_value=[]), \
          patch("web.queries.share.sources_by_session", return_value={}), \
          patch("web.queries.program.get_flagged_sessions", return_value=set()), \
+         patch("web.queries.program.generation_stats", return_value=None), \
          patch("web.queries.dashboard.get_program_to_replace", return_value=None), \
          patch("web.queries.dashboard.get_unlogged_sessions", return_value=[]), \
          patch("web.queries.adapt.preview", return_value={"maxes": None, "adapt": None}), \
@@ -109,7 +111,7 @@ def _week_data():
             "session_label": "Snatch Day", "estimated_duration_minutes": 60,
             "focus_area": "snatch", "log_id": None,
             "exercises": [{
-                "exercise_order": 1, "exercise_name": "Snatch",
+                "id": 1, "exercise_order": 1, "exercise_name": "Snatch",
                 "sets": 4, "reps": 3, "intensity_pct": 75.0,
                 "absolute_weight_kg": 75.0, "rpe_target": 7.5,
                 "rest_seconds": 180, "selection_rationale": None,
@@ -173,7 +175,7 @@ def test_login_invalid_credentials_returns_401():
 def test_login_valid_credentials_redirects():
     import bcrypt
     hashed = bcrypt.hashpw(b"secret", bcrypt.gensalt()).decode()
-    mock_athlete = {"id": 1, "name": "Test", "password_hash": hashed, "is_admin": True}
+    mock_athlete = {"id": 1, "name": "Test", "password_hash": hashed, "is_admin": True, "session_version": 0}
     client = TestClient(app, follow_redirects=False)
     with patch("web.routers.auth.async_fetch_one", return_value=mock_athlete):
         r = client.post("/login", data={"username": "test", "password": "secret"})
@@ -268,8 +270,8 @@ def test_dashboard_puts_the_next_unlogged_session_first_with_its_exercises():
 
 
 def test_dashboard_rolls_the_next_session_into_next_week():
-    from datetime import date
-    r, fetch = _dashboard(_program(start_date=date.today().isoformat()),          # week 1 of 6
+    from shared.timeutil import today_in_tz
+    r, fetch = _dashboard(_program(start_date=today_in_tz("UTC").isoformat()),    # week 1 of 6
                           sessions=[_session(11, 1, logged=True)], unlogged=[(21, 2, 1)],
                           session_detail={"id": 21, "week_number": 2, "day_number": 1,
                                           "session_label": "W2", "exercises": []})
@@ -279,8 +281,10 @@ def test_dashboard_rolls_the_next_session_into_next_week():
 
 def test_dashboard_offers_the_skipped_sessions_first():
     """UX-18: a week behind, the next session is the oldest unlogged one, with the count behind."""
-    from datetime import date, timedelta
-    start = (date.today() - timedelta(days=15)).isoformat()                       # week 3 of 6
+    from datetime import timedelta
+
+    from shared.timeutil import today_in_tz
+    start = (today_in_tz("UTC") - timedelta(days=15)).isoformat()                 # week 3 of 6
     r, fetch = _dashboard(_program(start_date=start), unlogged=[(12, 2, 3), (13, 2, 4), (21, 3, 1)],
                           session_detail={"id": 12, "week_number": 2, "day_number": 3, "session_label": "Late one",
                                           "exercises": []})
@@ -290,8 +294,11 @@ def test_dashboard_offers_the_skipped_sessions_first():
 
 def test_dashboard_prompts_to_complete_a_finished_block():
     """UX-19: everything logged, or the last week is past — and neither for a program with no sessions."""
-    from datetime import date, timedelta
-    today = date.today().isoformat()
+    from datetime import timedelta
+
+    from shared.timeutil import today_in_tz
+    utc_today = today_in_tz("UTC")               # the athlete's day here, not this machine's
+    today = utc_today.isoformat()
     r, fetch = _dashboard(_program(start_date=today), prescribed=8)
     assert "Block finished" in r.text and "Review and complete" in r.text
     fetch.assert_not_called()
@@ -299,7 +306,7 @@ def test_dashboard_prompts_to_complete_a_finished_block():
     assert "Review and complete" not in r.text
     detail = {"id": 9, "week_number": 6, "day_number": 4, "session_label": "Last", "exercises": []}
     for days, over in ((41, False), (42, True)):                                  # 6 weeks = 42 days
-        start = (date.today() - timedelta(days=days)).isoformat()
+        start = (utc_today - timedelta(days=days)).isoformat()
         r, _ = _dashboard(_program(start_date=start), unlogged=[(9, 6, 4)], session_detail=detail, prescribed=24)
         assert ("6 weeks are over" in r.text and "1 session is still unlogged" in " ".join(r.text.split())) is over
 
@@ -371,9 +378,11 @@ def test_program_detail_renders():
 def test_program_detail_opens_the_current_week_of_an_active_program():
     """UX-10: the week the athlete is in opens, not always week 1; a draft opens week 1."""
     import re
-    from datetime import date, timedelta
+    from datetime import timedelta
+
+    from shared.timeutil import today_in_tz
     weeks = [{**w, "week_number": n} for n in (1, 2, 3) for w in _week_data()]
-    start = (date.today() - timedelta(days=15)).isoformat()   # day 15 → week 3
+    start = (today_in_tz("UTC") - timedelta(days=15)).isoformat()   # day 15 → week 3
 
     def open_weeks(status):
         with patch("web.queries.program.get_program",
@@ -471,7 +480,7 @@ def test_program_page_marks_the_next_and_the_flagged_sessions():
 def test_week_header_shows_the_weeks_comp_lift_range_and_deload():
     """UX-73: working sets of every session; warm-ups, accessories and complexes left out."""
     def ex(name, pct, comp=True, warm=False, complex_id=None):
-        return {"exercise_order": 1, "exercise_name": name, "sets": 3, "reps": 2, "intensity_pct": pct,
+        return {"id": 1, "exercise_order": 1, "exercise_name": name, "sets": 3, "reps": 2, "intensity_pct": pct,
                 "absolute_weight_kg": 80.0, "rpe_target": 8.0, "rest_seconds": 120, "selection_rationale": None,
                 "is_comp_lift": comp, "is_warmup": warm, "complex_id": complex_id}
     base = _week_data()[0]["sessions"][0]
@@ -842,7 +851,7 @@ def test_update_exercise_log():
     with patch("web.queries.log_session.update_exercise_log", return_value=None):
         with patch("web.queries.log_session.get_exercise_log_entry", return_value=_tle()):
             with patch("web.queries.log_session.get_log_by_id", return_value=_log()):
-                with patch("web.queries.log_session.maybe_promote_max", return_value=False):
+                with patch("web.queries.log_session.maybe_promote_max", return_value=None):
                     r = _client.post(
                         "/log/10/exercise/5",
                         data={"weight_kg": "80", "rpe": "7.5", "sets_completed": "3", "reps_per_set": "3,3,3"},
@@ -984,6 +993,11 @@ _admin_client = TestClient(app, follow_redirects=True)
 _admin_client.cookies.set("session", _ADMIN_COOKIE)
 
 
+def _admin_in_db():
+    """`is_admin` counts from the database, not the cookie (SEC-1)."""
+    return patch("web.auth.load_account", return_value={"session_version": 0, "is_admin": True})
+
+
 def _job_row():
     from datetime import datetime
     return {
@@ -995,10 +1009,10 @@ def _job_row():
 
 
 def test_admin_jobs_page_renders():
-    with patch("web.routers.admin.get_recent_jobs", return_value=[_job_row()]):
+    with patch("web.routers.admin.get_recent_jobs", return_value=[_job_row()]), _admin_in_db():
         r = _admin_client.get("/admin/jobs")
     assert r.status_code == 200, f"Expected 200, got {r.status_code}"
-    assert b"accumulation" in r.content
+    assert b"Accumulation</span>" in r.content                                  # the shared badge (UX-65)
 
 
 def test_admin_job_detail_null_cost_renders():
@@ -1011,7 +1025,7 @@ def test_admin_job_detail_null_cost_renders():
          "model": "m", "input_tokens": 10, "output_tokens": 5,
          "estimated_cost_usd": 0.01, "error_message": None, "validation_errors": None},
     ]
-    with patch("web.routers.admin.get_job_detail", return_value=rows):
+    with patch("web.routers.admin.get_job_detail", return_value=rows), _admin_in_db():
         r = _admin_client.get("/admin/jobs/1")
     assert r.status_code == 200, f"Expected 200, got {r.status_code}"
     assert b"$0.0100" in r.content
@@ -1077,13 +1091,14 @@ def test_safe_back_rejects_control_char_smuggling():
 def test_exercise_log_nan_weight_never_promotes():
     """WEB-L4 guarded the stored row, but the promotion branch re-parsed the
     raw form value with bare float() — nan is truthy and beats any stored max,
-    poisoning athlete_maxes (audit2-M1)."""
+    poisoning athlete_maxes (audit2-M1). It now reads the stored weight, which
+    is 0 for nan (end to end in test_log_page.py)."""
     with patch("web.queries.log_session.get_log_by_id", return_value=_log()), \
          patch("web.queries.log_session.create_exercise_log", return_value=5), \
-         patch("web.queries.log_session.maybe_promote_max", return_value=False) as mock_promote, \
+         patch("web.queries.log_session.maybe_promote_max", return_value=None) as mock_promote, \
          patch("web.queries.log_session.get_session_with_exercises", return_value=_session_detail()), \
          patch("web.queries.log_session.get_logged_exercises", return_value=[]), \
-         patch("web.queries.log_session.get_exercise_log_entry", return_value=_tle()):
+         patch("web.queries.log_session.get_exercise_log_entry", return_value={**_tle(), "weight_kg": 0.0}):
         r = _client.post("/log/10/exercise", data={
             "exercise_name": "Snatch", "session_exercise_id": "1",
             "weight_kg": "nan", "sets_completed": "1", "reps_per_set": "1",
@@ -1097,10 +1112,10 @@ def test_exercise_log_promotes_with_the_log_date_and_stored_make_rate():
     make rate; it now gets the log's own date and the stored (bounded) rate."""
     from datetime import date
     from decimal import Decimal
-    tle = {**_tle(), "make_rate": Decimal("0.00")}
+    tle = {**_tle(), "make_rate": Decimal("0.00"), "weight_kg": Decimal("105.0")}
     with patch("web.queries.log_session.get_log_by_id", return_value=_log()), \
          patch("web.queries.log_session.create_exercise_log", return_value=5), \
-         patch("web.queries.log_session.maybe_promote_max", return_value=False) as mock_promote, \
+         patch("web.queries.log_session.maybe_promote_max", return_value=None) as mock_promote, \
          patch("web.queries.log_session.get_session_with_exercises", return_value=_session_detail()), \
          patch("web.queries.log_session.get_logged_exercises", return_value=[]), \
          patch("web.queries.log_session.get_exercise_log_entry", return_value=tle):
@@ -1115,7 +1130,7 @@ def test_exercise_log_promotes_with_the_log_date_and_stored_make_rate():
 
     with patch("web.queries.log_session.get_log_by_id", return_value=_log()), \
          patch("web.queries.log_session.update_exercise_log", return_value=None), \
-         patch("web.queries.log_session.maybe_promote_max", return_value=False) as mock_promote, \
+         patch("web.queries.log_session.maybe_promote_max", return_value=None) as mock_promote, \
          patch("web.queries.log_session.get_exercise_log_entry", return_value=_tle()):
         r = _client.post("/log/10/exercise/5", data={"weight_kg": "106"})
     assert r.status_code == 200
@@ -1126,8 +1141,8 @@ def test_exercise_log_promotes_with_the_log_date_and_stored_make_rate():
 def test_update_exercise_log_inf_weight_never_promotes():
     with patch("web.queries.log_session.get_log_by_id", return_value=_log()), \
          patch("web.queries.log_session.update_exercise_log", return_value=None), \
-         patch("web.queries.log_session.maybe_promote_max", return_value=False) as mock_promote, \
-         patch("web.queries.log_session.get_exercise_log_entry", return_value=_tle()):
+         patch("web.queries.log_session.maybe_promote_max", return_value=None) as mock_promote, \
+         patch("web.queries.log_session.get_exercise_log_entry", return_value={**_tle(), "weight_kg": 0.0}):
         r = _client.post("/log/10/exercise/5", data={"weight_kg": "inf"})
     assert r.status_code == 200, r.status_code
     assert not mock_promote.called, "inf weight must never reach maybe_promote_max (audit2-M1)"
@@ -1453,6 +1468,39 @@ def test_complete_with_no_make_rate_logged_renders_not_logged():
     assert "↑ Advanced" in r.text                      # the missing make rate did not hold the phase
 
 
+def test_an_outcome_without_rpe_reads_not_logged_everywhere():
+    """A null RPE average is "not logged" on the outcome card, the program list
+    and the re-dose card, never "+0.00" or "on target"."""
+    from types import SimpleNamespace
+
+    from feedback import _compute_phase_verdict
+    from redose import Adaptation
+    from web.app import templates
+    verdict = _compute_phase_verdict("accumulation", 83.0, 0.82, None)
+    with patch("web.queries.program.get_program", return_value=_program(status="active")), \
+         patch("web.queries.program.complete_program",
+               return_value=_outcome(avg_rpe_deviation=None, phase_verdict=verdict)):
+        r = _client.post("/program/1/complete")
+    assert r.status_code == 200
+    card = " ".join(r.text.split())
+    assert '<p class="text-xs text-ink-faint">not logged</p>' in card and "actual − target" not in card
+    assert "↑ Advanced" in card and "+0.00" not in card
+
+    done = _program(status="completed", outcome_summary=_stored_outcome(avg_rpe_deviation=None))
+    with patch("web.queries.program.get_all_programs", return_value=[done]):
+        listed = _client.get("/program").text
+    assert "RPE not logged" in listed and "RPE vs target" not in listed
+
+    def redose_card(rpe):
+        cut = Adaptation(-3.0, 0.0, ["Intensity ceiling -3.0% (low make rate)"], 4, rpe, 0.5)
+        html = templates.get_template("partials/redose_cards.html").render(
+            program=SimpleNamespace(id=1), redose={"maxes": None, "adapt": {
+                "adaptation": cut, "sessions": 2, "lines": [], "changes": []}})
+        return " ".join(html.split())
+    assert "RPE not logged, make rate 50%." in redose_card(None)
+    assert "RPE +0.0 against target, make rate 50%." in redose_card(0.0)
+
+
 def test_complete_response_keeps_export_controls_alive():
     """FE-H2: the complete response used to replace #program-actions wholesale,
     taking the Export CSV / Export PDF controls with it. It must now fill
@@ -1566,7 +1614,9 @@ def test_every_local_asset_a_template_references_exists():
     tpl_dir = Path(__file__).parent.parent / "web" / "templates"
     refs = set()
     for tpl in tpl_dir.rglob("*.html"):
-        refs |= set(re.findall(r'(?:href|src)="(/static/[^"{]+)"', tpl.read_text(encoding="utf-8")))
+        text = tpl.read_text(encoding="utf-8")
+        refs |= set(re.findall(r'(?:href|src)="(/static/[^"{]+)"', text))
+        refs |= {f"/static/{name}" for name in re.findall(r"static_url\('([^']+)'\)", text)}
     assert refs, "expected the templates to reference local assets"
     for path in sorted(refs):
         r = _unauthed.get(path)
@@ -1942,13 +1992,13 @@ def test_child_template_blocks_all_exist_in_base():
     assert not missing, f"blocks never rendered by base.html: {missing}"
 
 
-def test_log_session_date_script_reaches_the_page():
+def test_log_session_script_reaches_the_page():
     with patch("web.queries.log_session.get_session_with_exercises", return_value=_session_detail()):
         with patch("web.queries.log_session.get_existing_log", return_value=None):
             with patch("web.routers.log_session.get_athlete_timezone", return_value="UTC"):
                 r = _client.get("/log/1")
     assert r.status_code == 200, f"Expected 200, got {r.status_code}"
-    assert 'input[name="log_date"]' in r.text, "the extra_js block must render"
+    assert "closest('[data-rest]')" in r.text, "the extra_js block must render"
 
 
 # ── FE-H4: status changes must re-render the action buttons ───────────────────
@@ -2436,8 +2486,9 @@ def test_closed_signup_blocks_visitors_only():
 
 
 def test_closed_signup_keeps_first_run_and_admin_setup_open():
-    for login_exists, session in ((False, None), (True, {"athlete_id": 1, "is_admin": True})):
-        page, post, create = _setup_requests(login_exists, session)
+    for login_exists, session in ((False, None), (True, {"athlete_id": 1})):
+        with _admin_in_db():
+            page, post, create = _setup_requests(login_exists, session)
         assert page.status_code == 200 and post.headers["location"] == "/" and create.called
 
 
@@ -2482,7 +2533,7 @@ def test_the_csp_allows_only_what_the_templates_use():
         assert directive in csp
     assert "unsafe-eval" not in csp
     # what would need 'unsafe-eval': hx-on, js: values, an hx-trigger filter
-    needs_eval = re.compile("hx-on|hx-va(ls|rs)=.js:|hx-trigger=.[^>]*[[]")
+    needs_eval = re.compile(r"hx-on|hx-va(ls|rs)=.js:|hx-trigger=.[^>]*\[")
     templates = Path(__file__).parent.parent / "web" / "templates"
     assert not [p.name for p in templates.rglob("*.html") if needs_eval.search(p.read_text(encoding="utf-8"))]
 
@@ -2516,5 +2567,5 @@ def test_a_log_whose_program_was_deleted_has_no_session_form():
              patch("web.queries.log_session.get_session_with_exercises", return_value=session), \
              patch("web.queries.log_session.get_logged_exercises", return_value=[_tle()]):
             return _client.delete("/log/10/exercise/5").text
-    assert 'hx-post="/log/"' not in remove(None) and 'hx-post="/log/10/exercise"' in remove(None)
-    assert 'hx-post="/log/1"' in remove(_session_detail())
+    assert "/log/session/" not in remove(None) and 'hx-post="/log/10/exercise"' in remove(None)
+    assert 'hx-post="/log/session/1/exercise"' in remove(_session_detail())

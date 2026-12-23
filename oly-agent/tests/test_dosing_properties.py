@@ -174,26 +174,28 @@ def _not_idempotent(table: str) -> list[str]:
     return out
 
 
-_REDOSE_XFAIL = pytest.mark.xfail(strict=True, reason=(
-    "_fit_session_volume adds sets toward the target, then trims the zone back under Prilepin's cap; with a "
-    "target above the cap it moves sets between rows of a session that already fits"))
-
-
-@pytest.mark.parametrize("table", [pytest.param(t, marks=_REDOSE_XFAIL) if t == "prilepin" else t
-                                   for t in VOLUME_TABLES])
+@pytest.mark.parametrize("table", VOLUME_TABLES)
 def test_dosing_twice_changes_nothing(table):
     bad = _not_idempotent(table)
     assert not bad, f"{len(bad)} sessions moved again; shortest:\n{min(bad, key=len)}"
 
 
-@_REDOSE_XFAIL
 def test_a_session_at_its_zone_cap_comes_back_unchanged():
-    """The minimal case of the property above: 10 reps at 92 % is the zone's
-    maximum, the target of 14 can't be met, yet 4 + 1 sets become 3 + 2."""
+    """BUG-77, the minimal case of the property above: 10 reps at 92 % is the
+    zone's maximum and the target of 14 can't be met; 4 + 1 sets became 3 + 2."""
     rows = [_row("Clean", "clean", 4, 2, 92.0, 1), _row("Clean", "clean", 1, 2, 92.0, 2)]
     week = {"intensity_floor": 80.0, "intensity_ceiling": 92.0, "reps_per_set_range": [1, 2]}
     _, edits = dose_session(rows, week, 14)
     assert edits == [] and [r["sets"] for r in rows] == [4, 1]
+
+
+def test_reps_a_full_zone_cannot_take_go_to_a_row_in_another_zone():
+    """BUG-77: the zone's surplus is cut first, then the session is filled up
+    where there is room — the 90–100 zone stays at 10, the 80–90 row grows."""
+    rows = [_row("Clean", "clean", 7, 2, 92.0, 1), _row("Clean", "clean", 1, 2, 85.0, 2)]
+    week = {"intensity_floor": 80.0, "intensity_ceiling": 92.0, "reps_per_set_range": [1, 2]}
+    dose_session(rows, week, 18)
+    assert [r["sets"] for r in rows] == [5, 3]
 
 
 # ── Prilepin ─────────────────────────────────────────────────────────────────

@@ -10,7 +10,6 @@ import logging
 from datetime import date, timedelta
 from typing import TypedDict
 
-# Make shared/ importable when running from oly-agent/ or the repo root
 from demographics import age_band, age_from_dob
 from models import AthleteContext
 from weight_resolver import build_maxes_dict
@@ -19,6 +18,7 @@ from shared.constants import (
     COLD_START_MAX_RECENCY_DAYS,
     MAX_PREVIOUS_PROGRAM_EXERCISES,
     MAX_PREVIOUS_PROGRAM_TOP_SETS,
+    RECENT_LOG_DAYS,
     SQUAT_MAX_REFS,
 )
 from shared.db import fetch_all, fetch_one
@@ -132,8 +132,8 @@ def assess(athlete_id: int, conn) -> AthleteContext:
     # and max recency; the server's calendar is a day off across midnight (BUG-22).
     today = today_in_tz(athlete.get("timezone"))
 
-    # ── Recent training logs (last 14 days) ────────────────────
-    cutoff = today - timedelta(days=14)
+    # ── Recent training logs ───────────────────────────────────
+    cutoff = today - timedelta(days=RECENT_LOG_DAYS)
     recent_logs = fetch_all(
         conn,
         """

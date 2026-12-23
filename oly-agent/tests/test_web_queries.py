@@ -4,7 +4,7 @@ Tests for web query/job helpers touched by the web LOW batch:
   - W-L4: get_job_status reads ownership from the job's embedded args
   - W-L6: _representative_reps_per_set (prescribed volume basis)
   - W-L7: _parse_log_date clamping
-  - W-INFO: prefillExercise uses data-* attributes, not JS-string interpolation
+  - W-INFO: exercise names reach scripts as data-* attributes, not JS strings
 
 Run: PYTHONUTF8=1 uv run pytest tests/test_web_queries.py
 """
@@ -930,9 +930,9 @@ def _promote(weight_kg, make_rate=None, current=None, log_date=date(2030, 3, 4))
     write = AsyncMock()
     with patch("web.async_db.async_fetch_one", fake_fetch_one), \
          patch("web.queries.program._write_athlete_max", write):
-        promoted = asyncio.run(lsq.maybe_promote_max(
+        attempt = asyncio.run(lsq.maybe_promote_max(
             MagicMock(), 1, 9, weight_kg, log_date, make_rate=make_rate))
-    return promoted, (write.call_args if write.called else None)
+    return attempt is not None and attempt.promoted,(write.call_args if write.called else None)
 
 
 def test_promote_max_dates_the_row_with_the_log_date():
@@ -1133,15 +1133,15 @@ def test_worker_never_retries_a_generation():
     assert kwargs["retry_jobs"] is False
 
 
-# ── W-INFO: prefillExercise uses data-* attributes ───────────────────────────
+# ── W-INFO: an exercise name reaches the script through a data-* attribute ───
 
-def test_prefill_uses_data_attributes_not_js_string():
-    tpl = (Path(__file__).parent.parent / "web" / "templates" / "partials"
-           / "exercise_log_section.html").read_text(encoding="utf-8")
-    assert "onclick=\"prefillExercise(this)\"" in tpl
-    assert "data-name=" in tpl
-    # the old JS-string interpolation form must be gone
-    assert "prefillExercise('" not in tpl
+def test_the_log_page_passes_names_as_data_attributes_not_js_strings():
+    """A name with a quote broke out of the old onclick="prefill('…')". The log
+    page's rows carry no inline handler; the rest timer reads data-rest-name."""
+    partials = Path(__file__).parent.parent / "web" / "templates" / "partials"
+    for name in ("exercise_log_section", "exercise_log_entry", "log_row", "log_extras", "log_finish", "log_fields"):
+        assert "onclick" not in (partials / f"{name}.html").read_text(encoding="utf-8"), name
+    assert 'data-rest-name="{{ row.exercise_name }}"' in (partials / "log_row.html").read_text(encoding="utf-8")
 
 
 # ── FE-L5: the Warmup badge must key off structure, not prose ────────────────
@@ -1178,7 +1178,7 @@ def test_warmup_set_handles_missing_and_junk_intensity():
 def test_get_program_weeks_tags_warmup_rows():
     """The template just reads ex.is_warmup, so the query has to set it."""
     from web.queries.program import get_program_weeks
-    sessions = [{"id": 1, "week_number": 1, "day_number": 1, "session_label": "Snatch Day",
+    sessions = [{"id": 1, "program_id": 1, "week_number": 1, "day_number": 1, "session_label": "Snatch Day",
                  "estimated_duration_minutes": 60, "focus_area": "snatch", "log_id": None}]
     exercises = [
         {"session_id": 1, "exercise_order": 1, "exercise_name": "Snatch", "sets": 2, "reps": 3,
@@ -1391,7 +1391,7 @@ def test_templates_carry_no_palette_of_their_own():
     tpl_dir = _WEB / "templates"
     for name in ("base.html", "login.html", "setup.html", "error.html"):
         text = (tpl_dir / name).read_text(encoding="utf-8")
-        assert "/static/tailwind.css" in text, f"{name} does not load the compiled CSS"
+        assert "/static/tailwind.css" in text or "static_url('tailwind.css')" in text, f"{name} does not load the compiled CSS"
         assert "--text-sec" not in text and "--navy" not in text, \
             f"{name} still defines its own palette"
     # program.html keeps a page-specific @media print block, and share_page.html
@@ -1441,8 +1441,8 @@ def test_nav_menu_closes_on_outside_click_and_escape():
 
 _FORM_TEMPLATES = [
     "profile.html", "setup.html", "log_session.html", "login.html",
-    "partials/exercise_log_section.html", "partials/exercise_log_entry.html",
-    "partials/maxes_table.html", "partials/weight_class_select.html",
+    "partials/log_fields.html", "partials/log_extras.html", "partials/log_finish.html",
+    "partials/maxes_table.html","partials/weight_class_select.html",
 ]
 
 _LABEL = re.compile(r"<label\b(?![^>]*\bfor=)[^>]*>((?:(?!</?label)[\s\S])*?)</label>")
@@ -1465,32 +1465,28 @@ def test_every_label_is_associated_with_a_control():
 
 
 def test_repeated_row_ids_are_scoped_per_row():
-    """exercise_log_entry.html renders once per logged exercise and shares field
-    names with the add-exercise form, so name-based ids would collide."""
-    tpl = (Path(__file__).parent.parent / "web" / "templates" / "partials"
-           / "exercise_log_entry.html").read_text(encoding="utf-8")
-    for field in ("sets", "reps", "weight", "rpe", "make-rate", "notes"):
-        assert f'id="tle-{{{{ tle.id }}}}-{field}"' in tpl, f"{field} id is not row-scoped"
+    """log_fields.html renders once per prescribed row, logged entry and extra
+    form, so its ids carry the caller's prefix. test_log_page.py checks the
+    rendered ids; this pins that every include sets one."""
+    partials = Path(__file__).parent.parent / "web" / "templates" / "partials"
+    fields = (partials / "log_fields.html").read_text(encoding="utf-8")
+    for field in ("sets", "reps", "weight", "rpe", "makes", "notes"):
+        assert f'id="{{{{ pid }}}}-{field}"' in fields, f"{field} id is not row-scoped"
+    for name, prefix in (("exercise_log_entry", "'tle-' ~ tle.id"), ("log_row", "'ex-' ~ row.id"),
+                         ("log_extras", "'extra'")):
+        assert f"pid = {prefix} %}}" in (partials / f"{name}.html").read_text(encoding="utf-8"), name
 
 
 # ── FE-M8: the exercise row's edit form must be keyboard-reachable ────────────
 
-def test_exercise_row_has_a_real_toggle_button():
+def test_edit_forms_open_from_a_native_disclosure():
     """The row was a <div onclick> with no role, tabindex or key handler, so a
-    keyboard user could not open the edit form at all."""
-    tpl = (Path(__file__).parent.parent / "web" / "templates" / "partials"
-           / "exercise_log_entry.html").read_text(encoding="utf-8")
-    assert 'aria-controls="tle-edit-{{ tle.id }}"' in tpl, \
-        "the toggle must point at the form it opens"
-    assert 'aria-expanded="false"' in tpl
-    assert 'id="tle-toggle-{{ tle.id }}"' in tpl, "toggleEdit needs it to sync aria-expanded"
-
-
-def test_toggle_edit_syncs_aria_expanded():
-    tpl = (Path(__file__).parent.parent / "web" / "templates" / "partials"
-           / "exercise_log_section.html").read_text(encoding="utf-8")
-    assert "function toggleEdit" in tpl
-    assert "aria-expanded" in tpl, "the toggle's state must follow the form's visibility"
+    keyboard user could not open the edit form at all. <details> brings the
+    focus, the keys and the expanded state, with no script to go missing."""
+    partials = Path(__file__).parent.parent / "web" / "templates" / "partials"
+    for name in ("exercise_log_entry", "log_row"):
+        text = (partials / f"{name}.html").read_text(encoding="utf-8")
+        assert re.search(r"<details[^>]*>\s*<summary[^>]*>[\s\S]*?</summary>\s*<form", text), name
 
 
 # ── FE-M6: the delete button must be reachable without hover ─────────────────
@@ -1511,9 +1507,9 @@ def test_done_link_is_not_labelled_as_a_save():
     over HTMX — but the label read "Save Session ✓", which implies unsaved work
     and trains users to fear leaving the page."""
     tpl = (Path(__file__).parent.parent / "web" / "templates" / "partials"
-           / "exercise_log_section.html").read_text(encoding="utf-8")
+           / "log_finish.html").read_text(encoding="utf-8")
     assert "Save Session" not in tpl
-    assert "Done — back to dashboard" in tpl
+    assert ">Back to dashboard</a>" in tpl
 
 
 # ── FE-M3: every HTMX action shows an in-flight state ────────────────────────
@@ -1548,6 +1544,8 @@ def test_every_htmx_trigger_gets_a_busy_state():
             # excluded so #gen-status doesn't flicker every 3s).
             if "hx-trigger" in attrs and "every" in attrs:
                 continue
+            if 'hx-trigger="load"' in attrs and "data-quiet" in attrs:
+                continue                                   # fills itself in after the page; nobody clicked
             uncovered.append(f"{p.name}: <{tag}>")
     assert not uncovered, f"htmx triggers with no in-flight feedback: {uncovered}"
 
@@ -1602,7 +1600,7 @@ def test_no_alpine_leftovers():
 def _adherence(prescribed, logged):
     from web.queries.dashboard import get_adherence
     with patch("web.async_db.async_fetch_one",
-               new=AsyncMock(side_effect=[{"cnt": prescribed}, {"cnt": logged}])):
+               new=AsyncMock(return_value={"prescribed": prescribed, "logged": logged})):
         return asyncio.run(get_adherence(MagicMock(), 1, 4))
 
 
@@ -1800,3 +1798,92 @@ def test_completion_and_reflow_run_in_a_thread():
         assert asyncio.run(pq.advance_macrocycle(1, "outcome")) == {"finished": True}
     assert len(threads) == 3 and threading.main_thread() not in threads
     assert conn.commit.call_count == 2 and conn.close.call_count == 2
+
+
+# ── PERF-12 / 13 / 15 / 17: fewer statements over the same rows ──────────────
+
+def test_the_share_page_runs_the_same_queries_for_six_programs_as_for_one():
+    from tests.factories import FakeConn
+    from web.queries import share as qs
+
+    def statements(ids):
+        conn = FakeConn((r"FROM generated_programs WHERE athlete_id = \$1 AND id = ANY", [
+            {"id": i, "name": f"P{i}", "phase": "accumulation", "status": "draft", "duration_weeks": 4,
+             "sessions_per_week": 4, "start_date": None, "rationale": None, "generation_params": {},
+             "macrocycle_id": 3, "macrocycle_block_index": 0} for i in ids]))
+        assert len(asyncio.run(qs.build_share_data(conn, 1, ids))["programs"]) == len(ids)
+        return [sql for sql, _ in conn.calls]
+    assert statements([1, 2, 3, 4, 5, 6]) == statements([1])
+
+
+def test_dashboard_panels_read_the_maxes_already_loaded():
+    """An estimated max is shown in the table but is no max to compare or to reach a goal with."""
+    from tests.factories import FakeConn
+    from web.queries import dashboard as dq
+    maxes = [{"exercise_name": "Snatch", "weight_kg": 80, "is_estimated": False},
+             {"exercise_name": "Clean & Jerk", "weight_kg": 100, "is_estimated": False},
+             {"exercise_name": "Back Squat", "weight_kg": 140, "is_estimated": True}]
+    conn = FakeConn((r"FROM athlete_goals", [{"goal": "competition_prep", "competition_date": None,
+                                              "competition_name": None, "target_snatch_kg": 100, "target_cj_kg": None}]))
+    ratios = asyncio.run(dq.get_lift_ratios(conn, 1, maxes))
+    goal = asyncio.run(dq.get_goal_progress(conn, 1, date(2026, 1, 1), maxes))
+    assert [(r["label"], r["value"]) for r in ratios] == [("Snatch / C&J", 0.8)]
+    assert goal["snatch"]["current"] == 80.0 and goal["snatch"]["pct"] == 80 and goal["cj"] is None
+    assert not conn.sent("athlete_maxes")
+
+
+def test_weekly_volume_from_the_loaded_weeks_equals_the_queried_one():
+    from tests.factories import FakeConn
+    from web.queries import program as pq
+    rows = [{"sets": 5, "reps": "3", "absolute_weight_kg": 100.0}, {"sets": 3, "reps": "10", "absolute_weight_kg": None}]
+    weeks = [{"week_number": 2, "sessions": [{"exercises": rows}]}]
+    queried = FakeConn((r"session_exercises", [{**rows[0], "week_number": 2}]))
+    loaded = FakeConn()
+    expected = [{"week": 2, "prescribed": 1500, "actual": None}]
+    assert asyncio.run(pq.get_program_volume_by_week(queried, 5)) == expected
+    assert asyncio.run(pq.get_program_volume_by_week(loaded, 5, weeks)) == expected
+    assert len(loaded.calls) == 1                       # the logs only
+
+
+def test_the_jobs_page_limits_programs_before_it_aggregates():
+    from tests.factories import FakeConn
+    from web.queries.admin import get_recent_jobs
+    conn = FakeConn()
+    asyncio.run(get_recent_jobs(conn, 7))
+    [(sql, args)] = conn.calls
+    assert args == (7,) and sql.index("LIMIT $1") < sql.index("SUM(gl.estimated_cost_usd)")
+
+
+def test_the_status_poll_reads_the_workers_report():
+    from tests.factories import FakeRedis
+    from web.worker import _report_progress
+    row = {"program_id": 42, "planned": 24, "saved": 9, "spent": 0.31}
+
+    async def run(redis, read):
+        with patch.object(jobs, "_arq_pool", redis), patch.object(jobs, "PROGRESS_REFRESH_SECONDS", 0), \
+             patch("web.worker._read_progress", side_effect=read):
+            task = asyncio.create_task(_report_progress(redis, "j1", 1))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            return await jobs.get_progress("j1")
+    redis = FakeRedis()
+    assert asyncio.run(run(redis, lambda _athlete: row)) == row
+    assert set(redis.ttl.values()) == {jobs.PROGRESS_TTL_SECONDS}
+    assert asyncio.run(run(FakeRedis(), lambda _athlete: {})) == {}       # running, no draft yet
+    # a failing read is survived, and the poll then asks the database
+    assert asyncio.run(run(FakeRedis(), OSError("db down"))) is None
+    with patch.object(jobs, "_arq_pool", None):
+        assert asyncio.run(jobs.get_progress("j1")) is None
+
+
+def test_the_workers_progress_read_is_json_ready():
+    import json
+    from decimal import Decimal
+
+    from web.worker import _read_progress
+    row = {"program_id": 42, "planned": 24, "saved": 9, "spent": Decimal("0.3125")}
+    conn = MagicMock()
+    with patch("shared.db.get_connection", return_value=conn), patch("shared.db.fetch_one", return_value=row) as fetch:
+        assert json.loads(json.dumps(_read_progress(7)))["spent"] == 0.3125
+    assert "$1" not in fetch.call_args.args[1] and fetch.call_args.args[2]["p1"] == 7
+    assert conn.close.called

@@ -2,6 +2,7 @@
 {% block title %}Generation Jobs — Oly Agent{% endblock %}
 
 {% block content %}
+{% import "partials/badges.html" as badges %}
 <h1 class="text-2xl font-bold mb-1">Generation Jobs</h1>
 <p class="text-ink-muted text-sm mb-6">Recent program generation runs — aggregated from <code>generation_log</code>.</p>
 
@@ -26,7 +27,7 @@
       <tr class="hover:bg-paper-150">
         <td class="py-3 pr-4">
           <a href="/admin/jobs/{{ job.program_id }}"
-             class="text-blue-600 hover:underline font-mono font-medium">#{{ job.program_id }}</a>
+             class="link font-mono font-medium">#{{ job.program_id }}</a>
           {# UX-14: the Errors column is hidden on a phone — flag the row instead #}
           {% if job.last_error %}<span class="sm:hidden ml-0.5 text-red-700 text-xs font-bold" title="{{ job.last_error }}">!</span>{% endif %}
         </td>
@@ -34,19 +35,9 @@
           <span class="text-ink-800">{{ job.athlete_name }}</span>
         </td>
         <td class="py-3 pr-4 hidden sm:table-cell">
-          {% if job.phase %}
-          <span class="text-xs px-2 py-0.5 rounded-full font-medium {{ job.phase | phase_color }}">
-            {{ job.phase }}
-          </span>
-          {% else %}
-          <span class="text-ink-faint">—</span>
-          {% endif %}
+          {% if job.phase %}{{ badges.phase_badge(job.phase) }}{% else %}<span class="text-ink-faint">—</span>{% endif %}
         </td>
-        <td class="py-3 pr-4">
-          <span class="text-xs px-2 py-0.5 rounded-full font-medium {{ job.program_status | status_color }}">
-            {{ job.program_status }}
-          </span>
-        </td>
+        <td class="py-3 pr-4">{{ badges.status_badge(job.program_status) }}</td>
         <td class="py-3 pr-4 whitespace-nowrap">
           {% if job.failed_sessions > 0 %}
           <span class="text-green-700 font-medium">{{ job.successful_sessions }}</span>
@@ -90,7 +81,7 @@
 </div>
 {% else %}
 <div class="bg-paper-100 border border-line rounded-xl p-8 text-center text-ink-faint text-sm">
-  No generation jobs found. Run <a href="/generate" class="text-blue-700 hover:underline">Generate Program</a> to create one.
+  No generation jobs found. Run <a href="/generate" class="link">Generate Program</a> to create one.
 </div>
 {% endif %}
 {% endblock %}

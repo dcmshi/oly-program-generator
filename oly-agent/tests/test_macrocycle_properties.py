@@ -116,7 +116,16 @@ def test_a_whole_macrocycle_through_completion(level, meet):
             assert after[:i] == before[:i] and after[i] == {**before[i], "reflowed": True}, ctx
             phases = [b["phase"] for b in after]
             assert phases[-1] == "realization" and phases.count("realization") == 1, ctx
-            assert [_ORDER.index(p) for p in phases] == sorted(_ORDER.index(p) for p in phases), ctx
+            # phases go back only to start a new wave after an intensification,
+            # and only a meet-date reflow of a completed one plans that
+            drops = [k for k, (a, b) in enumerate(zip(phases, phases[1:], strict=False))
+                     if _ORDER.index(b) < _ORDER.index(a)]
+            assert all((phases[k], phases[k + 1]) == ("intensification", "accumulation") for k in drops), ctx
+            new = [k for k in drops if k >= i]
+            assert not new or (meet and "intensification" in phases[:i + 1] and len(new) == 1), ctx
+            if meet:
+                left = max(1, (comp - today).days // 7)
+                assert sum(b["weeks"] for b in after[i + 1:]) == (0 if phase == "realization" else left), ctx
             assert all(b["weeks"] >= 1 for b in after), ctx
             # the same completion again changes nothing (BUG-9)
             writes = rows.writes

@@ -47,7 +47,7 @@ def test_page_says_to_migrate_before_the_table_exists():
     with patch("web.queries.labels.table_ready", return_value=False):
         r = _client().get("/labels")
         posted = _client().post("/labels", data={"left_id": 1, "right_id": 2, "overall": "tie"})
-    assert r.status_code == 200 and "make migrate" in r.text
+    assert r.status_code == 200 and "needs a database update" in r.text and "make migrate" not in r.text
     assert posted.status_code == 503
 
 

@@ -174,3 +174,20 @@ def test_request_params_disable_thinking_under_the_schema():
     assert params["messages"] == [{"role": "user", "content": "prompt"}]
     sol = request_params("openai/gpt-6.1-sol", "prompt")
     assert sol["output_config"]["effort"] == "low" and "format" in sol["output_config"]
+
+
+def test_a_label_in_another_case_is_restored_before_parsing():
+    """MODEL-17: enum casing isn't guaranteed. The shared wrapper restores the
+    schema's spelling, so parse_labels' exact match keeps the label."""
+    import json
+    from types import SimpleNamespace
+
+    from relabel_chunk_types import parse_labels, request_params
+
+    from shared.llm import create_message_with_retries, message_text
+
+    text = json.dumps({"labels": [{"index": 1, "chunk_type": "Periodization", "confidence": 0.9}]})
+    reply = SimpleNamespace(content=[SimpleNamespace(type="text", text=text)], stop_reason="end_turn", usage=None)
+    client = SimpleNamespace(messages=SimpleNamespace(create=lambda **kw: reply))
+    message = create_message_with_retries(client, spend_role="relabel", **request_params("claude-haiku-4-5", "p"))
+    assert parse_labels(message_text(message), {1}) == {1: ("periodization", 0.9)}

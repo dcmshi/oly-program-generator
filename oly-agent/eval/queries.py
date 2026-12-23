@@ -86,7 +86,7 @@ def _plan(phase: str, level: str = EVAL_LEVEL, week: int = 1) -> tuple[ProgramPl
                     is_deload=target["is_deload"])
     plan = ProgramPlan(phase=phase, duration_weeks=EVAL_DURATION_WEEKS, sessions_per_week=EVAL_SESSIONS_PER_WEEK,
                        deload_week=EVAL_DELOAD_WEEK, weekly_targets=[wt], session_templates=templates,
-                       active_principles=[], supporting_chunks=[])
+                       active_principles=[])
     return plan, wt
 
 

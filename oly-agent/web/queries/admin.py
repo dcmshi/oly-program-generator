@@ -6,10 +6,18 @@ async def get_recent_jobs(conn, limit: int = 100) -> list[dict]:
     """Aggregate generation_log by program_id, newest first.
 
     Returns one row per program with rolled-up cost, attempt counts,
-    status, and the most recent error message (if any).
+    status, and the most recent error message (if any). The newest programs
+    are picked first, so only their attempts are read (PERF-15).
     """
     rows = await conn.fetch(
         """
+        WITH recent AS (
+            SELECT id, athlete_id, phase, status
+            FROM generated_programs gp
+            WHERE EXISTS (SELECT 1 FROM generation_log l WHERE l.program_id = gp.id)
+            ORDER BY created_at DESC
+            LIMIT $1
+        )
         SELECT
             gl.program_id,
             a.name                                            AS athlete_name,
@@ -27,12 +35,11 @@ async def get_recent_jobs(conn, limit: int = 100) -> list[dict]:
                 FILTER (WHERE gl.error_message IS NOT NULL))[1]  AS last_error,
             MAX(gl.validation_errors::text)
                 FILTER (WHERE gl.status = 'failed')           AS last_validation_errors
-        FROM generation_log gl
-        JOIN generated_programs gp ON gp.id = gl.program_id
+        FROM recent gp
+        JOIN generation_log gl ON gl.program_id = gp.id
         JOIN athletes a ON a.id = gp.athlete_id
         GROUP BY gl.program_id, a.name, gp.phase, gp.status
         ORDER BY MIN(gl.created_at) DESC
-        LIMIT $1
         """,
         limit,
     )

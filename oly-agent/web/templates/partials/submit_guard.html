@@ -1,0 +1,25 @@
+{# UX-46: a plain POST form submits once. htmx forms have their own in-flight
+   state (`.htmx-request`); this covers the full-page posts. The button is dimmed
+   by a class, not disabled: a disabled submitter's name / value isn't posted. #}
+<script>
+(function () {
+  function release(form) {
+    delete form.dataset.submitting;
+    form.classList.remove('is-submitting');
+  }
+  document.addEventListener('submit', function (evt) {
+    const form = evt.target;
+    // defaultPrevented: a declined confirm(), or htmx took the submit over
+    if (evt.defaultPrevented || form.method !== 'post') return;
+    if (form.dataset.submitting) { evt.preventDefault(); return; }
+    form.dataset.submitting = '1';
+    form.classList.add('is-submitting');
+    // the page is normally gone long before this; it is for a stopped load
+    setTimeout(function () { release(form); }, 15000);
+  });
+  // Back restores the page as it was left, guard included
+  window.addEventListener('pageshow', function () {
+    document.querySelectorAll('form[data-submitting]').forEach(release);
+  });
+})();
+</script>

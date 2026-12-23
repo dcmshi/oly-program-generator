@@ -50,9 +50,9 @@ DELETE_PROGRAMS = """
 
 DELETE_STATEMENTS: tuple[str, ...] = (UNLINK_LOG_EXERCISES, UNLINK_LOGS, DELETE_PROGRAMS)
 
-# BUG-45: `idx_programs_active` isn't unique, and under READ COMMITTED two
-# concurrent activations each miss the other's uncommitted row, leaving two
-# active programs. The second one waits here, then sees the first's. NO KEY
+# BUG-45: under READ COMMITTED two concurrent activations each miss the other's
+# uncommitted row, and `uq_programs_one_active` (migration 0027) would fail the
+# second. With the lock it waits here, then supersedes the first's. NO KEY
 # UPDATE, not UPDATE: it doesn't block the foreign-key checks of a generation
 # or a training log being saved for the athlete meanwhile.
 LOCK_ATHLETE = """

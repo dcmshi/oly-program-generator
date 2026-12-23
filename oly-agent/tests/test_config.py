@@ -384,7 +384,7 @@ def test_blank_env_vars_fall_back_to_the_defaults():
     names = ("EMBEDDING_PROVIDER", "EMBEDDING_MODEL", "LLM_PROVIDER", "LLM_MODEL", "LIGHT_MODEL", "JUDGE_MODEL",
              "TEMPLATE_MODEL", "VISION_MODEL", "GENERATION_MODEL", "EXPLANATION_MODEL", "GENERATION_THINKING",
              "GENERATION_EFFORT", "EXPLANATION_THINKING", "OPENROUTER_PROVIDER_SORT", "OPENROUTER_PROVIDER_IGNORE",
-             "FLEX_FALLBACK", "LOG_FORMAT", "LOG_LEVEL")
+             "FLEX_FALLBACK", "LOG_FORMAT", "LOG_LEVEL", "ADJUDICATOR_MODEL")
     with patch.dict(os.environ):
         for name in names:
             os.environ.pop(name, None)
@@ -393,6 +393,35 @@ def test_blank_env_vars_fall_back_to_the_defaults():
             os.environ.update(dict.fromkeys(names, blank))
             assert Settings(secret_key="k") == unset
     assert unset.llm_model == "moonshotai/kimi-k3" and unset.embedding_model == "text-embedding-3-large"
+
+
+def test_adjudicator_model_resolves_under_both_providers():
+    """REFAC-50: the harness defaults were OpenRouter ids, which fail on the first-party API."""
+    import os
+    from unittest.mock import patch
+
+    with patch.dict(os.environ):
+        os.environ.pop("ADJUDICATOR_MODEL", None)
+        assert Settings(llm_provider="anthropic").adjudicator_model == "claude-opus-5-5"
+        assert Settings(llm_provider="openrouter").adjudicator_model == "anthropic/claude-opus-5.5"
+        os.environ["ADJUDICATOR_MODEL"] = "claude-opus-5-6"
+        assert Settings(llm_provider="openrouter").adjudicator_model == "anthropic/claude-opus-5.6"
+        assert Settings(adjudicator_model="x/y").adjudicator_model == "x/y"
+
+
+def test_llm_client_wraps_the_sdk_with_its_routing_and_flex_policy():
+    """REFAC-11: typed fields, not attributes hung on the SDK client."""
+    from unittest.mock import patch
+
+    from shared.llm import LLMClient, create_llm_client
+
+    with patch("anthropic.Anthropic") as sdk:
+        client = create_llm_client(Settings(llm_provider="openrouter", openrouter_api_key="k", flex_fallback="fail"))
+    assert isinstance(client, LLMClient) and client.sdk is sdk.return_value
+    assert client.messages is sdk.return_value.messages
+    assert client.flex_fallback == "fail" and client.openrouter_routing["provider"]["sort"] == "price"
+    with patch("anthropic.Anthropic"):
+        assert create_llm_client(Settings(llm_provider="anthropic", anthropic_api_key="k")).openrouter_routing == {}
 
 
 def test_importing_the_llm_helpers_does_not_load_the_sdk():

@@ -51,10 +51,12 @@ class OutcomeSummary(BaseModel):
     ``avg_make_rate`` is None when the block logged no make rate on a
     competition lift: phase_progression skips the make-rate test and nudge then
     (DOG-2h). An absent key still defaults to 1.0 (old records).
+    ``avg_rpe_deviation`` works the same way: None when the block logged no RPE
+    against a target, 0.0 when the key is absent.
     """
 
     adherence_pct: float = 100.0
-    avg_rpe_deviation: float = 0.0
+    avg_rpe_deviation: float | None = 0.0
     avg_make_rate: float | None = 1.0
     make_rate_by_lift: dict[str, float] = Field(default_factory=dict)
     avg_weekly_reps: float = 0.0

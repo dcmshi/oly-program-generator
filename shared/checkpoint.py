@@ -12,7 +12,7 @@ as it lands. Re-running with `--resume` reads it back and the harness skips
 the items already done; the final write calls `finish()`, which removes it.
 
 Only successful items should be `put` — a failed item is simply re-run on
-resume. Keys are strings the caller builds from whatever identifies the work
+resume; report it with `failed` so `finish` keeps the file for that resume. Keys are strings the caller builds from whatever identifies the work
 (model, reasoning mode, item label). `put` is thread-safe.
 """
 
@@ -37,6 +37,7 @@ class Checkpoint:
         self._lock = threading.Lock()
         self._file = JsonlAppender(self.path)
         self._done: dict[str, object] = {}
+        self._failed: list[str] = []
         if resume and self.path.exists():
             self._load()
             logger.info(f"Resuming: {len(self._done)} item(s) already done in {self.path}")
@@ -74,9 +75,21 @@ class Checkpoint:
             self._done[key] = value
             self._file.append(record)      # flushed, fsynced, never glued to a torn line (BUG-21)
 
-    def finish(self) -> None:
-        """The final result is written — the partial file is no longer needed."""
+    def failed(self, key: str) -> None:
+        """The item was paid for or tried and got nothing usable: not done."""
+        with self._lock:
+            self._failed.append(key)
+
+    def finish(self) -> bool:
+        """The final result is written — the partial file is no longer needed,
+        unless an item `failed`: then it stays, so --resume asks only for those.
+        True when everything was done."""
+        if self._failed:
+            logger.warning(f"{len(self._failed)} item(s) got no result ({', '.join(self._failed[:5])}"
+                           f"{', …' if len(self._failed) > 5 else ''}) — re-run with --resume to ask again")
+            return False
         try:
             self.path.unlink()
         except FileNotFoundError:
             pass
+        return True

@@ -1,8 +1,10 @@
 # web/jobs.py
 """ARQ-backed job queue for program generation."""
 
+import json
 import logging
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -260,6 +262,51 @@ async def get_inflight_job_id(athlete_id: int) -> str | None:
     return job_id if job_id and job_id != "1" else None
 
 
+# PERF-17: the worker reports a running generation's progress here, so a status
+# poll reads one key instead of aggregating the draft's sessions and log rows.
+# The TTL outlives a few missed reports; past it the poll asks the database.
+PROGRESS_REFRESH_SECONDS = 3
+PROGRESS_TTL_SECONDS = 30
+
+
+def _progress_key(job_id: str) -> str:
+    return f"gen_progress:{job_id}"
+
+
+async def get_progress(job_id: str) -> dict | None:
+    """The worker's last report for a running job, in the shape of
+    `queries.program.generation_progress`: {} before the draft exists, None when
+    there is no report (job still queued, Redis down)."""
+    if _arq_pool is None:
+        return None
+    try:
+        report = await _arq_pool.get(_progress_key(job_id))
+        return json.loads(report) if report else None
+    except Exception as e:
+        logger.warning(f"Progress lookup failed for job {job_id}: {e}")
+        return None
+
+
+# A live worker with nothing else to do takes a job within a second; the slack also
+# covers the moment between a worker's health key expiring and its next write.
+WORKER_PICKUP_GRACE_SECONDS = 15
+
+
+async def _waiting_for_worker(enqueued_at) -> bool:
+    """Whether a queued job sits there because no worker is running (UX-50): it has
+    waited a while and arq's worker health key is gone. A job behind another
+    run is not that. False when unsure."""
+    assert _arq_pool is not None
+    try:
+        if (datetime.now(UTC) - enqueued_at).total_seconds() < WORKER_PICKUP_GRACE_SECONDS:
+            return False
+        from arq.constants import default_queue_name, health_check_key_suffix
+        return await _arq_pool.get(default_queue_name + health_check_key_suffix) is None
+    except Exception as e:
+        logger.warning(f"Worker health lookup failed: {e}")
+        return False
+
+
 async def get_job_status(job_id: str, athlete_id: int) -> dict:
     """Return a normalised job dict.  Returns a 'failed / not found' sentinel on any error.
 
@@ -286,7 +333,9 @@ async def get_job_status(job_id: str, athlete_id: int) -> dict:
     regen_key = {"regen": slot} if slot else {}
 
     if status in (JobStatus.queued, JobStatus.deferred, JobStatus.in_progress):
-        return {"status": "running", "program_id": None, "error": None, "duration_seconds": None, **regen_key}
+        waiting = status != JobStatus.in_progress and await _waiting_for_worker(getattr(info, "enqueue_time", None))
+        return {"status": "running", "program_id": None, "error": None, "duration_seconds": None, **regen_key,
+                **({"no_worker": True} if waiting else {})}
 
     # Terminal state (complete/expired/not_found) with ownership verified —
     # release the in-flight guard so the athlete can generate again (WEB-L2),

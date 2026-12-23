@@ -17,6 +17,16 @@ async def get_athlete_timezone(conn, athlete_id: int) -> str:
     return (row["timezone"] if row else None) or "UTC"
 
 
+async def get_training_weekdays(conn, athlete_id: int) -> list[int]:
+    """The weekdays the athlete trains on (UX-25; Monday = 0), [] when none are chosen."""
+    from web.async_db import async_fetch_one
+    from web.training_days import training_weekdays
+    row = await async_fetch_one(
+        conn, "SELECT exercise_preferences -> 'prefs' -> 'training_weekdays' AS days FROM athletes WHERE id = $1",
+        athlete_id)
+    return training_weekdays(row["days"] if row else None)
+
+
 async def get_active_program(conn, athlete_id: int) -> dict | None:
     from web.async_db import async_fetch_one
     return await async_fetch_one(
@@ -106,48 +116,57 @@ async def get_current_week_sessions(conn, program_id: int, week_number: int) -> 
 
 async def get_adherence(conn, program_id: int, week_number: int) -> dict:
     from web.async_db import async_fetch_one
-    prescribed = await async_fetch_one(
-        conn,
-        "SELECT COUNT(*) AS cnt FROM program_sessions WHERE program_id = $1 AND week_number <= $2",
-        program_id, week_number,
-    )
-    logged = await async_fetch_one(
+    # a session has at most one log (migration 0007), so the join doesn't multiply rows
+    row = await async_fetch_one(
         conn,
         """
-        SELECT COUNT(*) AS cnt FROM training_logs tl
-        JOIN program_sessions ps ON ps.id = tl.session_id
+        SELECT COUNT(*) AS prescribed, COUNT(tl.id) AS logged
+        FROM program_sessions ps
+        LEFT JOIN training_logs tl ON tl.session_id = ps.id
         WHERE ps.program_id = $1 AND ps.week_number <= $2
         """,
         program_id, week_number,
-    )
-    p = (prescribed or {}).get("cnt", 0)
-    n_logged = (logged or {}).get("cnt", 0)
+    ) or {}
+    p = row.get("prescribed", 0)
+    n_logged = row.get("logged", 0)
     # Clamped like the goal-progress and lift-ratio gauges: logging more sessions
     # than prescribed otherwise rendered a bar wider than its own track.
     pct = min(100, round(n_logged / p * 100)) if p else 0
     return {"prescribed": p, "logged": n_logged, "pct": pct}
 
 
-async def get_lift_ratios(conn, athlete_id: int) -> list[dict]:
-    """Compute key lift ratios vs. expected ranges. Returns [] if insufficient maxes."""
+def _recorded(maxes: list[dict]) -> dict[str, float]:
+    """{exercise: kg} of the recorded rows of `queries.program.get_athlete_maxes`;
+    its estimates never count as a max here."""
+    return {m["exercise_name"]: float(m["weight_kg"]) for m in maxes if not m.get("is_estimated")}
+
+
+async def get_lift_ratios(conn, athlete_id: int, maxes: list[dict] | None = None) -> list[dict]:
+    """Compute key lift ratios vs. expected ranges. Returns [] if insufficient maxes.
+    `maxes`: `get_athlete_maxes`' rows when the caller has them (PERF-13)."""
     from web.async_db import async_fetch_one
 
-    row = await async_fetch_one(
-        conn,
-        """
-        SELECT
-            MAX(CASE WHEN e.name = 'Snatch'       THEN am.weight_kg END) AS snatch,
-            MAX(CASE WHEN e.name = 'Clean & Jerk' THEN am.weight_kg END) AS cj,
-            MAX(CASE WHEN e.name = 'Back Squat'   THEN am.weight_kg END) AS back_squat,
-            MAX(CASE WHEN e.name = 'Front Squat'  THEN am.weight_kg END) AS front_squat,
-            MAX(CASE WHEN e.name = 'Clean'        THEN am.weight_kg END) AS clean
-        FROM athlete_maxes am
-        JOIN exercises e ON e.id = am.exercise_id
-        WHERE am.athlete_id = $1 AND am.max_type = 'current'
-          AND e.name IN ('Snatch', 'Clean & Jerk', 'Back Squat', 'Front Squat', 'Clean')
-        """,
-        athlete_id,
-    )
+    if maxes is not None:
+        kg = _recorded(maxes)
+        row = {"snatch": kg.get("Snatch"), "cj": kg.get("Clean & Jerk"), "back_squat": kg.get("Back Squat"),
+               "front_squat": kg.get("Front Squat"), "clean": kg.get("Clean")}
+    else:
+        row = await async_fetch_one(
+            conn,
+            """
+            SELECT
+                MAX(CASE WHEN e.name = 'Snatch'       THEN am.weight_kg END) AS snatch,
+                MAX(CASE WHEN e.name = 'Clean & Jerk' THEN am.weight_kg END) AS cj,
+                MAX(CASE WHEN e.name = 'Back Squat'   THEN am.weight_kg END) AS back_squat,
+                MAX(CASE WHEN e.name = 'Front Squat'  THEN am.weight_kg END) AS front_squat,
+                MAX(CASE WHEN e.name = 'Clean'        THEN am.weight_kg END) AS clean
+            FROM athlete_maxes am
+            JOIN exercises e ON e.id = am.exercise_id
+            WHERE am.athlete_id = $1 AND am.max_type = 'current'
+              AND e.name IN ('Snatch', 'Clean & Jerk', 'Back Squat', 'Front Squat', 'Clean')
+            """,
+            athlete_id,
+        )
     if not row:
         return []
 
@@ -218,9 +237,11 @@ async def _athlete_today(conn, athlete_id: int, today: date | None) -> date:
     return today_in_tz(await get_athlete_timezone(conn, athlete_id))
 
 
-async def get_goal_progress(conn, athlete_id: int, today: date | None = None) -> dict | None:
+async def get_goal_progress(conn, athlete_id: int, today: date | None = None,
+                            maxes: list[dict] | None = None) -> dict | None:
     """Return goal + current maxes merged into a single progress dict, or None.
-    `days_to_comp` counts from the athlete's local `today`."""
+    `days_to_comp` counts from the athlete's local `today`; `maxes` as in
+    `get_lift_ratios`."""
     from web.async_db import async_fetch_one
 
     goal = await async_fetch_one(
@@ -238,22 +259,26 @@ async def get_goal_progress(conn, athlete_id: int, today: date | None = None) ->
     if not goal:
         return None
 
-    maxes = await async_fetch_one(
-        conn,
-        """
-        SELECT
-            MAX(CASE WHEN e.name = 'Snatch'       THEN am.weight_kg END) AS snatch,
-            MAX(CASE WHEN e.name = 'Clean & Jerk' THEN am.weight_kg END) AS cj
-        FROM athlete_maxes am
-        JOIN exercises e ON e.id = am.exercise_id
-        WHERE am.athlete_id = $1 AND am.max_type = 'current'
-          AND e.name IN ('Snatch', 'Clean & Jerk')
-        """,
-        athlete_id,
-    )
+    if maxes is not None:
+        kg = _recorded(maxes)
+        row = {"snatch": kg.get("Snatch"), "cj": kg.get("Clean & Jerk")}
+    else:
+        row = await async_fetch_one(
+            conn,
+            """
+            SELECT
+                MAX(CASE WHEN e.name = 'Snatch'       THEN am.weight_kg END) AS snatch,
+                MAX(CASE WHEN e.name = 'Clean & Jerk' THEN am.weight_kg END) AS cj
+            FROM athlete_maxes am
+            JOIN exercises e ON e.id = am.exercise_id
+            WHERE am.athlete_id = $1 AND am.max_type = 'current'
+              AND e.name IN ('Snatch', 'Clean & Jerk')
+            """,
+            athlete_id,
+        )
 
-    snatch_cur = _f(maxes["snatch"]) if maxes else None
-    cj_cur     = _f(maxes["cj"])     if maxes else None
+    snatch_cur = _f(row["snatch"]) if row else None
+    cj_cur     = _f(row["cj"])     if row else None
     snatch_tgt = _f(goal["target_snatch_kg"])
     cj_tgt     = _f(goal["target_cj_kg"])
 

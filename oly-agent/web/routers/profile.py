@@ -10,6 +10,7 @@ from web.async_db import async_fetch_one
 from web.auth import (
     ACTING_ID_KEY,
     ACTING_NAME_KEY,
+    SESSION_VERSION_KEY,
     get_account_id,
     get_current_athlete_id,
     get_form_athlete_id,
@@ -28,6 +29,7 @@ from web.options import (
     parse_list_text,
 )
 from web.queries import profile as q
+from web.training_days import training_weekdays
 from web.units import unit_prefs
 
 from shared.constants import DELOAD_EVERY_WEEKS_OPTIONS, TRAINING_PREFERENCE_DEFAULTS, TRAINING_PREFERENCE_OPTIONS
@@ -124,6 +126,7 @@ async def update_profile(
                for k, opts in TRAINING_PREFERENCE_OPTIONS.items()},
             "deload_every_weeks": (int(deload_raw)
                                    if deload_raw.isdigit() and int(deload_raw) in DELOAD_EVERY_WEEKS_OPTIONS else None),
+            "training_weekdays": training_weekdays(form.getlist("pref_training_weekdays")),     # UX-25, display only
             # UX-5: display only (web/units.py); the planner reads the four keys above
             **dict(zip(("display_unit", "bar_kg"), unit_prefs({
                 "display_unit": fields.get("pref_display_unit"),
@@ -165,6 +168,7 @@ async def update_profile(
             **dict(athlete or {}),
             **data,
             "date_of_birth": _parse_date(data.get("date_of_birth")),
+            "exercise_preferences": {**((athlete or {}).get("exercise_preferences") or {}), "prefs": data["prefs"]},
         }
         return templates.TemplateResponse(request, "profile.html", {
             "request": request,
@@ -225,7 +229,9 @@ async def update_password(
     if password_too_long(new_password):
         return _err("New password must be at most 72 bytes (bcrypt limit).")
 
-    await q.update_password(conn, athlete_id, await asyncio.to_thread(hash_password, new_password))
+    # every other device is signed out; this one takes the new version (SEC-1)
+    request.session[SESSION_VERSION_KEY] = await q.update_password(
+        conn, athlete_id, await asyncio.to_thread(hash_password, new_password))
     logger.info(f"Password changed: athlete_id={athlete_id}")
     return RedirectResponse("/profile?success=password", status_code=303)
 

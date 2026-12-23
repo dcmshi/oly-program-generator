@@ -43,8 +43,101 @@ def _components(classify_raises=False):
     }
 
 
+def _context(**options):
+    from ingest_web import WebIngestContext
+    return WebIngestContext(**_components(), **options)
+
+
 def _stats():
     return {"articles_ingested": 0, "chunks_total": 0, "principles_total": 0}
+
+
+def test_run_records_the_settings_that_shaped_it():
+    """REFAC-24: config_snapshot held the two model ids only. A mapping of the
+    same fields (the cissik script) records the same thing."""
+    from ingest_web import WebIngestContext
+
+    comps = {**_components(), "contextualize": False, "context_model": None, "quarantine": False}
+    comps["settings"].validate_chunks = True
+    comps["classifier"].classifier = "heuristic"
+    for context in (comps, WebIngestContext(**comps)):
+        assert ingest_article(_ARTICLE, context, _stats())[1] is True
+        assert comps["structured_loader"].create_run.call_args.kwargs["config_snapshot"] == {
+            "embedding_model": "m", "llm_model": "l", "validate_chunks": True, "classifier": "heuristic",
+            "contextualize": False, "quarantine": False, "principle_audit": False}
+    snapshot = WebIngestContext(**{**comps, "contextualize": True, "context_model": "claude-haiku-4-5"}).config_snapshot()
+    assert snapshot["contextualize"] is True and snapshot["context_model"] == "claude-haiku-4-5"
+
+
+def test_is_catalyst_url_matches_the_host_only():
+    from ingest_web import is_catalyst_url
+
+    assert is_catalyst_url("https://www.catalystathletics.com/article/1/A/")
+    assert is_catalyst_url("http://catalystathletics.com/article/1/A/")
+    assert not is_catalyst_url("https://example.com/?from=catalystathletics.com")
+    assert not is_catalyst_url("https://notcatalystathletics.com/article/1/")
+
+
+def _run_loop_on_a_clock(monkeypatch, tmp_path, *, delay, ingest_s, cached=()):
+    """Drive _ingest_loop over four pages of one host through the real fetcher
+    on a fake clock; returns the times its page requests were sent."""
+    from types import SimpleNamespace
+
+    import ingest_web
+
+    clock = {"t": 1000.0}
+    sent: list[float] = []
+
+    def get(url, **kw):
+        if url.endswith("/robots.txt"):
+            return _mk_resp(status=404)
+        sent.append(clock["t"])
+        return _mk_resp(text="<p>page</p>")
+
+    def fetch(url):
+        resp, permanent = web_fetch._get_with_retry(url, cache=True)
+        return {**_ARTICLE, "url": url, "text": resp.text}, permanent
+
+    def ingest(article, ctx, stats):
+        clock["t"] += ingest_s
+        return stats, True
+
+    monkeypatch.setattr(web_fetch.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(web_fetch.time, "sleep", lambda s: clock.update(t=clock["t"] + s))
+    monkeypatch.setattr(web_fetch.SESSION, "get", get)
+    monkeypatch.setattr(ingest_web, "fetch_article", fetch)
+    monkeypatch.setattr(ingest_web, "ingest_article", ingest)
+    pending = [(f"https://a.test/article/{n}/", "cat") for n in range(4)]
+    args = SimpleNamespace(site="catalyst", delay=delay)
+    try:
+        web_fetch.configure_web_fetching(cache_dir=tmp_path / "cache")
+        for n in cached:
+            fetch(pending[n][0])
+        sent.clear()
+        web_fetch.configure_web_fetching(cache_dir=tmp_path / "cache")          # a new run, same cache
+        started = clock["t"]
+        ingest_web._ingest_loop(args, pending, _context(), _stats(), set(), tmp_path / "progress.json")
+    finally:
+        web_fetch._policy = web_fetch._WebPolicy()
+    return sent, clock["t"] - started
+
+
+def test_live_requests_keep_the_spacing_they_had_with_two_sleeps(monkeypatch, tmp_path):
+    """REFAC-25 / WEB-POLITE: one throttle, and never faster than before: a
+    request waits for the 3 s interval and for `--delay` after the previous
+    article ends, whichever is later."""
+    def gaps(name, **kw):
+        sent, _elapsed = _run_loop_on_a_clock(monkeypatch, tmp_path / name, **kw)
+        return [round(b - a, 3) for a, b in zip(sent, sent[1:], strict=False)]
+
+    assert gaps("quick", delay=1.0, ingest_s=0.5) == [3.0, 3.0, 3.0]
+    assert gaps("slow", delay=1.0, ingest_s=5.0) == [6.0, 6.0, 6.0]       # interval alone would allow 5.0
+    assert gaps("asked", delay=10.0, ingest_s=0.5) == [10.5, 10.5, 10.5]
+
+
+def test_cached_pages_are_not_delayed(monkeypatch, tmp_path):
+    sent, elapsed = _run_loop_on_a_clock(monkeypatch, tmp_path, delay=1.0, ingest_s=0.0, cached=range(4))
+    assert sent == [] and elapsed == 0
 
 
 def test_ingest_article_success_returns_true():
@@ -318,13 +411,24 @@ def test_ingest_article_passes_url_to_source():
 
 # ── ING-L2: progress flushed on success count, not loop index ────────────────
 
-def test_progress_flush_counts_successes():
-    import inspect
+def test_progress_flush_counts_successes(tmp_path, monkeypatch):
+    """The file is written after every WEB_PROGRESS_FLUSH_EVERY successes, so a
+    crash loses fewer than that; failures in between don't move the count."""
+    from types import SimpleNamespace
 
     import ingest_web
-    src = inspect.getsource(ingest_web._ingest_loop)
-    assert "successes % 10" in src, \
-        "a crash must lose at most 9 SUCCESSFUL ingests, not 9 pending items (ING-L2)"
+
+    from shared.constants import WEB_PROGRESS_FLUSH_EVERY as EVERY
+
+    results = iter(([False] + [True] * EVERY) * 2)
+    monkeypatch.setattr(ingest_web, "fetch_article", lambda url: ({**_ARTICLE, "url": url}, False))
+    monkeypatch.setattr(ingest_web, "ingest_article", lambda article, ctx, stats: (stats, next(results)))
+    saved: list[int] = []
+    monkeypatch.setattr(ingest_web, "save_progress", lambda urls, path: saved.append(len(urls)))
+    pending = [(f"http://x/article/{n}/", "cat") for n in range(2 * (EVERY + 1))]
+    ingest_web._ingest_loop(SimpleNamespace(site="catalyst", delay=0), pending, _context(), _stats(), set(),
+                            tmp_path / "progress.json")
+    assert saved == [EVERY, 2 * EVERY]
 
 
 # ── audit4-F1: CDX enumeration must retry and use https ──────────────────────
@@ -590,7 +694,6 @@ def test_main_unhandled_error_rolls_back_both_loaders_and_logs_failures(monkeypa
     monkeypatch.setattr(mod, "ingest_article", MagicMock(side_effect=RuntimeError("boom")))
     monkeypatch.setattr(mod, "save_progress", lambda *a, **k: None)
     monkeypatch.setattr(mod, "load_progress", lambda *a, **k: set())
-    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
     monkeypatch.setattr(sys, "argv", ["ingest_web.py", "--site", "urls", "--url-file", str(url_file), "--delay", "0"])
     with caplog.at_level(logging.WARNING):
         mod.main()
@@ -733,11 +836,11 @@ def test_web_path_runs_principle_audit_on_the_article_text():
         ClassifiedSection(content="If the athlete misses, reduce 5%.", content_type=ContentType.PRINCIPLE, metadata={})
     ]
     comps["principle_audit"] = True
-    with patch("principle_audit.run_audit_pass", return_value={"claims": 1}) as audit:
+    with patch("processors.principle_audit.run_audit_pass", return_value={"claims": 1}) as audit:
         ingest_article(_ARTICLE, comps, _stats())
     assert audit.call_args.args[0] == 1 and audit.call_args.args[2] == _ARTICLE["text"]
     comps["principle_audit"] = False
-    with patch("principle_audit.run_audit_pass") as audit:
+    with patch("processors.principle_audit.run_audit_pass") as audit:
         ingest_article(_ARTICLE, comps, _stats())
     audit.assert_not_called()
 
@@ -1112,7 +1215,7 @@ def test_run_stop_mid_loop_still_writes_the_progress_file(tmp_path, monkeypatch)
     ingested: set[str] = set()
     pending = [(f"http://x/article/{n}/", "cat") for n in range(6)]
     with pytest.raises(FlexUnavailable):
-        ingest_web._ingest_pending(SimpleNamespace(site="catalyst", delay=0), pending, _components(), _stats(),
+        ingest_web._ingest_pending(SimpleNamespace(site="catalyst", delay=0), pending, _context(), _stats(),
                                    ingested, progress_file)
     assert ingest_web.load_progress(progress_file) == {f"http://x/article/{n}/" for n in range(3)}
 
@@ -1120,7 +1223,7 @@ def test_run_stop_mid_loop_still_writes_the_progress_file(tmp_path, monkeypatch)
     outcomes = iter([True, KeyboardInterrupt()])
     progress_file = tmp_path / "progress2.json"
     with pytest.raises(KeyboardInterrupt):
-        ingest_web._ingest_pending(SimpleNamespace(site="catalyst", delay=0), pending, _components(), _stats(),
+        ingest_web._ingest_pending(SimpleNamespace(site="catalyst", delay=0), pending, _context(), _stats(),
                                    set(), progress_file)
     assert ingest_web.load_progress(progress_file) == {"http://x/article/0/"}
 

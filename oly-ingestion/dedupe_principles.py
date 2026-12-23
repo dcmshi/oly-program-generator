@@ -28,8 +28,6 @@ so a re-run after a re-ingest pays only for new or edited pairs
 """
 
 import argparse
-import asyncio
-import hashlib
 import json
 import logging
 import sys
@@ -38,14 +36,18 @@ from pathlib import Path
 import psycopg2
 
 sys.path.insert(0, str(Path(__file__).parent))
+from cli_mode import add_write_flags, print_mode
 from config import Settings
 from loaders.vector_loader import VectorLoader, cap_embedding_inputs
+from paths import SOURCES_DIR
+from processors.jev_judge import ask_many
 
 from shared.constants import (
     PRINCIPLE_DUPLICATE_MIN_COSINE,
     PRINCIPLE_DUPLICATE_THRESHOLD,
     PROMPT_HIDDEN_RECOMMENDATION_KEYS,
 )
+from shared.hashing import text_sha256
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -79,7 +81,7 @@ def candidate_pairs(rows: list[dict], vectors, min_cosine: float) -> list[tuple[
     return out
 
 
-DEFAULT_SCORE_CACHE = Path(__file__).parent / "sources" / ".principle_dedupe_scores.jsonl"
+DEFAULT_SCORE_CACHE = SOURCES_DIR / ".principle_dedupe_scores.jsonl"
 
 
 def pair_key(state: dict) -> str:
@@ -87,7 +89,7 @@ def pair_key(state: dict) -> str:
     judged, so an edited principle (re-ingest, PRIN-AUDIT strip) or a changed
     question is judged again and nothing else is."""
     blob = json.dumps({"q": SAME_RULE, "state": state}, sort_keys=True, ensure_ascii=False, default=str)
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    return text_sha256(blob)
 
 
 class ScoreCache:
@@ -147,31 +149,20 @@ def judge_with_cache(states: list[dict], cache: ScoreCache | None, judge=None) -
     return probs
 
 
-async def judge_pairs_async(pairs: list[dict], concurrency: int = 8, on_result=None) -> dict[int, float]:
+def judge_pairs(pairs: list[dict], on_result=None) -> dict[int, float]:
     """{pair index: P(same rule)}; failed calls are left out. `on_result(k, p)`
     is called as each score lands (the score cache)."""
-    from typesafe_sdk import AsyncTypeSafeClient, Noul
+    from typesafe_sdk import Noul
 
-    q = Noul(instructions=SAME_RULE)
-    out: dict[int, float] = {}
-    sem = asyncio.Semaphore(concurrency)
-    async with AsyncTypeSafeClient() as client:
-        async def one(k: int, state: dict) -> None:
-            async with sem:
-                try:
-                    r = await client.system_one(state=state, questions={"same": q})
-                except Exception as e:
-                    logger.warning(f"Jev failed for pair {k}: {type(e).__name__}: {e}")
-                    return
-            out[k] = float(r.nouls["same"].noul)
-            if on_result is not None:
-                on_result(k, out[k])
-        await asyncio.gather(*(one(k, s) for k, s in enumerate(pairs)))
-    return out
+    def score(reply) -> float:
+        return float(reply.nouls["same"].noul)
 
+    def landed(k: int, reply) -> None:
+        if on_result is not None:
+            on_result(k, score(reply))
 
-def judge_pairs(pairs: list[dict], **kwargs) -> dict[int, float]:
-    return asyncio.run(judge_pairs_async(pairs, **kwargs))
+    replies = ask_many(dict(enumerate(pairs)), {"same": Noul(instructions=SAME_RULE)}, landed, role="jev_dedupe")
+    return {k: score(r) for k, r in replies.items()}
 
 
 _EMPTY_JSON_VALUES = (None, [], {}, "")
@@ -255,17 +246,22 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Mark duplicate principles with an embedding prefilter + Jev (PRIN-DEDUPE)")
     ap.add_argument("--min-cosine", type=float, default=PRINCIPLE_DUPLICATE_MIN_COSINE)
     ap.add_argument("--threshold", type=float, default=PRINCIPLE_DUPLICATE_THRESHOLD)
-    ap.add_argument("--dry-run", action="store_true")
+    add_write_flags(ap, dry_run_help="judge and report; write nothing")
     ap.add_argument("--release", action="store_true", help="clear duplicate_of on every principle")
     ap.add_argument("--no-score-cache", action="store_true", help="re-judge every pair (ignore the Jev score cache)")
     ap.add_argument("--score-cache", type=Path, default=DEFAULT_SCORE_CACHE, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
+    print_mode(not args.dry_run, "programming_principles.duplicate_of", how="--dry-run to preview")
     from shared import spend
     spend.track_cli()                    # COST-2: prints what the run paid at exit
 
     settings = Settings()
     conn = psycopg2.connect(settings.database_url)
     cur = conn.cursor()
+    if args.release and args.dry_run:            # used to clear every link despite --dry-run (UTIL-7)
+        cur.execute("SELECT count(*) FROM programming_principles WHERE duplicate_of IS NOT NULL")
+        print(f"would release {cur.fetchone()[0]} principle(s)")
+        return 0
     if args.release:
         cur.execute("UPDATE programming_principles SET duplicate_of = NULL, duplicate_probability = NULL")
         conn.commit()
@@ -318,7 +314,7 @@ def main(argv=None) -> int:
     cur.executemany("UPDATE programming_principles SET duplicate_of = %s, duplicate_probability = %s WHERE id = %s",
                     [(canon, prob_by_id.get(dup), dup) for dup, canon in mapping.items()])
     conn.commit()
-    (Path(__file__).parent / "sources" / "principle_duplicates_last_run.json").write_text(
+    (SOURCES_DIR / "principle_duplicates_last_run.json").write_text(
         json.dumps({"pairs": dup_pairs, "mapping": mapping}, indent=1), encoding="utf-8")
     print(f"written: {len(mapping)} duplicate_of links")
     return 0

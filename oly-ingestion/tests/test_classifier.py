@@ -20,8 +20,8 @@ from processors.classifier import ContentClassifier, ContentType
 # which a mock can't): gated like the repo's other live-API tests. Without the
 # gate they ran — and were paid for — in every local "no-key" run, and passed
 # vacuously in CI, where the missing key makes _llm_classify return (PROSE, 0.5).
-_live_llm = pytest.mark.skipif(os.environ.get("INTEGRATION_TESTS") != "1",
-                               reason="calls the real classifier LLM — set INTEGRATION_TESTS=1")
+_live_llm = pytest.mark.skipif("1" not in (os.environ.get("INTEGRATION_TESTS"), os.environ.get("INTEGRATION_PAID")),
+                               reason="calls the real classifier LLM — set INTEGRATION_PAID=1 or INTEGRATION_TESTS=1")
 
 
 def make_classifier() -> ContentClassifier:

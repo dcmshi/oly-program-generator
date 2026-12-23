@@ -18,6 +18,7 @@ from shared.llm import (
     create_message_with_retries,
     estimate_cost,
     record_spend,
+    response_cost,
     run_message_batch,
 )
 
@@ -73,6 +74,25 @@ def test_batch_replies_are_recorded_at_the_batch_price():
     t = ledger.totals()
     assert t["by_role"]["principles"]["calls"] == 1
     assert t["usd"] == pytest.approx(estimate_cost(1000, 200, model) * BATCH_PRICE_MULTIPLIER, abs=1e-6)
+
+
+def test_response_cost_prefers_the_bill_then_reads_everything_the_usage_says():
+    """UTIL-3: (usd, billed) for one response."""
+    sol = "openai/gpt-6.1-sol"
+    assert response_cost(_message(_usage(cost=0.5)), sol) == (0.5, True)
+    assert response_cost(_message(_usage(cost=0.5)), sol, batch=True) == (0.5, True)      # a bill is already the price
+    assert response_cost(SimpleNamespace(), sol) == response_cost(_message(None), sol) == (0.0, False)
+
+    flex, billed = response_cost(_message(_usage()), sol)
+    assert not billed and flex == pytest.approx(0.002)
+    assert response_cost(_message(_usage(service_tier="standard")), sol)[0] == pytest.approx(2 * flex)
+    assert response_cost(_message(_usage()), sol, batch=True)[0] == pytest.approx(flex * BATCH_PRICE_MULTIPLIER)
+
+    cached = SimpleNamespace(input_tokens=0, output_tokens=0, cache_read_input_tokens=1_000_000,
+                             cache_creation_input_tokens=1_000_000,
+                             cache_creation=SimpleNamespace(ephemeral_1h_input_tokens=1_000_000))
+    assert response_cost(_message(cached), "claude-sonnet-5")[0] == pytest.approx(0.2 + 4.0)
+    assert response_cost(_message(_usage(inp=100_000, out=0)), "claude-haiku-5-5")[0] == pytest.approx(0.05)   # long prompt
 
 
 def test_ledgers_nest_and_threads_all_land():

@@ -21,9 +21,6 @@ from schemas import OutcomeSummary
 
 # ── Fixtures ────────────────────────────────────────────────────────────────
 
-class _FakeSettings:
-    pass
-
 def _ctx(
     level="intermediate",
     sessions_per_week=4,
@@ -74,8 +71,8 @@ def test_sessions_per_week_matches_template_fallback():
     stored program must say what the templates say (at 1–2/wk the mismatch
     escalated to AGT-H1). spw=2 now has its own layout."""
     with patch("plan.fetch_all", return_value=[]):
-        p1 = plan(_ctx(sessions_per_week=1), None, _FakeSettings())
-        p2 = plan(_ctx(sessions_per_week=2), None, _FakeSettings())
+        p1 = plan(_ctx(sessions_per_week=1), None)
+        p2 = plan(_ctx(sessions_per_week=2), None)
     assert p1.sessions_per_week == len(p1.session_templates) == 2
     assert p2.sessions_per_week == len(p2.session_templates) == 2
 
@@ -86,7 +83,7 @@ def test_cold_start_floor_never_exceeds_ceiling():
     """Cold start caps the ceiling at 80/75 but left the floor unclamped, so a
     realization W1 (floor 85) prescribed a contradictory '85%–80%' range."""
     with patch("plan.fetch_all", return_value=[]):
-        p = plan(_ctx(weeks_to_competition=2), None, _FakeSettings())
+        p = plan(_ctx(weeks_to_competition=2), None)
     for wt in p.weekly_targets:
         assert wt.intensity_floor <= wt.intensity_ceiling, (
             f"W{wt.week_number}: floor {wt.intensity_floor} > ceiling {wt.intensity_ceiling}"
@@ -132,34 +129,34 @@ def test_work_capacity_gives_general_prep():
 
 def test_cold_start_intermediate_caps_intensity_at_80():
     with patch("plan.fetch_all", return_value=[]):
-        result = plan(_ctx(previous_program=None, level="intermediate"), None, _FakeSettings())
+        result = plan(_ctx(previous_program=None, level="intermediate"), None)
     assert result.intensity_ceiling_override == 80.0
     for wt in result.weekly_targets:
         assert wt.intensity_ceiling <= 80.0, f"Week {wt.week_number} ceiling {wt.intensity_ceiling} > 80"
 
 def test_cold_start_beginner_caps_intensity_at_75():
     with patch("plan.fetch_all", return_value=[]):
-        result = plan(_ctx(previous_program=None, level="beginner"), None, _FakeSettings())
+        result = plan(_ctx(previous_program=None, level="beginner"), None)
     assert result.intensity_ceiling_override == 75.0
 
 def test_cold_start_caps_duration_at_4_weeks():
     with patch("plan.fetch_all", return_value=[]):
-        result = plan(_ctx(previous_program=None, weeks_to_competition=20), None, _FakeSettings())
+        result = plan(_ctx(previous_program=None, weeks_to_competition=20), None)
     assert result.duration_weeks <= 4
 
 def test_cold_start_beginner_max_complexity_is_2():
     with patch("plan.fetch_all", return_value=[]):
-        result = plan(_ctx(previous_program=None, level="beginner"), None, _FakeSettings())
+        result = plan(_ctx(previous_program=None, level="beginner"), None)
     assert result.max_complexity == 2
 
 def test_cold_start_intermediate_max_complexity_is_3():
     with patch("plan.fetch_all", return_value=[]):
-        result = plan(_ctx(previous_program=None, level="intermediate"), None, _FakeSettings())
+        result = plan(_ctx(previous_program=None, level="intermediate"), None)
     assert result.max_complexity == 3
 
 def test_returning_athlete_no_intensity_override():
     with patch("plan.fetch_all", return_value=[]):
-        result = plan(_ctx(previous_program={"phase": "accumulation"}), None, _FakeSettings())
+        result = plan(_ctx(previous_program={"phase": "accumulation"}), None)
     assert result.intensity_ceiling_override is None
 
 def test_cold_start_general_prep_keeps_deload():
@@ -171,7 +168,7 @@ def test_cold_start_general_prep_keeps_deload():
         result = plan(
             _ctx(previous_program=None, level="beginner",
                  active_goal=_goal("work_capacity")),
-            None, _FakeSettings(),
+            None,
         )
     assert result.duration_weeks == 4
     assert result.deload_week is not None, "cold-start general_prep dropped its deload week"
@@ -305,23 +302,23 @@ def test_deload_week_never_adjusted():
 
 def test_plan_returns_correct_session_count():
     with patch("plan.fetch_all", return_value=[]):
-        result = plan(_ctx(sessions_per_week=4), None, _FakeSettings())
+        result = plan(_ctx(sessions_per_week=4), None)
     assert len(result.session_templates) == 4
 
 def test_plan_weekly_targets_match_duration():
     with patch("plan.fetch_all", return_value=[]):
         result = plan(_ctx(previous_program={"phase": "x"}, weeks_to_competition=None,
-                           active_goal=_goal("general_strength")), None, _FakeSettings())
+                           active_goal=_goal("general_strength")), None)
     assert len(result.weekly_targets) == result.duration_weeks
 
 def test_plan_deload_week_set_for_accumulation():
     with patch("plan.fetch_all", return_value=[]):
-        result = plan(_ctx(previous_program={"phase": "x"}), None, _FakeSettings())
+        result = plan(_ctx(previous_program={"phase": "x"}), None)
     assert result.deload_week is not None
 
 def test_plan_total_reps_positive():
     with patch("plan.fetch_all", return_value=[]):
-        result = plan(_ctx(previous_program={"phase": "x"}), None, _FakeSettings())
+        result = plan(_ctx(previous_program={"phase": "x"}), None)
     for wt in result.weekly_targets:
         if not wt.is_deload:
             assert wt.total_competition_lift_reps > 0
@@ -354,7 +351,7 @@ def test_block_length_competition_date_wins():
 def test_plan_honours_requested_weeks_end_to_end():
     with patch("plan.fetch_all", return_value=[]):
         result = plan(_ctx(level="intermediate", previous_program={"phase": "realization", "outcome_summary": {}}),   # → accumulation rebuild
-                      conn=None, settings=_FakeSettings(), duration_weeks=6)
+                      conn=None, duration_weeks=6)
     assert result.duration_weeks == 6 and len(result.weekly_targets) == 6
     assert result.weekly_targets[-1].is_deload                      # extension keeps the deload last
 
@@ -390,7 +387,7 @@ def test_plan_reads_preferences_from_the_athlete_row():
     ctx = _ctx(level="intermediate", previous_program={"phase": "realization", "outcome_summary": {}})
     ctx.athlete["exercise_preferences"] = {"prefs": {"deload_style": "none"}}
     with patch("plan.fetch_all", return_value=[]):
-        result = plan(ctx, None, _FakeSettings())
+        result = plan(ctx, None)
     assert result.deload_week is None and not any(w.is_deload for w in result.weekly_targets)
 
 
@@ -473,12 +470,12 @@ def test_cold_start_ceiling_skipped_with_recently_tested_maxes():
     # a meet in 2 weeks → realization, whose ceilings run above the 80 % cap
     capped = _ctx(previous_program=None, level="intermediate", weeks_to_competition=2)
     with patch("plan.fetch_all", return_value=[]):
-        before = plan(capped, None, _FakeSettings())
+        before = plan(capped, None)
     assert max(wt.intensity_ceiling for wt in before.weekly_targets) <= 80.0
     ctx = _ctx(previous_program=None, level="intermediate", weeks_to_competition=2)
     ctx.recent_tested_maxes = True
     with patch("plan.fetch_all", return_value=[]):
-        result = plan(ctx, None, _FakeSettings())
+        result = plan(ctx, None)
     assert result.intensity_ceiling_override is None
     assert max(wt.intensity_ceiling for wt in result.weekly_targets) > 80.0
     assert result.duration_weeks <= 4 and result.max_complexity == 3       # the other caps still apply

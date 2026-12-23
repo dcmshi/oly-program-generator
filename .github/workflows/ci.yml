@@ -5,9 +5,15 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   PYTHONUTF8: "1"
 
+# The jobs run Makefile targets: the test lists and the pinned ruff / ty versions
+# are written there and nowhere else (UTIL-15). `uv sync --locked` fails when a
+# pyproject.toml changed without its uv.lock.
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -15,8 +21,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v7
       - name: Ruff
-        # keep in sync with RUFF_VERSION in the Makefile (INF-L7)
-        run: uvx ruff@0.15.22 check .
+        run: make lint
+      - name: Repo rules (tools/check_repo.py)
+        run: make check
 
   test-agent:
     runs-on: ubuntu-latest
@@ -27,13 +34,13 @@ jobs:
           enable-cache: true
       - name: Install dependencies
         working-directory: oly-agent
-        run: uv sync --extra dev --extra web
+        run: uv sync --locked --extra dev --extra web
       - name: ty
-        # keep in sync with TY_VERSION in the Makefile; config is [tool.ty] in oly-agent/pyproject.toml
-        working-directory: oly-agent
-        run: uvx ty@1.0.0 check --python .venv --output-format github
-      - name: Run agent tests
-        run: make test-agent
+        env:
+          TY_FLAGS: --output-format github
+        run: make typecheck-agent
+      - name: Agent tests, with the coverage floor
+        run: make coverage-agent
 
   test-ingestion:
     runs-on: ubuntu-latest
@@ -44,10 +51,52 @@ jobs:
           enable-cache: true
       - name: Install dependencies
         working-directory: oly-ingestion
-        run: uv sync --extra dev
+        run: uv sync --locked --extra dev
       - name: ty
-        # keep in sync with TY_VERSION in the Makefile; config is [tool.ty] in oly-ingestion/pyproject.toml
-        working-directory: oly-ingestion
-        run: uvx ty@1.0.0 check --python .venv --output-format github
-      - name: Run ingestion tests
-        run: make test-ingestion
+        env:
+          TY_FLAGS: --output-format github
+        run: make typecheck-ingestion
+      - name: Ingestion tests, with the coverage floor
+        run: make coverage-ingestion
+
+  # Real SQL on an empty database (TEST-1, TEST-2). No API key is set: under
+  # INTEGRATION_DB=1 alone the suites talk to a local stub (tests/stub_api.py).
+  integration-db:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        # the image docker-compose.yml pins; a test keeps the two equal
+        image: pgvector/pgvector:0.8.2-pg16
+        env:
+          POSTGRES_USER: oly
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: oly_programming
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U oly -d oly_programming"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://oly:ci@localhost:5432/oly_programming
+      # without it migrations/db_url.py sends localhost:5432 (PgBouncer in the
+      # compose stack) to 5433, where nothing listens here
+      ALEMBIC_DATABASE_URL: postgresql://oly:ci@localhost:5432/oly_programming
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Install dependencies
+        run: |
+          (cd oly-agent && uv sync --locked --extra dev --extra web)
+          (cd oly-ingestion && uv sync --locked --extra dev)
+      - name: Migrations up, down to nothing, and up again
+        working-directory: oly-agent
+        run: |
+          uv run alembic upgrade head
+          uv run alembic downgrade base
+          uv run alembic upgrade head
+      - name: DB suites
+        run: make test-integration

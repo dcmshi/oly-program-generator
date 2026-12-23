@@ -13,6 +13,7 @@ from web.auth import get_current_athlete_id, get_form_athlete_id
 from web.deps import get_db, limiter
 from web.options import MAX_KG
 from web.queries import program as q
+from web.training_days import session_calendar, too_few_weekdays
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/program")
@@ -93,12 +94,13 @@ async def program_detail(
         logger.warning(f"Athlete {athlete_id} attempted to access program {program_id} owned by {program['athlete_id']}")
         raise HTTPException(status_code=404, detail="Program not found")
     weeks = await q.get_program_weeks(conn, program_id)
-    volume_data = await q.get_program_volume_by_week(conn, program_id)
+    volume_data = await q.get_program_volume_by_week(conn, program_id, weeks)
     macro = (await q.get_macrocycle_view(conn, athlete_id, program["macrocycle_id"])
              if program.get("macrocycle_id") else None)
     # The page opens on the athlete's current week of an active program (UX-10);
     # a draft or finished program has no "current" week and opens on the first.
     current_week = None
+    weekdays: list[int] = []
     if program["status"] == "active" and program.get("start_date") and program.get("duration_weeks"):
         from web.queries import dashboard as dq
         from web.routers.dashboard import _current_week
@@ -106,6 +108,7 @@ async def program_detail(
         from shared.timeutil import today_in_tz
         today = today_in_tz(await dq.get_athlete_timezone(conn, athlete_id))
         current_week = _current_week(program["start_date"], program["duration_weeks"], today)
+        weekdays = await dq.get_training_weekdays(conn, athlete_id)     # UX-25
     # FEAT-2: the sources each session's prompt cited, for the per-exercise "Why"
     from web.queries.share import sources_by_session
     sources = await sources_by_session(conn, program_id)
@@ -124,10 +127,12 @@ async def program_detail(
     return templates.TemplateResponse(request, "program.html", {
         "request": request, "program": program, "weeks": weeks, "volume_data": volume_data,
         "macro": macro, "current_week": current_week, "sources": sources, "redose": redose,
+        "session_day": session_calendar(program, weekdays), "too_few_weekdays": too_few_weekdays(program, weekdays),
         # FEAT-1: swap / regenerate controls on a draft or the active program
         "editable": editable, "flagged_sessions": flagged, "replaces": replaces,
         "can_regenerate": bool((program.get("generation_params") or {}).get("resume")),
         "max_test_label": MAX_TEST_LABEL,
+        "gen_stats": await q.generation_stats(conn, athlete_id, program_id),     # UX-32: the header's cost
     })
 
 
@@ -140,7 +145,7 @@ async def activate(
     athlete_id: int = Depends(get_current_athlete_id),
 ):
     from web.app import templates
-    program = await q.get_program(conn, program_id)
+    program = await q.get_program_head(conn, program_id)
     if not program or program["athlete_id"] != athlete_id:
         raise HTTPException(status_code=404, detail="Program not found")
     # Only a draft can be activated — flipping a completed/abandoned program
@@ -162,7 +167,7 @@ async def activate(
     # Week 1 starts today in the athlete's timezone, not on the generation day (BUG-13)
     today = today_in_tz(await dq.get_athlete_timezone(conn, athlete_id))
     await q.activate_program(conn, program_id, athlete_id, today)
-    program = await q.get_program(conn, program_id)
+    program = await q.get_program_head(conn, program_id)
     logger.info(f"Program {program_id} activated for athlete {athlete_id}")
     return templates.TemplateResponse(request, "partials/program_actions_update.html", {
         "request": request, "program": program,
@@ -178,7 +183,7 @@ async def complete(
     athlete_id: int = Depends(get_current_athlete_id),
 ):
     from web.app import templates
-    program = await q.get_program(conn, program_id)
+    program = await q.get_program_head(conn, program_id)
     if not program or program["athlete_id"] != athlete_id:
         logger.warning(f"Complete requested for missing/unowned program {program_id}")
         raise HTTPException(status_code=404, detail="Program not found")
@@ -240,7 +245,7 @@ async def resume_generation(
     already saved are kept, the rest are generated, the rationale is rewritten."""
     from web import jobs
     from web.app import templates
-    program = await q.get_program(conn, program_id)
+    program = await q.get_program_head(conn, program_id)
     if not program or program["athlete_id"] != athlete_id:
         raise HTTPException(status_code=404, detail="Program not found")
     if not q.is_resumable(program):
@@ -307,7 +312,7 @@ async def delete_program(
     conn=Depends(get_db),
     athlete_id: int = Depends(get_current_athlete_id),
 ):
-    program = await q.get_program(conn, program_id)
+    program = await q.get_program_head(conn, program_id)
     if not program or program["athlete_id"] != athlete_id:
         logger.warning(f"Delete requested for missing/unowned program {program_id} by athlete {athlete_id}")
         raise HTTPException(status_code=404, detail="Program not found")
@@ -333,7 +338,7 @@ async def abandon(
     athlete_id: int = Depends(get_current_athlete_id),
 ):
     from web.app import templates
-    program = await q.get_program(conn, program_id)
+    program = await q.get_program_head(conn, program_id)
     if not program or program["athlete_id"] != athlete_id:
         raise HTTPException(status_code=404, detail="Program not found")
     # Same guard as activate and complete: without it, abandoning a completed

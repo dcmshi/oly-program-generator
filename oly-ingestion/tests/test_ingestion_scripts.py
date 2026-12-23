@@ -141,9 +141,14 @@ def test_local_embedder_fits_dimension_and_uses_the_query_prompt(monkeypatch):
     assert LocalEmbedder("bge-m3", dim=3).query_prompt is None
 
 
-# ── jev chunk-type judge ─────────────────────────────────────────
+# ── Jev calls (processors.jev_judge) ─────────────────────────────
 
-def test_jev_label_chunk_types_keeps_answers_and_skips_failures(monkeypatch):
+@pytest.fixture
+def jev(monkeypatch):
+    """A fake typesafe_sdk. A state whose text holds "boom" fails; every other
+    call answers and reports `usage`. `most` is the peak number in flight."""
+    seen = SimpleNamespace(now=0, most=0, states=[], usage=SimpleNamespace(input_tokens=500_000, output_tokens=2))
+
     class Client:
         def __init__(self, model=None):
             pass
@@ -155,15 +160,78 @@ def test_jev_label_chunk_types_keeps_answers_and_skips_failures(monkeypatch):
             return False
 
         async def system_one(self, state, questions):
-            if "boom" in state["passage"]:
+            seen.now += 1
+            seen.most = max(seen.most, seen.now)
+            await asyncio.sleep(0)
+            seen.now -= 1
+            if "boom" in str(state):
                 raise RuntimeError("503")
-            return SimpleNamespace(choices={"chunk_type": SimpleNamespace(choice="periodization", confidence=0.83)})
+            noul = SimpleNamespace(noul=0.25)
+            seen.states.append(state)
+            return SimpleNamespace(choices={"chunk_type": SimpleNamespace(choice="periodization", confidence=0.83),
+                                            "type": SimpleNamespace(choice="program_template", confidence="0.75")},
+                                   nouls={"junk": noul, "same": noul}, usage=seen.usage)
 
-    monkeypatch.setitem(sys.modules, "typesafe_sdk", types.SimpleNamespace(AsyncTypeSafeClient=Client,
-                                                                          Choice=lambda **kw: kw))
+    monkeypatch.setitem(sys.modules, "typesafe_sdk", types.SimpleNamespace(
+        AsyncTypeSafeClient=Client, Choice=lambda **kw: kw, Noul=lambda **kw: kw))
+    return seen
+
+
+def test_every_jev_caller_keeps_answers_and_skips_failures(jev):
+    from dedupe_principles import judge_pairs
     from processors.jev_judge import label_chunk_types
-    out = label_chunk_types({1: "a deload week", 2: "boom"}, concurrency=2)
-    assert out == {1: ("periodization", 0.83)}
+    from quarantine_chunks import score_chunks
+
+    assert label_chunk_types({1: "a deload week", 2: "boom"}, concurrency=2) == {1: ("periodization", 0.83)}
+    assert score_chunks({7: "an index", 8: "boom"}) == {7: 0.25}
+    landed: list[tuple[int, float]] = []
+    assert judge_pairs([{"a": "boom"}, {"a": "x"}], on_result=lambda k, p: landed.append((k, p))) == {1: 0.25}
+    assert landed == [(1, 0.25)]                      # only a score that landed reaches the cache
+    assert judge_pairs([{"a": "x"}]) == {0: 0.25}
+
+
+def test_the_jev_classifier_answers_by_section_index(jev):
+    """UTIL-5: the classifier asks through `ask_many` — the section's first
+    CLASSIFIER_SAMPLE_CHARS, a failed section left to the heuristic, the calls
+    priced into the ledger."""
+    from config import Settings
+    from processors.classifier import ContentClassifier, ContentType
+
+    from shared import spend
+    from shared.constants import CLASSIFIER_SAMPLE_CHARS
+
+    clf = ContentClassifier(Settings(), classifier="jev")
+    with spend.track() as ledger:
+        got = clf._jev_classify(["Week 1", "boom", "x" * (CLASSIFIER_SAMPLE_CHARS + 50)])
+    assert got == {0: (ContentType.PROGRAM_TEMPLATE, 0.75), 2: (ContentType.PROGRAM_TEMPLATE, 0.75)}
+    assert jev.states == [{"section": "Week 1"}, {"section": "x" * CLASSIFIER_SAMPLE_CHARS}]
+    assert [(r["role"], r["calls"]) for r in ledger.rows()] == [("jev_classify", 2)]
+    assert clf._jev_classify([]) == {}
+
+
+def test_ask_many_bounds_concurrency_and_reports_each_reply(jev):
+    from processors.jev_judge import ask_many
+
+    landed: list[int] = []
+    replies = ask_many({i: {"passage": str(i)} for i in range(9)}, {"q": {}}, lambda k, _r: landed.append(k), 3)
+    assert sorted(replies) == sorted(landed) == list(range(9)) and jev.most == 3
+    assert ask_many({}, {"q": {}}) == {}
+
+
+def test_jev_calls_are_priced_into_the_open_ledger(jev):
+    from processors.jev_judge import ask_many
+
+    from shared import spend
+    from shared.constants import JEV_INPUT_USD_PER_MTOK
+
+    with spend.track() as ledger:
+        ask_many({1: "x", 2: "y", 3: "boom"}, {"q": {}}, role="jev_junk")
+        jev.usage = None                              # a reply without token counts
+        ask_many({4: "z"}, {"q": {}}, role="jev_junk")
+    row, = ledger.rows()
+    assert (row["kind"], row["role"], row["calls"]) == ("jev", "jev_junk", 3)
+    assert row["usd"] == pytest.approx(JEV_INPUT_USD_PER_MTOK) and row["input_tokens"] == 1_000_000
+    assert (row["estimated_calls"], row["unpriced_calls"]) == (2, 1)
 
 
 # ── quarantine ───────────────────────────────────────────────────
@@ -172,7 +240,7 @@ def test_quarantine_source_scores_writes_and_counts(monkeypatch):
     import quarantine_chunks as qc
     cur = FakeCursor([(1, "Index … 12, 45", False), (2, "Snatch pulls build the finish", True), (3, "TOC", False)])
     monkeypatch.setattr(qc.psycopg2, "connect", lambda url: fake_conn(cur))
-    monkeypatch.setattr(qc, "score_chunks", lambda passages: {1: 0.95, 2: 0.1, 3: 0.2})
+    monkeypatch.setattr("processors.quarantine.score_chunks", lambda passages: {1: 0.95, 2: 0.1, 3: 0.2})
     assert qc.quarantine_source(9, SimpleNamespace(database_url="db"), threshold=0.7) == 1
     assert [p for p in cur.executemany_calls[0][1]] == [(0.95, 1), (0.1, 2), (0.2, 3)]
     sqls = [e[0] for e in cur.executed]
@@ -241,8 +309,8 @@ def test_run_model_scores_claims_against_the_window_and_totals(monkeypatch):
                                 condition={})
     empty = SimpleNamespace(principle_name="Rule", recommendation={}, condition={})
     ext = MagicMock()
-    ext._request_params.return_value = {}
-    ext._parse_response.side_effect = [[principle, empty], RuntimeError("never reached")]
+    ext.request_params.return_value = {}
+    ext.parse_response.side_effect = [[principle, empty], RuntimeError("never reached")]
     msg = SimpleNamespace(usage=SimpleNamespace(input_tokens=1000, output_tokens=200))
     monkeypatch.setattr(pmc, "PrincipleExtractor", lambda s: ext)
     calls = iter([msg, RuntimeError("402 payment required")])
@@ -301,6 +369,81 @@ def test_kobo_helpers_and_verify(tmp_path, capsys):
     assert ki.cmd_verify(SimpleNamespace(epub=[str(drm)])) == 1
     out = capsys.readouterr().out
     assert "| ok" in out and "| DRM" in out
+
+
+@pytest.fixture
+def calibre(tmp_path, monkeypatch):
+    """kobo_import with Calibre installed, both plugins present and the GUI
+    closed. `replies[<exe>]` is what a command prints; `ran` records them."""
+    import kobo_import as ki
+
+    for exe in ("calibre-customize", "calibre-debug", "calibredb"):
+        (tmp_path / f"{exe}.exe").touch()
+    monkeypatch.setattr(ki, "CALIBRE_DIR", tmp_path)
+    fake = SimpleNamespace(ki=ki, ran=[], replies={
+        "tasklist": "INFO: No tasks are running",
+        "calibre-customize": "File type  DeACSM  (0, 0, 16)  False\nFile type  DeDRM  (10, 0, 9)  False\n"})
+
+    def run(args, **kw):
+        name = Path(args[0]).stem
+        fake.ran.append((name, *args[1:]))
+        return SimpleNamespace(stdout=fake.replies.get(name, ""), stderr="", returncode=0)
+    monkeypatch.setattr(ki.subprocess, "run", run)
+    return fake
+
+
+def _acsm(tmp_path) -> Path:
+    f = tmp_path / "URLLink1.acsm"
+    f.write_text("licence", encoding="utf-8")
+    return f
+
+
+def test_kobo_without_calibre_stops_with_the_missing_path(tmp_path, monkeypatch):
+    import kobo_import as ki
+    monkeypatch.setattr(ki, "CALIBRE_DIR", tmp_path / "nowhere")
+    monkeypatch.setattr(ki.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout="", stderr="", returncode=0))
+    acsm = _acsm(tmp_path)
+    for command in (lambda: ki.cmd_check(None),
+                    lambda: ki.cmd_fulfil(SimpleNamespace(acsm=[str(acsm)], delete=True)),
+                    lambda: ki.cmd_export(SimpleNamespace(ids="1", dest=str(tmp_path / "out")))):
+        with pytest.raises(SystemExit, match="not found — install Calibre"):
+            command()
+    assert acsm.exists()
+
+
+def test_kobo_fulfil_needs_both_plugins_and_a_closed_gui(calibre, tmp_path):
+    args = SimpleNamespace(acsm=[str(_acsm(tmp_path))], delete=True)
+    calibre.replies["calibre-customize"] = "File type  DeACSM  (0, 0, 16)  False\n"
+    with pytest.raises(SystemExit, match="both DeACSM and DeDRM"):
+        calibre.ki.cmd_fulfil(args)
+    calibre.replies["tasklist"] = "calibre.exe   4242 Console"
+    with pytest.raises(SystemExit, match="GUI is open"):
+        calibre.ki.cmd_fulfil(args)
+    assert not any(name == "calibredb" for name, *_ in calibre.ran)
+
+
+def test_kobo_fulfil_reports_an_adobe_error_and_keeps_the_licence_file(calibre, tmp_path, capsys):
+    acsm = _acsm(tmp_path)
+    calibre.replies["calibredb"] = "Fulfilling...\nE_ADEPT_REQUEST_EXPIRED http://acs.kobo.com\n"
+    assert calibre.ki.cmd_fulfil(SimpleNamespace(acsm=[str(acsm)], delete=True)) == 1
+    out = capsys.readouterr().out
+    assert "fulfilled=False dedrm=False ids=-" in out and "E_ADEPT_REQUEST_EXPIRED" in out
+    assert acsm.exists()                              # --delete applies to fulfilled files only
+
+
+def test_kobo_fulfil_fails_and_keeps_the_licence_until_the_drm_is_stripped(calibre, tmp_path, capsys):
+    fulfilled = "File successfully fulfilled\nAdded book ids: 12\n"
+    acsm = _acsm(tmp_path)
+    args = SimpleNamespace(acsm=[str(acsm)], delete=True)
+    calibre.replies["calibredb"] = fulfilled + "Executing plugin DeDRM\nUltimately failed to decrypt\n"
+    assert calibre.ki.cmd_fulfil(args) == 1 and acsm.exists()
+    out = capsys.readouterr().out
+    assert "fulfilled=True dedrm=False ids=12" in out and "FAILED for 1 of 1 file(s), .acsm kept: URLLink1.acsm" in out
+    calibre.replies["calibredb"] = fulfilled + "Executing plugin DeDRM\nPlugin returned path /x.epub\n"
+    assert calibre.ki.cmd_fulfil(SimpleNamespace(acsm=[str(acsm)], delete=False)) == 0 and acsm.exists()
+    assert calibre.ki.cmd_fulfil(args) == 0 and not acsm.exists()
+    out = capsys.readouterr().out
+    assert "fulfilled=True dedrm=True ids=12" in out and "export --ids 12`" in out and "FAILED" not in out
 
 
 def test_asyncio_is_left_clean():

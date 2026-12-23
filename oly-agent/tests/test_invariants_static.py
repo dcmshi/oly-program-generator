@@ -128,7 +128,7 @@ def test_no_call_site_hardcodes_a_model_id():
 # ── TEST-6: duplicates never reach a prompt ──────────────────────────────────
 
 # Maintenance scripts that must see every row, duplicates included.
-_PRINCIPLE_READ_ALLOWLIST = {"oly-ingestion/dedupe_principles.py", "oly-ingestion/principle_audit.py"}
+_PRINCIPLE_READ_ALLOWLIST = {"oly-ingestion/dedupe_principles.py", "oly-ingestion/processors/principle_audit.py"}
 
 
 def _sql_strings(path: Path) -> list[tuple[int, str]]:

@@ -26,17 +26,20 @@ Error policy stays with the caller: `process` raises, the caller logs, calls
 `rollback()` and moves on to the next section.
 """
 
-import hashlib
 import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from typing import Any, TypeVar
 
-from processors.chunker import SemanticChunker, validate_chunk
+from processors.chunker import Chunk, SemanticChunker, validate_chunk
 from processors.classifier import ClassifiedSection, ContentType
+from processors.ingest_stats import IngestStats, new_section_stats  # noqa: F401 — new_section_stats re-exported
 from processors.progress import Stage
+from processors.quarantine import quarantine_source
 from processors.rep_notation import normalize_fraction_notation
 from shared.constants import CHUNK_TYPE_PROBE_CHARS
+from shared.hashing import content_hash
 from shared.llm import light_model_for
 
 logger = logging.getLogger(__name__)
@@ -115,16 +118,10 @@ def infer_chunk_type(section) -> str:
     return "concept"
 
 
-def new_section_stats() -> dict:
-    """The counters `SectionProcessor` maintains; both entry points store them in
-    `ingestion_runs.result` via `complete_run`."""
-    return {
-        "prose_chunks": 0,
-        "prose_chunks_valid": 0,
-        "chunks_loaded": 0,
-        "chunks_skipped_dedup": 0,
-        "principles": 0,
-    }
+# A section's counters are added to either: the web path's plain dict
+# (`new_section_stats`) or the book path's IngestStats.
+Stats = dict | IngestStats
+S = TypeVar("S", dict, IngestStats)
 
 
 @dataclass
@@ -139,7 +136,7 @@ class SectionTarget:
 
 # (section, stats) -> True when the section was stored as structured data;
 # False sends it down the prose path instead.
-StructuredHandler = Callable[[ClassifiedSection, dict], bool]
+StructuredHandler = Callable[[ClassifiedSection, Any], bool]
 
 
 class SectionProcessor:
@@ -153,11 +150,15 @@ class SectionProcessor:
         self.contextualize = contextualize
         self.context_model = context_model
 
-    def process(self, section: ClassifiedSection, target: SectionTarget, stats: dict, *,
+    def process(self, section: ClassifiedSection, target: SectionTarget, stats: S, *,
                 structured: StructuredHandler | None = None,
-                queue_principles: Callable[[str], None] | None = None) -> dict:
+                queue_principles: Callable[[str], None] | None = None,
+                queue_chunks: Callable[[list[Chunk]], None] | None = None) -> S:
         """Route one classified section. `queue_principles`, when given, receives
-        the section text instead of extracting synchronously (COST-1 batch mode)."""
+        the section text instead of extracting it here (COST-1, PERF-18);
+        `queue_chunks` receives the finished chunks instead of embedding and
+        storing them here (PERF-19) — the caller passes them to `store_chunks`
+        and must not checkpoint past the section before that."""
         normalized = normalize_fraction_notation(section.content)
         if normalized != section.content:
             section = replace(section, content=normalized)      # a copy: the caller's section is untouched
@@ -166,21 +167,23 @@ class SectionProcessor:
         if ctype in STRUCTURED_TYPES:
             if structured is not None and structured(section, stats):
                 return stats
-            self.process_prose(section, target, stats)
+            self.process_prose(section, target, stats, queue_chunks)
             return stats
 
         if ctype in (ContentType.PROSE, ContentType.MIXED):
-            self.process_prose(section, target, stats)
+            self.process_prose(section, target, stats, queue_chunks)
 
         if ctype in (ContentType.PRINCIPLE, ContentType.MIXED):
             if queue_principles is not None:
                 queue_principles(section.content)
             else:
-                stats["principles"] = stats.get("principles", 0) + self.extract_principles(section.content, target)
+                stats["principles"] += self.extract_principles(section.content, target)
         return stats
 
-    def process_prose(self, section: ClassifiedSection, target: SectionTarget, stats: dict) -> dict:
-        """Chunk prose content, validate, tag, and load into the vector store."""
+    def process_prose(self, section: ClassifiedSection, target: SectionTarget, stats: Stats,
+                      queue_chunks: Callable[[list[Chunk]], None] | None = None) -> None:
+        """Chunk prose content, validate, tag, and store it (or hand the chunks
+        to `queue_chunks`)."""
         chunks = target.chunker.chunk(
             text=section.content,
             metadata={
@@ -204,7 +207,7 @@ class SectionProcessor:
                 from processors.contextualizer import contextualize
                 contextualize(
                     fresh, section.content, target.title,
-                    self.principle_extractor._get_client(), light_model_for(self.settings, self.context_model),
+                    self.principle_extractor.client, light_model_for(self.settings, self.context_model),
                 )                                   # mutates the fresh chunks in place
             if len(fresh) < len(chunks):
                 logger.info(f"  Contextualize: {len(chunks) - len(fresh)} chunk(s) already stored — no context call")
@@ -220,24 +223,43 @@ class SectionProcessor:
                         f"{'; '.join(result.issues)}"
                     )
 
+        if queue_chunks is not None and chunks:
+            queue_chunks(chunks)
+        else:
+            self.store_chunks(chunks, target, stats)
+
+    def store_chunks(self, chunks: list[Chunk], target: SectionTarget, stats: Stats,
+                     vectors: dict[str, list[float]] | None = None) -> None:
+        """Embed and store one section's chunks and count them. `vectors` are
+        embeddings already made by `embed_ahead`."""
         loaded = self.vector_loader.load_chunks(
             chunks, target.source_id,
             run_id=target.run_id,
             structured_loader=self.structured_loader,
+            vectors=vectors,
         )
-        stats["prose_chunks"] = stats.get("prose_chunks", 0) + len(chunks)
-        stats["prose_chunks_valid"] = stats.get("prose_chunks_valid", 0) + len(chunks)
-        stats["chunks_loaded"] = stats.get("chunks_loaded", 0) + loaded
-        stats["chunks_skipped_dedup"] = (
-            stats.get("chunks_skipped_dedup", 0) + self.vector_loader.last_skipped_count
-        )
-        return stats
+        stats["prose_chunks"] += len(chunks)
+        stats["prose_chunks_valid"] += len(chunks)
+        stats["chunks_loaded"] += loaded
+        stats["chunks_skipped_dedup"] += self.vector_loader.last_skipped_count
+
+    def embed_ahead(self, chunks: list[Chunk]) -> dict[str, list[float]]:
+        """Embed the chunks of several sections together: {content_hash: vector}
+        for `store_chunks`. A failure returns {} — each section then embeds its
+        own chunks, so only a section that can't be embedded fails."""
+        try:
+            return self.vector_loader.embed_new_chunks(chunks)
+        except Exception as e:
+            logger.warning(f"Embedding {len(chunks)} buffered chunk(s) together failed ({type(e).__name__}: {e}) — "
+                           "embedding them section by section")
+            rollback_loaders(self.vector_loader)
+            return {}
 
     def unstored_chunks(self, chunks: list) -> list:
         """The chunks `load_chunks` would insert: content hash (SHA-256 of
         `raw_content`, the loader's dedup key) not yet in `knowledge_chunks`
         and not repeated earlier in this list."""
-        hashes = [hashlib.sha256(c.raw_content.encode()).hexdigest() for c in chunks]
+        hashes = [content_hash(c.raw_content) for c in chunks]
         cur = self.vector_loader.conn.cursor()
         try:
             cur.execute("SELECT content_hash FROM knowledge_chunks WHERE content_hash = ANY(%s)", (hashes,))
@@ -295,7 +317,7 @@ def mark_run_failed(structured_loader, run_id: int, error: BaseException, error_
 
 
 def run_quarantine_pass(source_id: int, settings) -> int | None:
-    """Run quarantine_chunks.py over one source (JEV-1a) at the end of an ingest
+    """Run the Jev junk pass over one source (JEV-1a) at the end of an ingest
     so indexes / TOCs / reference lists never wait for a manual pass. Needs
     TYPESAFE_API_KEY; without it the step is skipped with a warning. Never
     raises — the ingest is already committed."""
@@ -304,7 +326,6 @@ def run_quarantine_pass(source_id: int, settings) -> int | None:
         logger.warning("Quarantine pass skipped — TYPESAFE_API_KEY not set")
         return None
     try:
-        from quarantine_chunks import quarantine_source
         with Stage("Quarantine pass", logger, f"source {source_id}, Jev junk detector"):
             return quarantine_source(source_id, settings)
     except Exception as e:                       # noqa: BLE001

@@ -82,7 +82,10 @@ def main(argv=None) -> int:
             cands = [{"id": int(cid), "raw_content": text.get(int(cid), "")}
                      for cid in q["grades"] if int(cid) in text]
             got = grade_candidates(client, args.model, q["query"], cands)
-            checkpoint.put(q["id"], {str(k): v for k, v in got.items()})
+            if got or not cands:
+                checkpoint.put(q["id"], {str(k): v for k, v in got.items()})
+            else:                                    # every batch failed: --resume asks again
+                checkpoint.failed(q["id"])
         both = [(int(q["grades"][str(cid)]), int(g)) for cid, g in got.items() if str(cid) in q["grades"]]
         pairs.extend(both)
         exact = sum(1 for a, b in both if a == b) / max(1, len(both))
@@ -107,8 +110,7 @@ def main(argv=None) -> int:
         dest = GOLDEN.parent / "archive" / f"golden_{args.model.replace('/', '_')}.json"   # with JUDGE-1's (EVAL-5)
         dest.write_text(json.dumps(out, indent=1), encoding="utf-8")
         print(f"  candidate grades written to {dest}")
-    checkpoint.finish()
-    return 0
+    return 0 if checkpoint.finish() else 1
 
 
 if __name__ == "__main__":

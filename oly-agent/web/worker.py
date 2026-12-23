@@ -8,6 +8,7 @@ Run with:
 
 import asyncio
 import contextlib
+import json
 import logging
 import sys
 import time
@@ -18,6 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from arq.connections import RedisSettings
+from rationale_markers import is_time_limited
 from web.logging_config import configure_logging, request_id_var
 
 logger = logging.getLogger(__name__)
@@ -91,10 +93,49 @@ async def _holding_guard(ctx, athlete_id: int):
             logger.warning(f"Could not release the in-flight guard for job {job_id}: {e}")
 
 
-# Rationales that mean "stopped by the job's time limit" — the cases GEN-4
-# continues automatically. A cost-limit stop is not continued (it would only
-# hit the same limit again), nor is any other failure.
-_TIME_LIMIT_MARKERS = ("# Generation Aborted — Time Limit", "# Rationale Skipped — Time Limit")
+def _read_progress(athlete_id: int) -> dict:
+    """What the running generation has saved, JSON-ready; {} before its draft exists."""
+    from web.queries.program import GENERATION_PROGRESS
+
+    from shared.config import Settings
+    from shared.constants import STOPPED_DRAFT_LOOKBACK_MINUTES
+    from shared.db import fetch_one, get_connection
+    from shared.program_sql import psycopg, psycopg_params
+    conn = get_connection(Settings().database_url)
+    try:
+        row = fetch_one(conn, psycopg(GENERATION_PROGRESS),
+                        psycopg_params(athlete_id, STOPPED_DRAFT_LOOKBACK_MINUTES))
+    finally:
+        conn.close()
+    return {**row, "spent": float(row["spent"])} if row else {}
+
+
+async def _report_progress(redis, job_id: str, athlete_id: int) -> None:
+    """Write the progress the status poll shows, until cancelled (PERF-17).
+    `to_thread`, not `_executor`: the generation itself occupies that one."""
+    from web import jobs
+    while True:
+        await asyncio.sleep(jobs.PROGRESS_REFRESH_SECONDS)
+        try:
+            progress = await asyncio.to_thread(_read_progress, athlete_id)
+            await redis.set(jobs._progress_key(job_id), json.dumps(progress), ex=jobs.PROGRESS_TTL_SECONDS)
+        except Exception as e:   # the poll reads the database once the last report expires
+            logger.warning(f"Could not report the progress of job {job_id}: {e}")
+
+
+@contextlib.asynccontextmanager
+async def _reporting_progress(ctx, athlete_id: int):
+    """Report progress while the block runs. Nothing without `redis` / `job_id`,
+    like `_holding_guard`."""
+    redis, job_id = ctx.get("redis"), ctx.get("job_id")
+    if redis is None or not job_id:
+        yield
+        return
+    reporter = asyncio.create_task(_report_progress(redis, job_id, athlete_id))
+    try:
+        yield
+    finally:
+        reporter.cancel()
 
 
 def _continuation_state(program_id: int) -> tuple[bool, int]:
@@ -114,7 +155,7 @@ def _continuation_state(program_id: int) -> tuple[bool, int]:
     if not rows:
         return False, 0
     row = rows[0]
-    stopped = row["status"] == "draft" and (row["rationale"] or "").startswith(_TIME_LIMIT_MARKERS)
+    stopped = row["status"] == "draft" and is_time_limited(row["rationale"])     # the stop GEN-4 continues
     return stopped, int(row["saved"] or 0)
 
 
@@ -185,7 +226,8 @@ async def run_generation(ctx, athlete_id: int, dry_run: bool = False, request_id
     try:
         async with _holding_guard(ctx, athlete_id):
             loop = asyncio.get_running_loop()
-            program_id = await loop.run_in_executor(_executor, _sync)
+            async with _reporting_progress(ctx, athlete_id):
+                program_id = await loop.run_in_executor(_executor, _sync)
             duration = round((datetime.now(UTC) - start).total_seconds(), 1)
             logger.info(
                 f"Worker: completed in {duration}s — program_id={program_id}",
@@ -248,6 +290,10 @@ class WorkerSettings:
     max_jobs = 1          # one generation at a time
     job_timeout = JOB_TIMEOUT_SECONDS  # hard limit; orchestrator deadline sits 30s inside it
     keep_result = 86400   # keep results in Redis for 24 hours
+    # arq writes its health key this often, with a TTL a second longer, so the web app
+    # can tell that no worker is running (`jobs._waiting_for_worker`, UX-50). arq's
+    # default, an hour, would keep a killed worker "alive" that long.
+    health_check_interval = 30
     # Never re-run a generation (BUG-1). arq's defaults (max_tries=5,
     # retry_jobs=True) re-queue a job cancelled by a restart / Ctrl-C, and
     # re-run one whose worker died, with the ORIGINAL arguments: a second paid

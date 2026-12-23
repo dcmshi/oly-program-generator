@@ -94,10 +94,10 @@ def test_heavy_complex_is_judged_by_its_competition_components():
 
 
 def test_complex_volume_counts_only_competition_reps():
-    from validate import _session_comp_lift_reps
+    from volume import session_comp_reps
     exs = annotate_complexes([_rx("Snatch + Overhead Squat", sets=5, pct=78.0),
                               _rx("Clean Pull + Front Squat", sets=5, pct=85.0, ref="clean")], CATALOGUE)
-    reps = _session_comp_lift_reps(exs)
+    reps = session_comp_reps(exs)
     assert sum(reps.values()) == 5                                  # 5 sets × 1 snatch; the pull+squat adds 0
 
 
@@ -154,11 +154,11 @@ def test_complex_names_pass_name_validation():
 
 
 def test_save_session_stores_complex_id_and_scheme():
-    from orchestrator import _save_session
+    from week_scheduler import save_session
     ex = annotate_complexes([_rx("Snatch + Overhead Squat", sets=4)], CATALOGUE)[0]
     tmpl = SimpleNamespace(label="Snatch day", primary_movement="snatch")
     with patch("program_store.execute_returning", return_value=77) as ins:
-        assert _save_session(MagicMock(), 1, 1, 1, tmpl, [ex]) == 77
+        assert save_session(MagicMock(), 1, 1, 1, tmpl, [ex]) == 77
     sql, params = ins.call_args.args[1], ins.call_args.args[2]       # the session_exercises row (CLEAN-2)
     assert "complex_id, notes" in sql and params[-2:] == (2, "complex 1+2") and params[5] == 3
 

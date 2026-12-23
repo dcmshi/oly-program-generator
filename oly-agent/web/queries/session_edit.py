@@ -6,10 +6,10 @@ catalogue (avoid list, blocks); the regenerate itself runs in the worker
 (`session_regen`).
 """
 
+from exercise_rows import kg_for
 from web.async_db import async_fetch_all, async_fetch_one
 
 from shared.exercise_mapping import EXERCISE_NAME_TO_INTENSITY_REF, needs_blocks
-from shared.formulas import round_kg
 
 EDITABLE_STATUSES = ("draft", "active")
 
@@ -75,7 +75,7 @@ async def apply_swap(conn, row: dict, new_name: str, maxes: dict[str, float]) ->
     re-resolved (None when no max is known for the reference)."""
     ref = EXERCISE_NAME_TO_INTENSITY_REF.get(new_name, row["intensity_reference"])
     pct = row["intensity_pct"]
-    kg = round_kg(maxes[ref] * float(pct) / 100) if pct is not None and ref in maxes else None
+    kg = kg_for(maxes, ref, float(pct)) if pct is not None else None
     if pct is None:
         kg = row["absolute_weight_kg"]          # an unloaded / coach-set row keeps its load
     note = f"swapped from {row['exercise_name']}"
@@ -83,8 +83,8 @@ async def apply_swap(conn, row: dict, new_name: str, maxes: dict[str, float]) ->
         conn,
         """
         UPDATE session_exercises
-           SET exercise_name = $2,
-               exercise_id = (SELECT id FROM exercises WHERE LOWER(name) = LOWER($2) LIMIT 1),
+           SET exercise_name = $2::text,
+               exercise_id = (SELECT id FROM exercises WHERE LOWER(name) = LOWER($2::text) LIMIT 1),
                intensity_reference = $3, absolute_weight_kg = $4,
                notes = CASE WHEN COALESCE(notes, '') = '' THEN $5 ELSE notes || '; ' || $5 END
          WHERE id = $1

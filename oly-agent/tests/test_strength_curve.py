@@ -12,6 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from phase_profiles import PHASE_PROFILES, STRENGTH_CURVE, strength_targets
+from tests.factories import exercise
 from validate import _check_strength_curve, strength_category, validate_session
 
 
@@ -36,10 +37,9 @@ def test_deload_weeks_use_the_deload_row():
 
 def test_plan_attaches_bands_to_every_week():
     from plan import plan
-    from tests.test_plan import _ctx, _FakeSettings
+    from tests.test_plan import _ctx
     with patch("plan.fetch_all", return_value=[]):
-        p = plan(_ctx(previous_program={"id": 1, "phase": "general_prep", "outcome_summary": {}}), None,
-                 _FakeSettings())
+        p = plan(_ctx(previous_program={"id": 1, "phase": "general_prep", "outcome_summary": {}}), None)
     for wt in p.weekly_targets:
         expected = STRENGTH_CURVE["deload"] if wt.is_deload else STRENGTH_CURVE[p.phase]
         assert wt.strength_targets is expected, wt.week_number
@@ -59,8 +59,7 @@ def test_program_plan_prompt_lines():
 
 
 def _ex(name, pct, ref):
-    return {"exercise_name": name, "exercise_order": 1, "sets": 4, "reps": 3, "intensity_pct": pct,
-            "intensity_reference": ref, "rest_seconds": 120, "rpe_target": 8.0}
+    return exercise(name, 4, 3, pct, ref, exercise_order=1, rest_seconds=120, rpe_target=8.0)
 
 
 def test_strength_category():

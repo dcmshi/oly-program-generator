@@ -1,0 +1,21 @@
+{# UX-44 / UX-66: a form control with its label and, beside it, the server's
+   message about it. `errors` maps a field name to its message.
+   {% import "partials/forms.html" as forms %}
+   {{ forms.input(field_errors, 'email', 'Email', type='email', maxlength=300) }}
+   For a control written out by hand, put `invalid` inside its tag and `error`
+   after it. #}
+{% macro invalid(errors, name) -%}
+{% if name in errors %}aria-invalid="true" aria-describedby="{{ name }}-error"{% endif %}
+{%- endmacro %}
+{% macro error(errors, name) -%}
+{% if name in errors %}<p id="{{ name }}-error" class="text-xs text-red-700 mt-1">{{ errors[name] }}</p>{% endif %}
+{%- endmacro %}
+{# extra keywords (min, max, step, autocomplete …) become attributes; `unit`
+   prints the form's weight unit after the label #}
+{% macro input(errors, name, label, value='', type='text', required=false, optional=false, hint='', unit='') -%}
+<label class="field-label" for="{{ name }}">{{ label }}{% if unit %} (<span data-unit>{{ unit }}</span>){% endif %}{% if required %} <span class="text-red-700">*</span>{% elif optional %} <span class="text-ink-faint font-normal">(optional)</span>{% endif %}</label>
+<input type="{{ type }}" name="{{ name }}" id="{{ name }}" value="{{ value }}"{% if required %} required{% endif %}{{ kwargs | xmlattr }}
+       class="field w-full"{% if unit %} inputmode="decimal" data-weight{% endif %} {{ invalid(errors, name) }}>
+{% if hint %}<p class="text-xs text-ink-faint mt-1">{{ hint }}</p>{% endif %}
+{{ error(errors, name) }}
+{%- endmacro %}

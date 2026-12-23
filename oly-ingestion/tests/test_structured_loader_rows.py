@@ -200,13 +200,15 @@ def test_load_prilepin_rows_isolates_failures():
 
 def test_load_json_routes_by_target_table(tmp_path):
     ld = loader_with(Cursor())
-    with patch.object(ld, "load_exercise") as ex, patch.object(ld, "load_percentage_schemes") as ps, \
-         patch.object(ld, "load_prilepin_rows") as pr:
-        for target, n in (("exercises", 2), ("percentage_schemes", 1), ("prilepin_chart", 1), ("nope", 1)):
+    # what the loaders stored, not how many records the file holds (REFAC-10)
+    with patch.object(ld, "load_exercise", side_effect=[11, None, 12]) as ex, \
+         patch.object(ld, "load_percentage_schemes", return_value=1) as ps, \
+         patch.object(ld, "load_prilepin_rows", return_value=0) as pr:
+        for target, n in (("exercises", 2), ("percentage_schemes", 1), ("prilepin_chart", 0), ("nope", 0)):
             f = tmp_path / f"{target}.json"
-            f.write_text(json.dumps({"target_table": target, "records": [{"name": "é"}] * n}), encoding="utf-8")
-            assert ld.load_json(f, 4) == (0 if target == "nope" else n)
-    assert ex.call_count == 2 and ex.call_args.args[0]["source_id"] == 4
+            f.write_text(json.dumps({"target_table": target, "records": [{"name": "é"}] * 3}), encoding="utf-8")
+            assert ld.load_json(f, 4) == n, target
+    assert ex.call_count == 3 and ex.call_args.args[0]["source_id"] == 4
     ps.assert_called_once()
     pr.assert_called_once()
 

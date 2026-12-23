@@ -10,10 +10,13 @@ These functions bridge that gap.
 
 import logging
 import re
+from datetime import date
+
+from exercise_rows import kg_for
 
 from shared.constants import MAX_SOURCE_CHUNKS_PER_EXERCISE
 from shared.exercise_mapping import EXERCISE_NAME_TO_INTENSITY_REF, to_intensity_ref
-from shared.formulas import round_kg
+from shared.timeutil import today_in_tz
 
 logger = logging.getLogger(__name__)
 
@@ -77,18 +80,13 @@ def resolve_weights(
         {"snatch": 100.0, "clean_and_jerk": 125.0, "back_squat": 160.0, ...}
     """
     for ex in session_exercises:
-        ref = ex.get("intensity_reference", "")
-        pct = ex.get("intensity_pct")
-        if ref and pct and ref in maxes:
-            raw_kg = maxes[ref] * (pct / 100)
-            ex["absolute_weight_kg"] = round_kg(raw_kg)
-        else:
-            ex["absolute_weight_kg"] = None
-            if ref and ref not in maxes:
-                logger.warning(
-                    f"No max found for intensity_reference='{ref}' "
-                    f"(exercise: {ex.get('exercise_name')})"
-                )
+        ref = ex.get("intensity_reference")
+        ex["absolute_weight_kg"] = kg_for(maxes, ref, ex.get("intensity_pct"))
+        if ref and ref not in maxes:
+            logger.warning(
+                f"No max found for intensity_reference='{ref}' "
+                f"(exercise: {ex.get('exercise_name')})"
+            )
     return session_exercises
 
 
@@ -96,6 +94,7 @@ def apply_projected_maxes(
     maxes: dict[str, float],
     active_goal: dict | None,
     phase: str,
+    today: date | None = None,
 ) -> dict[str, float]:
     """Override competition lift maxes with goal targets in realization phase.
 
@@ -104,6 +103,9 @@ def apply_projected_maxes(
 
     Only overrides snatch / clean_and_jerk, and only when the target exceeds
     the current recorded max (never downgrades weights).
+
+    `today` is the athlete's local date, which the competition date is compared
+    with; callers pass it. Without one it is today in UTC.
 
     Returns the original dict unchanged if phase != 'realization', no goal is
     active, the goal's competition already happened, no targets are set, or
@@ -116,8 +118,7 @@ def apply_projected_maxes(
     # for a meet that already happened (audit2-L6; companion to AGT-M2)
     comp_date = active_goal.get("competition_date")
     if comp_date is not None:
-        from datetime import date as _date
-        if comp_date < _date.today():
+        if comp_date < (today or today_in_tz(None)):
             logger.warning(
                 f"Goal competition_date {comp_date} is in the past — "
                 "using current maxes, not target projections. Update or clear the goal."

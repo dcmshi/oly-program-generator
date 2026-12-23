@@ -34,7 +34,9 @@ def main():
 
         execute(
             conn,
-            "UPDATE athletes SET username = %s, password_hash = %s WHERE id = %s",
+            # signs out every device, like a password change in the app (SEC-1)
+            "UPDATE athletes SET username = %s, password_hash = %s, session_version = session_version + 1 "
+            "WHERE id = %s",
             (args.username, hash_password(args.password), args.athlete_id),
         )
         conn.commit()

@@ -9,6 +9,7 @@ from web.deps import get_db
 from web.queries import dashboard as q
 from web.queries import log_session as lq
 from web.queries import program as pq
+from web.training_days import session_calendar
 
 from shared.timeutil import today_in_tz
 
@@ -39,8 +40,8 @@ async def dashboard(
     # the warnings window alike (BUG-22)
     today = today_in_tz(await q.get_athlete_timezone(conn, athlete_id))
     maxes = await pq.get_athlete_maxes(conn, athlete_id)
-    ratios = await q.get_lift_ratios(conn, athlete_id)
-    goal_progress = await q.get_goal_progress(conn, athlete_id, today)
+    ratios = await q.get_lift_ratios(conn, athlete_id, maxes)
+    goal_progress = await q.get_goal_progress(conn, athlete_id, today, maxes)
     ctx: dict = {"request": request, "program": None, "sessions": [],
                  "adherence": {}, "warnings": [], "current_week": 1,
                  "maxes": maxes, "ratios": ratios, "goal_progress": goal_progress,
@@ -76,6 +77,8 @@ async def dashboard(
             "block_finished": bool(adherence.get("prescribed")) and not unlogged,
             "block_over": bool(unlogged) and today >= ends,
             "unlogged_count": len(unlogged),
+            # UX-25: the date of a (week, day), when the athlete chose training weekdays
+            "session_day": session_calendar(program, await q.get_training_weekdays(conn, athlete_id)),
             "program": program,
             "current_week": week,
             "sessions": sessions,

@@ -7,7 +7,7 @@ Single source of truth used by weight_resolver, validate, and feedback modules.
 
 import re
 
-from shared.constants import WARMUP_VOLUME_EXCLUSION_PCT
+from shared.constants import SQUAT_MAX_REFS, WARMUP_VOLUME_EXCLUSION_PCT
 
 # Maps canonical DB exercise names to the intensity_reference key used by the agent.
 # The LLM outputs intensity_reference; the agent uses it to look up athlete maxes.
@@ -169,6 +169,21 @@ def is_competition_lift(exercise_name, intensity_reference) -> bool:
     if intensity_reference not in COMP_LIFT_REFS:
         return False
     return not NON_COMP_LIFT_NAME_RE.search(exercise_name or "")
+
+
+def strength_category(ex: dict) -> str | None:
+    """"squat" (loaded off a squat max), "pull" (off a competition lift), else None.
+    Complexes and overhead squats are excluded — they are not strength work."""
+    if ex.get("complex"):
+        return None
+    name = (ex.get("exercise_name") or "").lower()
+    ref = ex.get("intensity_reference")
+    if "squat" in name and "overhead" not in name and ref in SQUAT_MAX_REFS:
+        return "squat"
+    is_pull = ("pull" in name or "deadlift" in name) and "pull-up" not in name and "pullup" not in name
+    if is_pull and ref in COMP_LIFT_REFS:
+        return "pull"
+    return None
 
 
 def lift_family(intensity_reference) -> str | None:

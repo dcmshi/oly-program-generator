@@ -52,17 +52,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+from cli_mode import add_write_flags, print_mode
 from config import Settings
+from paths import INGESTION_DIR, SOURCES_DIR
+
+from shared.constants import BACKFILL_CONTEXT_WINDOW_CHARS, EMBED_BATCH_SIZE
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-HERE = Path(__file__).parent
-SOURCES_DIR = HERE / "sources"
+HERE = INGESTION_DIR
 CHECKPOINT_OUT = SOURCES_DIR / ".backfill_context" / "contexts"
-WINDOW_CHARS = 24_000          # the document the context call reads (the ingest allows 60k)
+WINDOW_CHARS = BACKFILL_CONTEXT_WINDOW_CHARS
 PROBE_CHARS = 80
-EMBED_BATCH = 100
 SECTION_MAX = 300              # knowledge_chunks.section / chapter are VARCHAR(300)
 
 # Paragraph classes publishers use for headings instead of <h*> tags (seen in the
@@ -443,8 +445,8 @@ def run(args) -> None:
     todo = [(plan, c) for plan in plans for c in plan.chunks if str(c.id) in ckpt]
     cur = loader.conn.cursor()
     written = 0
-    for i in range(0, len(todo), EMBED_BATCH):
-        batch = todo[i:i + EMBED_BATCH]
+    for i in range(0, len(todo), EMBED_BATCH_SIZE):
+        batch = todo[i:i + EMBED_BATCH_SIZE]
         rows = []
         for plan, c in batch:
             chapter, section = chunk_heading(plan, c)
@@ -469,13 +471,20 @@ def run(args) -> None:
     logger.info(f"Done: {written} row(s). Next: eval.build_golden --extend, then eval.run_eval")
 
 
-if __name__ == "__main__":
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Backfill context prefixes and section headings (RAGX-2, BUG-16)")
     parser.add_argument("--source-id", type=int, help="Only this source")
     parser.add_argument("--limit", type=int, default=0, help="Only the first N chunks (smoke test)")
-    parser.add_argument("--dry-run", action="store_true", help="Plan and cost estimate only — no calls, no writes")
+    add_write_flags(parser, dry_run_help="Plan and cost estimate only — no calls, no writes")
     parser.add_argument("--resume", action="store_true", help="Keep the contexts a stopped run already paid for")
     parser.add_argument("--context-model", default=None, help="Override the light model")
+    args = parser.parse_args(argv)
+    print_mode(not args.dry_run, "knowledge_chunks content, context_prefix, headings and embeddings",
+               how="--dry-run to preview")
     from shared import spend
     spend.track_cli()                    # COST-2: prints what the run paid at exit
-    run(parser.parse_args())
+    run(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -8,6 +8,7 @@ by 40-60% while maintaining intensity above 90%" into queryable rules.
 """
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -263,14 +264,18 @@ class PrincipleExtractionError(RuntimeError):
 
 
 class PrincipleExtractor:
-    def __init__(self, settings):
+    def __init__(self, settings, *, get_client: Callable[[], Any] | None = None):
+        """`get_client` returns the LLM client; an ingest passes the one its other
+        stages use (REFAC-17). Without it one is built when first needed."""
         self.settings = settings
-        self._client = None  # lazy-initialized when first needed
+        self._build_client = get_client
+        self._client = None
 
-    def _get_client(self):
-        """Lazy-init the LLM client (the provider's key must be in .env)."""
+    @property
+    def client(self):
+        """The LLM client, built on first use (the provider's key must be in .env)."""
         if self._client is None:
-            self._client = create_llm_client(self.settings)
+            self._client = self._build_client() if self._build_client else create_llm_client(self.settings)
         return self._client
 
     @staticmethod
@@ -327,7 +332,7 @@ class PrincipleExtractor:
             # custom_id may only hold [A-Za-z0-9_-]; keys are section indexes
             windows_by_key[key] = [f"{key}-w{n}" for n in range(len(windows))]
             for custom_id, window in zip(windows_by_key[key], windows, strict=True):
-                requests[custom_id] = self._request_params(window, source_title)
+                requests[custom_id] = self.request_params(window, source_title)
         if not requests:
             return {key: [] for key, _t, _s in items}
 
@@ -335,7 +340,7 @@ class PrincipleExtractor:
             f"Principle extraction: submitting {len(requests)} window(s) for "
             f"{len(items)} section(s) as one batch"
         )
-        responses = run_message_batch(self._get_client(), requests, label="Principle extraction",
+        responses = run_message_batch(self.client, requests, label="Principle extraction",
                                        spend_role="principles")
 
         out: dict[str, list[ExtractedPrinciple]] = {}
@@ -349,7 +354,7 @@ class PrincipleExtractor:
                     error = f"window {custom_id}: {message if message is not None else 'no result in the batch'}"
                     break
                 try:
-                    parsed = self._parse_response(message, source_title)
+                    parsed = self.parse_response(message, source_title)
                 except Exception as e:
                     error = f"window {custom_id}: {type(e).__name__}: {e}"
                     break
@@ -366,8 +371,10 @@ class PrincipleExtractor:
             out[key] = principles
         return out
 
-    def _request_params(self, text: str, source_title: str) -> dict:
-        """messages.create kwargs for one window (shared by the sync and batch paths)."""
+    def request_params(self, text: str, source_title: str) -> dict:
+        """messages.create kwargs for one window — the one request builder of the
+        sync and batch paths and of `principle_model_compare` (REFAC-29);
+        `parse_response` reads the reply."""
         return dict(
             model=self.settings.llm_model,
             max_tokens=self.settings.llm_max_tokens,
@@ -384,7 +391,7 @@ class PrincipleExtractor:
         still empty is a result ("no rules here"); a call or parse that fails
         — retries exhausted, timeout, refusal, bad JSON — raises (BUG-54).
         """
-        client = self._get_client()
+        client = self.client
         retries = PRINCIPLE_EMPTY_RETRIES if len(text) >= PRINCIPLE_EMPTY_RETRY_MIN_CHARS else 0
         for attempt in range(retries + 1):
             try:
@@ -392,9 +399,9 @@ class PrincipleExtractor:
                     client,
                     spend_role="principles",
                     label=f"Principle extraction '{source_title}'",
-                    **self._request_params(text, source_title),
+                    **self.request_params(text, source_title),
                 )
-                principles = self._parse_response(message, source_title)
+                principles = self.parse_response(message, source_title)
             except Exception as e:
                 logger.warning(f"Principle extraction failed for '{source_title}': {e}")
                 raise
@@ -406,7 +413,7 @@ class PrincipleExtractor:
         return []
 
     @staticmethod
-    def _parse_response(message, source_title: str) -> list[ExtractedPrinciple]:
+    def parse_response(message, source_title: str) -> list[ExtractedPrinciple]:
         """Principles from one reply; raises on unparseable JSON.
 
         Accepts the schema's `{"principles": [...]}` and, for replies produced
@@ -435,3 +442,7 @@ class PrincipleExtractor:
                 logger.warning(f"Skipping malformed principle: {e}")
 
         return principles
+
+    # Old private names (REFAC-29); only tests still use them
+    _request_params = request_params
+    _parse_response = parse_response
