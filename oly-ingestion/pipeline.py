@@ -1014,23 +1014,26 @@ class IngestionPipeline:
         The calls run in worker threads, every DB write on this one. A failed
         section is reported and the rest carry on; an LLMRunStop (402, declined
         flex) is re-raised at its section, after the ones before it, and no
-        further call starts. Replies still in flight then are waited for and
-        dropped: the resume extracts those sections again."""
+        call for a later section starts. Replies still in flight then are waited
+        for and dropped: the resume extracts those sections again."""
         _ = self.principle_extractor.client          # built once, before the workers ask for it
-        stopped = threading.Event()
+        finished = threading.Event()
+        # Where a run stop was raised. Only later sections are cancelled: an earlier
+        # one may still be about to start, and must not be filed as failed.
+        stops: list[int] = []
 
-        def extract(text: str):
-            if stopped.is_set():
+        def extract(index: int, text: str):
+            if finished.is_set() or any(stop < index for stop in stops):
                 raise CancelledError("the run was stopped")
             try:
                 return self.principle_extractor.extract(text=text, source_title=source.title, source_id=source_id)
             except LLMRunStop:
-                stopped.set()
+                stops.append(index)
                 raise
 
         pool = ThreadPoolExecutor(max_workers=PRINCIPLE_CONCURRENCY)
         try:
-            for index, future in [(index, pool.submit(extract, text)) for index, text in pending]:
+            for index, future in [(index, pool.submit(extract, index, text)) for index, text in pending]:
                 try:
                     principles = future.result()
                     self.structured_loader.load_principles(principles, source_id)
@@ -1041,7 +1044,7 @@ class IngestionPipeline:
                 else:
                     yield index, len(principles), None
         finally:
-            stopped.set()
+            finished.set()
             pool.shutdown(wait=True, cancel_futures=True)
 
     def _flush_principle_batch(self, pending: list[tuple[int, str]], source, source_id: int,

@@ -92,9 +92,11 @@ def test_every_quote_is_in_its_chunk():
         return re.sub(r"\s+", " ", text)
     conn = get_connection(Settings().database_url)
     try:
-        # `make test-integration` runs on a throwaway database without the books
+        # `make test-integration` runs on a throwaway database: the migrations
+        # seed the source rows, but no book is ingested
         titles = list({c.title for r in LIFT_RATIOS for c in r.sources})
-        if not fetch_all(conn, "SELECT 1 FROM sources WHERE title = ANY(%s) LIMIT 1", (titles,)):
+        if not fetch_all(conn, "SELECT 1 FROM knowledge_chunks k JOIN sources s ON s.id = k.source_id "
+                               "WHERE s.title = ANY(%s) LIMIT 1", (titles,)):
             pytest.skip("none of the cited sources are ingested in this database")
         rows = {r["id"]: r for r in fetch_all(
             conn, "SELECT k.id, k.raw_content, s.title FROM knowledge_chunks k JOIN sources s ON s.id = k.source_id "
