@@ -9,7 +9,7 @@ dependencies = [
     "pgvector>=0.2.4,<1",
     "alembic>=1.13.0,<2",
     # LLM
-    "anthropic>=0.25.0,<1",
+    "anthropic>=0.25.0,<3",
     # Retrieval — orchestrator imports oly-ingestion's VectorLoader at runtime
     # (OpenAI query embeddings, tiktoken for the embedding-cap truncation).
     # Without these the worker silently generates with no knowledge context.
