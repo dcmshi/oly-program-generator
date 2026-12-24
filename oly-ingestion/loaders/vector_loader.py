@@ -9,11 +9,12 @@ Handles:
 - Similarity search with pre-filtering for the downstream agent
 """
 
-import hashlib
 import logging
 import re
+import threading
 from collections import OrderedDict
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
+from contextlib import closing
 from typing import Any
 
 import psycopg2
@@ -36,6 +37,7 @@ from shared.constants import (
     VECTOR_SEARCH_CANDIDATE_MULTIPLIER,
     VECTOR_SEARCH_MIN_CANDIDATES,
 )
+from shared.hashing import content_hash
 
 logger = logging.getLogger(__name__)
 
@@ -56,11 +58,19 @@ def cap_embedding_inputs(texts: list[str]) -> list[str]:
     return capped
 
 
-class VectorLoader:
-    # OpenAI allows up to 2048 texts per embedding call.
-    # We use a smaller batch to avoid context length issues with long chunks.
-    EMBED_BATCH_SIZE = 100
+def _values_sql(columns: int, rows: int) -> str:
+    """The `(%s, %s), (%s, %s)` placeholder list of a multi-row VALUES."""
+    return ", ".join(["(" + ", ".join(["%s"] * columns) + ")"] * rows)
 
+
+# Query vectors by (provider, model, dim, text), shared by every VectorLoader in
+# the process: the web worker builds a loader per run, so a per-loader cache made
+# each resume, regenerate and repair embed the same queries again (PERF-3).
+_QUERY_CACHE: OrderedDict[tuple[str, str, int, str], list[float]] = OrderedDict()
+_QUERY_CACHE_LOCK = threading.Lock()
+
+
+class VectorLoader:
     def __init__(self, settings):
         self.settings = settings
         self.conn = psycopg2.connect(settings.database_url)
@@ -80,10 +90,53 @@ class VectorLoader:
     @staticmethod
     def _record_chunk_sources(cursor, pairs: list[tuple[int, int]]) -> None:
         """Insert (chunk_id, source_id) provenance rows; duplicates are no-ops (RAG-L5)."""
-        cursor.executemany(
-            "INSERT INTO chunk_sources (chunk_id, source_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-            pairs,
+        cursor.execute(
+            f"INSERT INTO chunk_sources (chunk_id, source_id) VALUES {_values_sql(2, len(pairs))} ON CONFLICT DO NOTHING",
+            tuple(value for pair in pairs for value in pair),
         )
+
+    def _insert_chunks(self, cursor, rows: list[tuple[Chunk, str, list[float]]], source_id: int) -> dict[str, int]:
+        """Insert (chunk, content_hash, embedding) rows in one statement and
+        return {content_hash: new id}. Ids are matched by hash (UNIQUE), because
+        Postgres doesn't promise the order of RETURNING."""
+        params: list[Any] = []
+        for chunk, digest, embedding in rows:
+            params += [
+                chunk.content,
+                chunk.raw_content,
+                digest,
+                embedding,
+                source_id,
+                # VARCHAR(300): a long heading line that matched a section-break
+                # regex raised StringDataRightTruncation and lost the whole
+                # section to the section-level handler (RAG-L8)
+                (chunk.metadata.get("chapter") or "")[:CHUNK_TITLE_MAX_CHARS],
+                (chunk.metadata.get("section_title") or "")[:CHUNK_TITLE_MAX_CHARS],
+                chunk.metadata.get("chunk_type", "concept"),
+                chunk.topics or [],
+                chunk.information_density,
+                chunk.contains_specific_numbers,
+                self.settings.embedding_model,  # which vector space this row lives in (RAG-M8)
+                chunk.metadata.get("context_prefix"),  # LLM-written retrieval context (RAG-M3)
+            ]
+        cursor.execute(
+            f"""
+            INSERT INTO knowledge_chunks
+                (content, raw_content, content_hash, embedding,
+                 source_id, chapter, section,
+                 chunk_type, topics,
+                 information_density, contains_specific_numbers,
+                 embedding_model, context_prefix)
+            VALUES {_values_sql(13, len(rows))}
+            RETURNING id, content_hash
+            """,
+            params,
+        )
+        ids = {digest: chunk_id for chunk_id, digest in cursor.fetchall()}
+        missing = [h for _c, h, _e in rows if h not in ids]
+        if missing:
+            raise RuntimeError(f"INSERT INTO knowledge_chunks returned no id for {len(missing)} of {len(rows)} rows")
+        return ids
 
     @staticmethod
     def _partition_new_chunks(chunks, hashes, existing):
@@ -98,13 +151,38 @@ class VectorLoader:
         new_chunks: list[tuple[Chunk, str]] = []  # (chunk, content_hash)
         seen_in_batch: set[str] = set()
         skipped = 0
-        for chunk, content_hash in zip(chunks, hashes, strict=True):
-            if content_hash in existing or content_hash in seen_in_batch:
+        for chunk, digest in zip(chunks, hashes, strict=True):
+            if digest in existing or digest in seen_in_batch:
                 skipped += 1
             else:
-                seen_in_batch.add(content_hash)
-                new_chunks.append((chunk, content_hash))
+                seen_in_batch.add(digest)
+                new_chunks.append((chunk, digest))
         return new_chunks, skipped
+
+    @staticmethod
+    def _stored_ids(cursor, hashes: list[str]) -> dict[str, int]:
+        """{content_hash: id} of the hashes already in knowledge_chunks — one
+        round trip, not one SELECT per chunk."""
+        if not hashes:
+            return {}
+        cursor.execute("SELECT content_hash, id FROM knowledge_chunks WHERE content_hash = ANY(%s)", (hashes,))
+        return {row[0]: row[1] for row in cursor.fetchall()}
+
+    def embed_new_chunks(self, chunks: list[Chunk]) -> dict[str, list[float]]:
+        """{content_hash: vector} for the chunks `load_chunks` would store.
+
+        For a caller holding the chunks of several sections: embed them together,
+        then pass the result to each section's `load_chunks(vectors=…)`, so many
+        small sections share one API call (PERF-19). Stores nothing."""
+        hashes = [content_hash(c.raw_content) for c in chunks]
+        with closing(self.conn.cursor()) as cursor:
+            existing = set(self._stored_ids(cursor, hashes))
+        new, _skipped = self._partition_new_chunks(chunks, hashes, existing)
+        new = [(chunk, h) for chunk, h in new if chunk.content.strip()]
+        if not new:
+            return {}
+        vectors = self._embed_batch(cap_embedding_inputs([chunk.content for chunk, _ in new]))
+        return {h: vec for (_chunk, h), vec in zip(new, vectors, strict=True)}
 
     def load_chunks(
         self,
@@ -112,6 +190,7 @@ class VectorLoader:
         source_id: int,
         run_id: int | None = None,
         structured_loader=None,
+        vectors: Mapping[str, list[float]] | None = None,
     ) -> int:
         """Embed and store chunks in pgvector.
 
@@ -124,6 +203,8 @@ class VectorLoader:
             source_id: FK to the sources table.
             run_id: Optional ingestion run ID for chunk logging/rollback support.
             structured_loader: Required if run_id is provided (used to log chunks).
+            vectors: Embeddings already computed by `embed_new_chunks`, by content
+                hash; a chunk missing there is embedded here.
 
         Returns:
             Number of chunks loaded (excludes duplicates).
@@ -138,14 +219,8 @@ class VectorLoader:
         # a local set so two identical chunks WITHIN this call don't both pass the
         # DB check and then collide on the UNIQUE(content_hash) INSERT after
         # embeddings were already paid for (I-M9).
-        hashes = [hashlib.sha256(c.raw_content.encode()).hexdigest() for c in chunks]
-        existing_ids: dict[str, int] = {}
-        if hashes:
-            cursor.execute(
-                "SELECT content_hash, id FROM knowledge_chunks WHERE content_hash = ANY(%s)",
-                (hashes,),
-            )
-            existing_ids = {row[0]: row[1] for row in cursor.fetchall()}
+        hashes = [content_hash(c.raw_content) for c in chunks]
+        existing_ids = self._stored_ids(cursor, hashes)
         existing = set(existing_ids)
 
         new_chunks, skipped = self._partition_new_chunks(chunks, hashes, existing)
@@ -179,78 +254,34 @@ class VectorLoader:
             return 0
 
         # Step 2: Batch embed all new chunks (capped at the model's input limit).
-        all_embeddings = self._embed_batch(cap_embedding_inputs([chunk.content for chunk, _ in new_chunks]))
+        known = dict(vectors or {})
+        missing = [(chunk, h) for chunk, h in new_chunks if h not in known]
+        if missing:
+            fresh = self._embed_batch(cap_embedding_inputs([chunk.content for chunk, _ in missing]))
+            known.update(zip((h for _chunk, h in missing), fresh, strict=True))
 
-        # Step 3: Insert chunks with their embeddings.
-        # Collect log entries and write them after committing so the FK is satisfied.
-        pending_log: list[tuple] = []  # (chunk_id, page_number, section_title, classification)
-
-        for (chunk, content_hash), embedding in zip(new_chunks, all_embeddings, strict=True):
-            cursor.execute(
-                """
-                INSERT INTO knowledge_chunks
-                    (content, raw_content, content_hash, embedding,
-                     source_id, chapter, section,
-                     chunk_type, topics,
-                     information_density, contains_specific_numbers,
-                     embedding_model, context_prefix)
-                VALUES (%s, %s, %s, %s,
-                        %s, %s, %s,
-                        %s, %s,
-                        %s, %s,
-                        %s, %s)
-                RETURNING id
-                """,
-                (
-                    chunk.content,
-                    chunk.raw_content,
-                    content_hash,
-                    embedding,
-                    source_id,
-                    # VARCHAR(300): a long heading line that matched a section-break
-                    # regex raised StringDataRightTruncation and lost the whole
-                    # section to the section-level handler (RAG-L8)
-                    (chunk.metadata.get("chapter") or "")[:CHUNK_TITLE_MAX_CHARS],
-                    (chunk.metadata.get("section_title") or "")[:CHUNK_TITLE_MAX_CHARS],
-                    chunk.metadata.get("chunk_type", "concept"),
-                    chunk.topics or [],
-                    chunk.information_density,
-                    chunk.contains_specific_numbers,
-                    self.settings.embedding_model,  # which vector space this row lives in (RAG-M8)
-                    chunk.metadata.get("context_prefix"),  # LLM-written retrieval context (RAG-M3)
-                ),
-            )
-            chunk_id = cursor.fetchone()[0]
-            self._record_chunk_sources(cursor, [(chunk_id, source_id)])
-            loaded += 1
-
-            if run_id is not None and structured_loader is not None:
-                pending_log.append((
-                    chunk_id,
-                    chunk.metadata.get("page_number"),
-                    (chunk.metadata.get("section_title") or "")[:CHUNK_TITLE_MAX_CHARS] or None,
-                    chunk.metadata.get("chunk_type"),
-                ))
-
-            if loaded % self.batch_size == 0:
-                self.conn.commit()
+        # Step 3: Insert chunks with their embeddings, one statement per commit
+        # batch (PERF-24). The log rows go in after the commit: they are written on
+        # the structured loader's connection, which can't see the FK target before.
+        rows = [(chunk, h, known[h]) for chunk, h in new_chunks]
+        for start in range(0, len(rows), self.batch_size):
+            batch = rows[start:start + self.batch_size]
+            ids = self._insert_chunks(cursor, batch, source_id)
+            self._record_chunk_sources(cursor, [(ids[h], source_id) for _c, h, _v in batch])
+            self.conn.commit()
+            loaded += len(batch)
+            if loaded < len(rows):
                 logger.info(f"  Committed batch: {loaded} chunks loaded so far")
-                # Log committed chunks now that the FK exists (pending_log only
-                # fills when structured_loader is set)
-                if structured_loader is not None:
-                    for entry in pending_log:
-                        structured_loader.log_chunk(run_id=run_id, chunk_id=entry[0],
-                                                    page_number=entry[1], section_title=entry[2],
-                                                    classification=entry[3])
-                pending_log.clear()
-
-        self.conn.commit()
-        # Log any remaining chunks from the final (possibly partial) batch
-        if pending_log and structured_loader is not None:
-            for entry in pending_log:
-                structured_loader.log_chunk(run_id=run_id, chunk_id=entry[0],
-                                            page_number=entry[1], section_title=entry[2],
-                                            classification=entry[3])
+            if run_id is not None and structured_loader is not None:
+                structured_loader.log_chunks(run_id, [
+                    (
+                        ids[h],
+                        chunk.metadata.get("page_number"),
+                        (chunk.metadata.get("section_title") or "")[:CHUNK_TITLE_MAX_CHARS] or None,
+                        chunk.metadata.get("chunk_type"),
+                    )
+                    for chunk, h, _v in batch
+                ])
         cursor.close()
         self.last_skipped_count = skipped
         logger.info(f"  Loaded {loaded} chunks into knowledge_chunks")
@@ -261,30 +292,57 @@ class VectorLoader:
         retries live in the provider). Vectors arrive fitted to embedding_dim."""
         return self.embedder.embed_documents(texts)
 
-    _QUERY_CACHE_MAX = 512  # distinct query strings kept per loader instance
+    _QUERY_CACHE_MAX = 512  # distinct query strings kept per process
+    _query_cache = _QUERY_CACHE
 
     def _embed(self, text: str) -> list[float]:
-        """Embed a single text for query-time search, with an in-process LRU.
+        """Embed a single text for query-time search, with a process-wide LRU.
 
         Production queries are fixed templates (`build_session_query`,
         `build_fault_query`, `build_limiter_query`), so the same strings recur
         across sessions, programs and eval runs in the long-lived worker; caching
         by (provider, model, dim, text) removes those repeat API calls and makes
         repeated evals deterministic (RAG-L2). Keyed on the model so a settings
-        change can never serve a vector from another embedding space.
+        change can never serve a vector from another embedding space. The lock
+        isn't held during the API call: two threads missing on one query at once
+        both embed it. Callers must not modify the returned list.
         """
-        cache = getattr(self, "_query_cache", None)
-        if cache is None:
-            cache = self._query_cache = OrderedDict()
         key = (self.embedder.provider, self.embedder.model_name, self.embedder.dim, text)
-        if key in cache:
-            cache.move_to_end(key)
-            return cache[key]
+        with _QUERY_CACHE_LOCK:
+            cached = _QUERY_CACHE.get(key)
+            if cached is not None:
+                _QUERY_CACHE.move_to_end(key)
+                return cached
         vector = self.embedder.embed_query(text)
-        cache[key] = vector
-        if len(cache) > self._QUERY_CACHE_MAX:
-            cache.popitem(last=False)
+        self._cache_query_vector(key, vector)
         return vector
+
+    def _cache_query_vector(self, key: tuple[str, str, int, str], vector: list[float]) -> None:
+        with _QUERY_CACHE_LOCK:
+            _QUERY_CACHE[key] = vector
+            _QUERY_CACHE.move_to_end(key)
+            while len(_QUERY_CACHE) > self._QUERY_CACHE_MAX:
+                _QUERY_CACHE.popitem(last=False)
+
+    def warm_query_cache(self, texts: list[str]) -> int:
+        """Embed the texts `_embed` has no vector for in one `embed_documents`
+        call and cache them (PERF-4); returns how many were embedded. A provider
+        with its own query encoding (`embed_query` overridden: the local
+        models' query instruction) is left alone — a document vector is not its
+        query vector."""
+        from loaders.embedders import Embedder
+
+        if type(self.embedder).embed_query is not Embedder.embed_query:
+            return 0
+        keys = {t: (self.embedder.provider, self.embedder.model_name, self.embedder.dim, t) for t in texts}
+        with _QUERY_CACHE_LOCK:
+            missing = [t for t, key in keys.items() if key not in _QUERY_CACHE]
+        missing = missing[:self._QUERY_CACHE_MAX]        # more would evict each other
+        if not missing:
+            return 0
+        for text, vector in zip(missing, self.embedder.embed_documents(missing), strict=True):
+            self._cache_query_vector(keys[text], vector)
+        return len(missing)
 
     def _apply_hnsw_query_settings(self, cursor) -> None:
         """Set the HNSW scan knobs for the current transaction (RAG-H5).
@@ -298,11 +356,28 @@ class VectorLoader:
 
         ``set_config(..., is_local=true)`` is transaction-scoped, so this runs on
         every search (each search's transaction is rolled back at its end).
-        Wrapped in a SAVEPOINT: on pgvector < 0.8 the GUC doesn't exist and the
-        error would otherwise abort the transaction the SELECT runs in. Only that
-        error marks the settings unsupported; any other one propagates.
+        The first call is wrapped in a SAVEPOINT: on pgvector < 0.8 the GUC doesn't
+        exist and the error would otherwise abort the transaction the SELECT runs
+        in. Only that error marks the settings unsupported; any other one
+        propagates. Once they are known to work, both go in one statement with no
+        savepoint (PERF-6).
         """
         if self._hnsw_settings_supported is False:
+            return
+        if self._hnsw_settings_supported:
+            try:
+                cursor.execute(
+                    "SELECT set_config('hnsw.iterative_scan', %s, true), set_config('hnsw.ef_search', %s, true)",
+                    (HNSW_ITERATIVE_SCAN, str(HNSW_EF_SEARCH)),
+                )
+            except psycopg2.Error as e:
+                if not self._is_missing_guc_error(e):
+                    raise
+                # A backend that hasn't loaded pgvector yet accepts any `hnsw.*`
+                # name as a placeholder, so an old pgvector can pass the first
+                # probe and fail here. The search's transaction holds nothing yet.
+                self._mark_hnsw_settings_unsupported(e)
+                self.conn.rollback()
             return
         try:
             cursor.execute("SAVEPOINT hnsw_cfg")
@@ -316,15 +391,18 @@ class VectorLoader:
                 # says nothing about pgvector: leave the flag alone and let the
                 # search fail; similarity_search rolls back (BUG-2).
                 raise
-            self._hnsw_settings_supported = False
-            logger.warning(
-                f"hnsw.iterative_scan/ef_search unavailable ({type(e).__name__}: {e}) — "
-                "filtered ANN queries may return fewer than top_k rows; upgrade pgvector to >= 0.8"
-            )
+            self._mark_hnsw_settings_unsupported(e)
             try:
                 cursor.execute("ROLLBACK TO SAVEPOINT hnsw_cfg")
             except psycopg2.Error as rb_err:
                 logger.debug(f"ROLLBACK TO SAVEPOINT hnsw_cfg failed (non-fatal): {rb_err}")
+
+    def _mark_hnsw_settings_unsupported(self, exc: psycopg2.Error) -> None:
+        self._hnsw_settings_supported = False
+        logger.warning(
+            f"hnsw.iterative_scan/ef_search unavailable ({type(exc).__name__}: {exc}) — "
+            "filtered ANN queries may return fewer than top_k rows; upgrade pgvector to >= 0.8"
+        )
 
     # 42704 undefined_object ("unrecognized configuration parameter"); 42602
     # invalid_name (a GUC under an extension's reserved prefix that this

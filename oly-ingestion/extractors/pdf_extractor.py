@@ -5,7 +5,8 @@ Extracts text from PDF files.
 Fallback chain:
   1. PyMuPDF (fitz)     — fast, handles most text-layer PDFs
   2. pdfplumber         — better layout handling for complex PDFs
-  3. Claude vision API  — for image-only / scanned PDFs (no local OCR needed)
+  3. vision OCR         — for image-only / scanned PDFs, through the vision model
+                          role (`settings.vision_model`; no local OCR needed)
 
 Most weightlifting programming books are text-based, so PyMuPDF handles the
 majority of cases. The vision fallback is used for scanned Soviet-era books
@@ -20,56 +21,51 @@ from pathlib import Path
 
 from shared.constants import (
     OCR_CONCURRENCY,
+    OCR_FIRST_VIEW_DPI,
     OCR_GARBLED_RATIO_MAX,
+    OCR_MAX_TOKENS,
     OCR_MIN_PAGE_CHARS,
+    OCR_PAGES_PER_REQUEST,
     OCR_POSTCORRECT_MAX_TOKENS,
     OCR_REQUEST_ATTEMPTS,
     OCR_REQUEST_TIMEOUT_S,
     OCR_SECOND_VIEW_DPI,
     OCR_VIEW_ROTATIONS_DEG,
+    PDF_TEXT_LAYER_MIN_CHARS,
 )
 from shared.llm import (
     BatchRequestFailed,
     LLMRefusal,
     create_message_growing,
+    create_message_with_retries,
     is_refusal,
     message_text,
-    record_spend,
-    request_extras,
     run_message_batch,
     thinking_kwargs,
 )
 
 logger = logging.getLogger(__name__)
 
-# Pages with fewer than this many chars are treated as image-only
-_TEXT_THRESHOLD = 100
-
-# How many pages to send in one Claude call (balance latency vs cost)
-_VISION_BATCH_SIZE = 5
-
-# Output token budget per vision batch. 5 dense book pages routinely exceed the
-# old 4096, truncating (and losing) the tail pages of the batch.
-_VISION_MAX_TOKENS = 8192
-
 # OCR-FLIP: gate views at or above this id render the page rotated 180° (plus
 # the usual slight rotation of view id − _FLIPPED_VIEW), for a page that came
 # back reading upside down. Distinct ids keep them apart in the OCR cache.
 _FLIPPED_VIEW = 10
 
+
 class PDFExtractor:
     """Extract text from PDFs with a three-stage fallback chain."""
 
-    def __init__(self, anthropic_client=None, *, vision_model: str,
+    def __init__(self, client=None, *, vision_model: str, anthropic_client=None,
                  batch: bool = False, ocr_cache: bool = True, force_vision: bool = False,
                  ocr_postcorrect: bool = False, postcorrect_model: str | None = None,
                  split_spreads: bool = True, blank_pages: frozenset[int] = frozenset(),
                  flip_pages: frozenset[int] = frozenset()):
         """
         Args:
-            anthropic_client: Optional Anthropic client instance. When provided,
-                              used as a last-resort OCR fallback for image-only PDFs.
-            vision_model:     Model id for vision OCR — required, pass
+            client:           Optional LLM client (`shared.llm.create_llm_client`). When
+                              provided, used as a last-resort OCR fallback for
+                              image-only PDFs. `anthropic_client=` is its old name.
+            vision_model:    Model id for vision OCR — required, pass
                               `settings.vision_model` (no hard-coded default: a
                               Claude id is wrong under the OpenRouter provider,
                               and it also keys the OCR cache).
@@ -104,7 +100,7 @@ class PDFExtractor:
                               turned. Vorobyev's scanner marked each such page
                               /Rotate 270 — the model read some of them reversed.
         """
-        self._client = anthropic_client
+        self._client = client if client is not None else anthropic_client
         self._vision_model = vision_model
         self._batch = batch
         self._ocr_cache = ocr_cache
@@ -118,6 +114,12 @@ class PDFExtractor:
         self.heartbeat = None            # optional callable(pages_done, pages_total) — set by the pipeline per run
         self.last_ocr_report: dict | None = None   # OCR-QA report of the last _extract_with_vision
         self.refused_pages: set[int] = set()        # 1-based pages a model declined to transcribe
+        self._failed_pages: set[int] = set()        # 1-based pages of batch groups that came back without a reply
+
+    @property
+    def client(self):
+        """The LLM client vision OCR goes through, or None."""
+        return self._client
 
     def extract(self, path: Path, max_pages: int = 0) -> list[str]:
         """Extract text from a PDF, returning a list of page texts.
@@ -147,7 +149,7 @@ class PDFExtractor:
             pages = pages[:max_pages]
 
         total_chars = sum(len(p) for p in pages)
-        if total_chars < _TEXT_THRESHOLD:
+        if total_chars < PDF_TEXT_LAYER_MIN_CHARS:
             logger.warning(
                 f"PyMuPDF extracted only {total_chars} chars from {len(pages)} pages — "
                 "trying pdfplumber..."
@@ -161,18 +163,18 @@ class PDFExtractor:
                 pages = pages[:max_pages]
 
         total_chars = sum(len(p) for p in pages)
-        if total_chars < _TEXT_THRESHOLD:
+        if total_chars < PDF_TEXT_LAYER_MIN_CHARS:
             if self._client:
                 logger.warning(
                     f"pdfplumber also extracted only {total_chars} chars — "
-                    "falling back to Claude vision OCR..."
+                    f"falling back to vision OCR ({self._vision_model})..."
                 )
                 pages = self._extract_with_vision(path, max_pages=max_pages)
             else:
                 logger.warning(
                     f"pdfplumber also extracted only {total_chars} chars. "
                     "This appears to be a scanned PDF. "
-                    "Pass an Anthropic client to PDFExtractor to enable vision OCR."
+                    "Pass an LLM client to PDFExtractor (pipeline --vision) to enable vision OCR."
                 )
 
         total_chars = sum(len(p) for p in pages)
@@ -233,18 +235,22 @@ class PDFExtractor:
                     pages.append(dehyphenate(text.strip()))
         return pages
 
-    # ── Stage 3: Claude vision OCR ────────────────────────────
+    # ── Stage 3: vision OCR ───────────────────────────────────
+
+    def detect_spreads(self, doc, n_pages: int) -> dict[int, float]:
+        """Find the two-page spreads among the first `n_pages` pages of `doc` and
+        render those pages as a left and a right half from here on. Returns
+        {page index: gutter fraction}."""
+        from extractors.spreads import spread_gutters
+        self._gutters = spread_gutters(doc, n_pages)
+        return self._gutters
 
     def _extract_with_vision(self, path: Path, max_pages: int = 0) -> list[str]:
-        """OCR via Claude vision — renders each page as a PNG and sends to the API.
-
-        Pages are processed in batches of _VISION_BATCH_SIZE to balance
-        latency and cost. A short delay between batches avoids rate limits.
+        """OCR through the vision model: renders each page as a PNG and sends
+        groups of OCR_PAGES_PER_REQUEST pages, OCR_CONCURRENCY at a time.
 
         Args:
             max_pages: If > 0, only OCR the first N pages.
-
-        Cost: ~$0.002–0.004 per page at current Claude pricing.
         """
         import fitz
 
@@ -254,15 +260,14 @@ class PDFExtractor:
             n_pages = min(n_pages, max_pages)
         self._gutters = {}
         if self._split_spreads:
-            from extractors.spreads import spread_gutters
-            self._gutters = spread_gutters(doc, n_pages)
-            if self._gutters:
+            if self.detect_spreads(doc, n_pages):
                 logger.info(f"Vision OCR: {len(self._gutters)} of {n_pages} pages are two-page spreads — "
                             f"each is sent as a left and a right half")
 
         # ING-M5: pages already transcribed for this exact file + model come
         # from the cache; only page groups with a missing page go to the model.
         self.refused_pages = set()
+        self._failed_pages = set()
         cache = None
         if self._ocr_cache:
             from extractors.ocr_cache import OcrCache
@@ -288,13 +293,13 @@ class PDFExtractor:
             return kept
 
         groups = [
-            (start, min(start + _VISION_BATCH_SIZE, n_pages))
-            for start in range(0, n_pages, _VISION_BATCH_SIZE)
-            if any(i not in pages for i in range(start, min(start + _VISION_BATCH_SIZE, n_pages)))
+            (start, min(start + OCR_PAGES_PER_REQUEST, n_pages))
+            for start in range(0, n_pages, OCR_PAGES_PER_REQUEST)
+            if any(i not in pages for i in range(start, min(start + OCR_PAGES_PER_REQUEST, n_pages)))
         ]
         logger.info(
             f"Vision OCR: {n_pages} pages, {len(pages)} from cache, "
-            f"{len(groups)} group(s) of {_VISION_BATCH_SIZE} to transcribe"
+            f"{len(groups)} group(s) of {OCR_PAGES_PER_REQUEST} to transcribe"
         )
 
         fresh: list[tuple[int, str]] = []
@@ -314,15 +319,19 @@ class PDFExtractor:
             from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
             from processors.progress import Progress
-            progress = Progress(n_pages, logger, label="OCR page", every=_VISION_BATCH_SIZE)
+            progress = Progress(n_pages, logger, label="OCR page", every=OCR_PAGES_PER_REQUEST)
             done_pages = len(pages)
             pending_groups = list(groups)
             in_flight = {}
+            # A failed group ends the document, but only after the groups already
+            # in flight are in and cached: they are paid for (BUG-62). No new
+            # group is sent once one has failed.
+            error: BaseException | None = None
             with ThreadPoolExecutor(max_workers=OCR_CONCURRENCY) as pool:
                 def submit_next():
                     start, end = pending_groups.pop(0)
                     images = self._render_group(doc, start, end)
-                    in_flight[pool.submit(self._ocr_batch, None, start, end, 150, 0, images)] = (start, end)
+                    in_flight[pool.submit(self._ocr_batch, None, start, end, OCR_FIRST_VIEW_DPI, 0, images)] = (start, end)
 
                 while pending_groups and len(in_flight) < OCR_CONCURRENCY:
                     submit_next()
@@ -330,7 +339,16 @@ class PDFExtractor:
                     finished, _ = wait(list(in_flight), return_when=FIRST_COMPLETED)
                     for fut in finished:
                         start, end = in_flight.pop(fut)
-                        batch_texts = keep_cached(start, fut.result())   # a failed group raises after its own retries
+                        try:
+                            texts = fut.result()         # raises after the group's own retries
+                        except BaseException as e:       # an LLMRunStop (402, declined flex) too
+                            logger.error(f"Vision OCR: pages {start + 1}–{end} failed ({type(e).__name__}: {e}) — "
+                                         f"stopping once the {len(in_flight)} group(s) in flight are in")
+                            # a run stop outranks an ordinary error: it must reach the caller as one
+                            if error is None or (isinstance(error, Exception) and not isinstance(e, Exception)):
+                                error = e
+                            continue
+                        batch_texts = keep_cached(start, texts)
                         fresh.extend(zip(range(start, end), batch_texts, strict=True))
                         done_pages += end - start
                         progress.tick(done_pages, f"({sum(len(t) for t in batch_texts):,} chars in pages {start + 1}–{end})")
@@ -343,12 +361,16 @@ class PDFExtractor:
                                 self.heartbeat(done_pages, n_pages)
                             except Exception as e:       # noqa: BLE001
                                 logger.debug(f"heartbeat failed: {e}")
-                        if pending_groups:
+                        if pending_groups and error is None:
                             submit_next()
+            if error is not None:
+                raise error
         for i, text in fresh:
             pages[i] = text
             if cache is not None:
                 self._cache_put(cache, i, text)
+        if cache is not None and fresh:         # a paid batch is on disk before the gate can fail
+            cache.save()
 
         # OCR quality gate (OCR-QA). No reference exists for a scan, so every
         # page is scored on signals that need none (processors/ocr_quality.py:
@@ -455,8 +477,9 @@ class PDFExtractor:
         return text
 
     def _cache_put(self, cache, index: int, text: str) -> None:
-        """Cache a page — except a declined one still blank, so the next run asks again."""
-        if text.strip() or index + 1 not in self.refused_pages:
+        """Cache a page — except a blank one the model declined or whose batch
+        request failed (BUG-69), so the next run asks again."""
+        if text.strip() or index + 1 not in self.refused_pages | self._failed_pages:
             cache.put(index, text, turned=True if index in self._flip else None)
 
     def _oriented(self, index: int, view: int) -> int:
@@ -469,10 +492,11 @@ class PDFExtractor:
 
         A group whose request failed yields empty pages and a warning — the
         same outcome as an unparseable synchronous reply — rather than
-        aborting the document.
+        aborting the document. Those pages go into `_failed_pages`, which
+        `_cache_put` never stores as blank.
         """
         requests = {
-            f"pages-{start + 1}-{end}": self._ocr_request(doc, start, end)
+            f"pages-{start + 1}-{end}": self.ocr_request(doc, start, end)
             for start, end in groups
         }
         # A group that stops on max_tokens is re-sent with a doubled budget
@@ -484,27 +508,30 @@ class PDFExtractor:
             response = responses.get(f"pages-{start + 1}-{end}")
             if isinstance(response, BatchRequestFailed) or response is None:
                 logger.warning(f"Vision OCR: pages {start + 1}–{end} failed in batch: {response}")
+                self._failed_pages.update(range(start + 1, end + 1))
                 pages.extend([""] * (end - start))
                 continue
-            texts = self._ocr_response_pages(response, start, end)
+            texts = self.ocr_response_pages(response, start, end)
             pages.extend(texts)
             logger.info(
                 f"  Vision OCR: pages {start + 1}–{end} done ({sum(len(t) for t in texts):,} chars)"
             )
         return pages
 
-    def _ocr_batch(self, doc, start: int, end: int, dpi: int = 150, view: int = 0,
+    def _ocr_batch(self, doc, start: int, end: int, dpi: int = OCR_FIRST_VIEW_DPI, view: int = 0,
                    images: list[bytes | tuple[bytes, bytes]] | None = None) -> list[str]:
-        """Send a batch of pages to Claude vision and return extracted text per page."""
+        """Send one page group to the vision model and return the text per page."""
         response = create_message_growing(
             self._client, spend_role="ocr", label=f"Vision OCR pages {start + 1}–{end}",
             max_attempts=OCR_REQUEST_ATTEMPTS, timeout=OCR_REQUEST_TIMEOUT_S,
-            **self._ocr_request(doc, start, end, dpi=dpi, view=view, images=images),
+            **self.ocr_request(doc, start, end, dpi=dpi, view=view, images=images),
         )
-        return self._ocr_response_pages(response, start, end)
+        return self.ocr_response_pages(response, start, end)
 
-    def _ocr_response_pages(self, response, start: int, end: int) -> list[str]:
-        """Per-page texts from one OCR reply (shared by the sync and batch paths)."""
+    def ocr_response_pages(self, response, start: int, end: int) -> list[str]:
+        """Per-page texts from one reply to `ocr_request` — the one parser of the
+        sync and batch paths and of `ocr_model_compare` (REFAC-29). Pages the
+        model declined come back blank and go into `refused_pages`."""
         # Both paths already re-sent with a doubled budget up to the ceiling;
         # a reply still stopping on max_tokens has lost its tail pages —
         # surface it loudly rather than embedding partial/blank pages (I-H2).
@@ -512,7 +539,7 @@ class PDFExtractor:
             logger.warning(
                 f"Vision OCR: response still hit max_tokens at the ceiling for "
                 f"pages {start + 1}–{end}; text is truncated — use a smaller "
-                f"_VISION_BATCH_SIZE (currently {_VISION_BATCH_SIZE})."
+                f"OCR_PAGES_PER_REQUEST (currently {OCR_PAGES_PER_REQUEST})."
             )
 
         # A declined group (stop_reason 'refusal', or a decline written as the
@@ -536,7 +563,7 @@ class PDFExtractor:
         return [dehyphenate(t) for t in self._split_page_responses(raw, list(range(start, end)))]
 
     @staticmethod
-    def _render_png(doc, index: int, dpi: int = 150, view: int = 0) -> bytes:
+    def _render_png(doc, index: int, dpi: int = OCR_FIRST_VIEW_DPI, view: int = 0) -> bytes:
         """Render one page. `view` > 0 applies a small geometric transform (a
         different zoom and a slight rotation) so a re-transcription is an
         independent probe of the same page, not a re-run of the same pixels
@@ -572,9 +599,10 @@ class PDFExtractor:
         if self._client is None:   # only reached on the vision path, which needs a client
             return None
         try:
-            response = self._client.messages.create(
+            response = create_message_with_retries(
+                self._client, spend_role="ocr_postcorrect", max_attempts=1,      # optional step — one try
                 model=model, max_tokens=OCR_POSTCORRECT_MAX_TOKENS,
-                **thinking_kwargs(model, "disabled"), **request_extras(self._client, model),
+                **thinking_kwargs(model, "disabled"),
                 messages=[{"role": "user", "content": (
                     "The text below is OCR output from a scanned book page and contains recognition errors. "
                     "Correct ONLY obvious OCR errors (broken words, wrong characters, spaced digits). "
@@ -582,9 +610,8 @@ class PDFExtractor:
                     "Return only the corrected text.\n\n" + text
                 )}],
             )
-            record_spend("ocr_postcorrect", model, response)
             fixed = message_text(response).strip()
-        except Exception as e:                       # noqa: BLE001 — never fail a page on post-correction
+        except Exception as e:                       # noqa: BLE001 — never fail a page on post-correction (a run stop still propagates)
             logger.warning(f"Vision OCR: post-correction of page {index + 1} failed: {e}")
             return None
         before, after = garbled_ratio(text), garbled_ratio(fixed)
@@ -595,7 +622,7 @@ class PDFExtractor:
         logger.info(f"  Vision OCR: page {index + 1} post-correction rejected (garbled {before:.0%} → {after:.0%}, length ×{ratio:.2f})")
         return None
 
-    def _render_group(self, doc, start: int, end: int, dpi: int = 150,
+    def _render_group(self, doc, start: int, end: int, dpi: int = OCR_FIRST_VIEW_DPI,
                       view: int = 0) -> list[bytes | tuple[bytes, bytes]]:
         """PNGs for one page group — always on the main thread (PyMuPDF documents
         are not thread-safe); the request itself can then go to a worker. A
@@ -617,9 +644,10 @@ class PDFExtractor:
             halves.reverse()
         return halves[0], halves[1]
 
-    def _ocr_request(self, doc, start: int, end: int, dpi: int = 150, view: int = 0,
-                     images: list[bytes | tuple[bytes, bytes]] | None = None) -> dict:
-        """messages.create kwargs for one group of rendered pages."""
+    def ocr_request(self, doc, start: int, end: int, dpi: int = OCR_FIRST_VIEW_DPI, view: int = 0,
+                    images: list[bytes | tuple[bytes, bytes]] | None = None) -> dict:
+        """messages.create kwargs for pages `start`..`end` (0-based, end exclusive),
+        rendered here unless `images` is given; `ocr_response_pages` reads the reply."""
         # Build the message content: alternating page-number labels and images
         content = []
         page_indices = list(range(start, end))
@@ -632,7 +660,6 @@ class PDFExtractor:
 
         has_spread = False
         for i, png in zip(page_indices, images, strict=True):
-            # Render at 150 DPI — good balance of legibility vs token cost
             if isinstance(png, tuple):        # a two-page spread, split at the gutter (OCR-ROLE 2b)
                 has_spread = True
                 content.append({"type": "text", "text": f"Page {i + 1} (two-page spread), left half:"})
@@ -657,14 +684,18 @@ class PDFExtractor:
 
         return dict(
             model=self._vision_model,
-            max_tokens=_VISION_MAX_TOKENS,
+            max_tokens=OCR_MAX_TOKENS,
             messages=[{"role": "user", "content": content}],
             **thinking_kwargs(self._vision_model, "disabled"),   # transcription — no thinking
         )
 
+    # Old private names (REFAC-29); only tests still use them
+    _ocr_request = ocr_request
+    _ocr_response_pages = ocr_response_pages
+
     @staticmethod
     def _split_page_responses(raw: str, page_indices: list[int]) -> list[str]:
-        """Split Claude's batched response into per-page strings.
+        """Split the model's reply for a page group into per-page strings.
 
         Expects sections delimited by '=== Page N ===' headers.
         Falls back to returning the whole response as one page if parsing fails.

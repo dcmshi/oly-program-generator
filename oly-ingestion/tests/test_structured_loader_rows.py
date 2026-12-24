@@ -200,13 +200,15 @@ def test_load_prilepin_rows_isolates_failures():
 
 def test_load_json_routes_by_target_table(tmp_path):
     ld = loader_with(Cursor())
-    with patch.object(ld, "load_exercise") as ex, patch.object(ld, "load_percentage_schemes") as ps, \
-         patch.object(ld, "load_prilepin_rows") as pr:
-        for target, n in (("exercises", 2), ("percentage_schemes", 1), ("prilepin_chart", 1), ("nope", 1)):
+    # what the loaders stored, not how many records the file holds (REFAC-10)
+    with patch.object(ld, "load_exercise", side_effect=[11, None, 12]) as ex, \
+         patch.object(ld, "load_percentage_schemes", return_value=1) as ps, \
+         patch.object(ld, "load_prilepin_rows", return_value=0) as pr:
+        for target, n in (("exercises", 2), ("percentage_schemes", 1), ("prilepin_chart", 0), ("nope", 0)):
             f = tmp_path / f"{target}.json"
-            f.write_text(json.dumps({"target_table": target, "records": [{"name": "é"}] * n}), encoding="utf-8")
-            assert ld.load_json(f, 4) == (0 if target == "nope" else n)
-    assert ex.call_count == 2 and ex.call_args.args[0]["source_id"] == 4
+            f.write_text(json.dumps({"target_table": target, "records": [{"name": "é"}] * 3}), encoding="utf-8")
+            assert ld.load_json(f, 4) == n, target
+    assert ex.call_count == 3 and ex.call_args.args[0]["source_id"] == 4
     ps.assert_called_once()
     pr.assert_called_once()
 
@@ -231,7 +233,8 @@ def test_run_lifecycle_sql():
     assert complete[0] == 7 and complete[3] == 2 and complete[-1] == 50
     assert json.loads(json.dumps(complete[-2].adapted))["ocr_verdicts"] == {"3": "ok"}    # int keys → str
     assert cur.sql("SET status = 'failed'")[0][1][0] == "boom"
-    assert cur.sql("SET pages_processed")[0][1] == (11, 11, 50)
+    progress = cur.sql("SET pages_processed")[0][1]
+    assert (*progress[:2], progress[-1]) == (11, 11, 50) and progress[2].adapted == {}
     assert "heartbeat_at" in cur.sql("SET pages_processed")[0][0]                    # BUG-4
     assert cur.sql("INSERT INTO ingestion_chunk_log")[0][1] == (50, 9, 1, "Chapter 1", "prose")
     ld.conn.close.assert_called_once()
@@ -242,3 +245,76 @@ def test_complete_run_falls_back_to_valid_prose_count_and_json_safe():
     loader_with(cur).complete_run(1, {"prose_chunks_valid": 4})
     assert cur.sql("SET status = 'completed'")[0][1][0] == 4
     assert _json_safe({1: [(2, {3: "x"})]}) == {"1": [[2, {"3": "x"}]]}
+
+
+def test_latest_unfinished_run_is_scoped_to_the_source_and_newer_than_any_completed_run():
+    """BUG-55: the lookup was keyed on file_hash alone — a run of the same file
+    under another title (another source) was resumed, and a failed run older
+    than a completed run of the file came back when the settings did."""
+    cur = Cursor(fetches=[(60, "failed", 12, {"m": 1}, True), None])
+    ld = loader_with(cur)
+    assert ld.latest_unfinished_run("abc", 30, source_id=810)["id"] == 60
+    sql, params = cur.calls[-1]
+    assert "AND r.source_id = %s" in sql and params == (30, "abc", 810)
+    assert "NOT EXISTS" in sql and "done.status = 'completed' AND done.id > r.id" in sql
+    assert "done.source_id = r.source_id" in sql
+    # without a source the old file-wide lookup stays (and still skips superseded runs)
+    assert ld.latest_unfinished_run("abc", 30) is None
+    sql, params = cur.calls[-1]
+    assert "AND r.source_id = %s" not in sql and params == (30, "abc") and "NOT EXISTS" in sql
+
+
+def test_checkpoint_counters_are_stored_and_read_back():
+    """BUG-53: a checkpoint carries the counters of the sections before it, and
+    a resume reads them (falling back to the failed run's stored stats)."""
+    cur = Cursor(fetches=[({"chunks_loaded": 40, "principles": 7},), (None,), None])
+    ld = loader_with(cur)
+    ld.update_run_progress(50, pages_processed=11, last_processed_page=11, counters={"chunks_loaded": 40})
+    sql, params = cur.calls[-1]
+    assert "|| %s::jsonb" in sql and params[:2] == (11, 11) and params[-1] == 50
+    assert params[2].adapted == {"counters": {"chunks_loaded": 40}}
+    ld.update_run_progress(50, pages_processed=0, last_processed_page=11)      # a heartbeat keeps the stored ones
+    assert cur.calls[-1][1][2].adapted == {}
+    assert ld.run_counters(50) == {"chunks_loaded": 40, "principles": 7}
+    assert "COALESCE(checkpoint_data->'counters', error_details->'result')" in cur.calls[-1][0]
+    assert ld.run_counters(50) == {} and ld.run_counters(50) == {}             # NULL, and no such run
+
+
+def test_log_chunks_is_one_statement_and_one_commit():
+    cur = Cursor()
+    ld = loader_with(cur)
+    ld.log_chunks(50, [(9, 1, "Chapter 1", "prose"), (10, None, None, "concept")])
+    (sql, params), = cur.sql("INSERT INTO ingestion_chunk_log")
+    assert sql.endswith("VALUES (%s, %s, %s, %s, %s), (%s, %s, %s, %s, %s)")
+    assert params == (50, 9, 1, "Chapter 1", "prose", 50, 10, None, None, "concept")
+    ld.conn.commit.assert_called_once()
+    ld.log_chunks(50, [])
+    assert len(cur.calls) == 1
+
+
+def test_a_failed_statement_still_closes_its_cursor():
+    """REFAC-23: a raise used to leak the cursor."""
+    calls = [
+        lambda ld: ld.create_run(3, "f.pdf", "abc"),
+        lambda ld: ld.update_run_status(1, "started"),
+        lambda ld: ld.update_run_progress(1, 2, 2),
+        lambda ld: ld.complete_run(1, {}),
+        lambda ld: ld.fail_run(1, "boom"),
+        lambda ld: ld.run_counters(1),
+        lambda ld: ld.latest_unfinished_run("abc", 30),
+        lambda ld: ld.log_chunk(1, 2, None, None, None),
+        lambda ld: ld.upsert_source("T", "A", "book"),
+    ]
+    for run in calls:
+        cur = MagicMock()
+        cur.execute.side_effect = RuntimeError("connection lost")
+        try:
+            run(loader_with(cur))
+            raise AssertionError("expected the error to propagate")
+        except RuntimeError:
+            pass
+        cur.close.assert_called_once()
+
+
+def test_upsert_source_docstring_is_a_docstring():
+    assert (StructuredLoader.upsert_source.__doc__ or "").startswith("Insert or retrieve a source record")

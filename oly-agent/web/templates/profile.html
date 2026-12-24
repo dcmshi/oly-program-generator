@@ -4,54 +4,43 @@
 {% block content %}
 <div class="max-w-2xl mx-auto space-y-6">
 
-  <h1 class="text-xl font-semibold text-ink">Profile &amp; Settings</h1>
+  <h1 class="text-2xl font-bold">Profile &amp; Settings</h1>
 
-  {% if success == "profile" %}
-  <div class="bg-green-50 border border-green-200 rounded-xl px-4 py-3 text-sm text-green-800">
-    Profile updated successfully.
-  </div>
-  {% elif success == "password" %}
-  <div class="bg-green-50 border border-green-200 rounded-xl px-4 py-3 text-sm text-green-800">
-    Password changed successfully.
-  </div>
-  {% elif success == "username" %}
-  <div class="bg-green-50 border border-green-200 rounded-xl px-4 py-3 text-sm text-green-800">
-    Username changed successfully.
-  </div>
-  {% elif success == "goals" %}
-  <div class="bg-green-50 border border-green-200 rounded-xl px-4 py-3 text-sm text-green-800">
-    Goals updated successfully.
-  </div>
+  {% set saved = {'profile': 'Profile updated successfully.', 'password': 'Password changed successfully.',
+                  'username': 'Username changed successfully.', 'goals': 'Goals updated successfully.'} %}
+  {% if success in saved %}
+  <div role="status" class="bg-green-50 border border-green-200 rounded-xl px-4 py-3 text-sm text-green-800">{{ saved[success] }}</div>
   {% endif %}
 
   {% if error and profile_error %}
-  <div class="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm text-red-700">
+  <div role="alert" class="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm text-red-700">
     {{ error }}
   </div>
   {% endif %}
 
   <!-- ── Profile fields ──────────────────────────────────────── -->
   <form method="post" action="/profile/update" class="bg-paper rounded-xl border border-line shadow-sm p-6 space-y-5">
+    {% include "partials/athlete_field.html" %}
     <h2 class="font-semibold text-ink">Profile</h2>
 
-    <div class="grid grid-cols-2 gap-4">
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
 
-      <div class="col-span-2">
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="name">Full name <span class="text-red-500">*</span></label>
+      <div class="sm:col-span-2">
+        <label class="field-label" for="name">Full name <span class="text-red-700">*</span></label>
         <input type="text" name="name" id="name" value="{{ athlete.name or '' }}"
                required maxlength="200"
-               class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+               class="field w-full">
       </div>
 
-      <div class="col-span-2">
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="email">Email <span class="text-ink-faint">(optional)</span></label>
+      <div class="sm:col-span-2">
+        <label class="field-label" for="email">Email <span class="text-ink-faint">(optional)</span></label>
         <input type="email" name="email" id="email" value="{{ athlete.email or '' }}" maxlength="200"
-               class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+               class="field w-full">
       </div>
 
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="level">Level</label>
-        <select name="level" id="level" class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+        <label class="field-label" for="level">Level</label>
+        <select name="level" id="level" class="field w-full">
           {% for v, l in [("beginner","Beginner"),("intermediate","Intermediate"),("advanced","Advanced"),("elite","Elite")] %}
           <option value="{{ v }}" {% if athlete.level == v %}selected{% endif %}>{{ l }}</option>
           {% endfor %}
@@ -59,8 +48,8 @@
       </div>
 
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="biological_sex">Biological sex</label>
-        <select name="biological_sex" id="biological_sex" class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+        <label class="field-label" for="biological_sex">Biological sex</label>
+        <select name="biological_sex" id="biological_sex" class="field w-full">
           <option value="">— not specified —</option>
           <option value="male"   {% if athlete.biological_sex == "male"   %}selected{% endif %}>Male</option>
           <option value="female" {% if athlete.biological_sex == "female" %}selected{% endif %}>Female</option>
@@ -68,64 +57,64 @@
       </div>
 
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="date_of_birth">Date of birth</label>
+        <label class="field-label" for="date_of_birth">Date of birth</label>
         <input type="date" name="date_of_birth" id="date_of_birth"
                value="{{ athlete.date_of_birth.isoformat() if athlete.date_of_birth else '' }}"
-               class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+               class="field w-full">
       </div>
 
       {# Bounds come from web/options.py so this form and setup can't drift. #}
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="bodyweight_kg">Bodyweight (kg)</label>
+        <label class="field-label" for="bodyweight_kg">Bodyweight (kg)</label>
         <input type="number" name="bodyweight_kg" id="bodyweight_kg" value="{{ athlete.bodyweight_kg or '' }}"
                min="{{ bounds.bodyweight_kg.min }}" max="{{ bounds.bodyweight_kg.max }}" step="{{ bounds.bodyweight_kg.step }}"
-               class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+               class="field w-full">
       </div>
 
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="height_cm">Height (cm)</label>
+        <label class="field-label" for="height_cm">Height (cm)</label>
         <input type="number" name="height_cm" id="height_cm" value="{{ athlete.height_cm or '' }}"
                min="{{ bounds.height_cm.min }}" max="{{ bounds.height_cm.max }}" step="{{ bounds.height_cm.step }}"
-               class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+               class="field w-full">
       </div>
 
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="weight_class">Weight class</label>
+        <label class="field-label" for="weight_class">Weight class</label>
         {% with selected = athlete.weight_class,
                 sex = athlete.biological_sex,
-                field_class = "w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy" %}
+                field_class = "field w-full" %}
         {% include "partials/weight_class_select.html" %}
         {% endwith %}
       </div>
 
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="training_age_years">Training age (years)</label>
+        <label class="field-label" for="training_age_years">Training age (years)</label>
         <input type="number" name="training_age_years" id="training_age_years" value="{{ athlete.training_age_years or '' }}"
                min="{{ bounds.training_age_years.min }}" max="{{ bounds.training_age_years.max }}" step="{{ bounds.training_age_years.step }}"
-               class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+               class="field w-full">
       </div>
 
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="sessions_per_week">Sessions / week</label>
+        <label class="field-label" for="sessions_per_week">Sessions / week</label>
         <input type="number" name="sessions_per_week" id="sessions_per_week" value="{{ athlete.sessions_per_week or 4 }}"
                min="{{ bounds.sessions_per_week.min }}" max="{{ bounds.sessions_per_week.max }}" step="{{ bounds.sessions_per_week.step }}"
-               class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+               class="field w-full">
       </div>
 
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="session_duration_minutes">Session duration (min)</label>
+        <label class="field-label" for="session_duration_minutes">Session duration (min)</label>
         <input type="number" name="session_duration_minutes" id="session_duration_minutes" value="{{ athlete.session_duration_minutes or 90 }}"
                min="{{ bounds.session_duration_minutes.min }}" max="{{ bounds.session_duration_minutes.max }}" step="{{ bounds.session_duration_minutes.step }}"
-               class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+               class="field w-full">
       </div>
 
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="timezone">Timezone</label>
+        <label class="field-label" for="timezone">Timezone</label>
         <input type="text" name="timezone" id="timezone" value="{{ athlete.timezone or 'UTC' }}"
                placeholder="e.g. America/New_York" list="timezone-options" autocomplete="off"
-               class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+               class="field w-full">
         <datalist id="timezone-options"></datalist>
-        <p class="text-xs text-ink-faint mt-1">IANA name — used for week &amp; log-date math.</p>
+        <p class="text-xs text-ink-faint mt-1">Used to date your sessions and to tell which training week you are in.</p>
         {# UX-11: offer the browser's zone when the stored one differs (the server validates it) #}
         <p id="timezone-hint" class="hidden text-xs text-amber-700 mt-1">
           This device is on a different timezone.
@@ -159,7 +148,7 @@
     <!-- Equipment -->
     <div>
       <p class="text-xs font-medium text-ink-sec mb-2">Available equipment</p>
-      <div class="grid grid-cols-2 gap-1">
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-1">
         {# canonical list shared with setup — registered as a Jinja global (WEB-M3) #}
         {% for label, val in equipment_options %}
         <label class="flex items-center gap-2 text-sm text-ink-700">
@@ -176,16 +165,16 @@
          where two cut the option text off ("Balanced (snatc"). -->
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="lift_emphasis">Lift emphasis</label>
-        <select name="lift_emphasis" id="lift_emphasis" class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+        <label class="field-label" for="lift_emphasis">Lift emphasis</label>
+        <select name="lift_emphasis" id="lift_emphasis" class="field w-full">
           <option value="balanced"      {% if (athlete.lift_emphasis or 'balanced') == 'balanced'      %}selected{% endif %}>Balanced (snatch = C&amp;J)</option>
           <option value="snatch_biased" {% if athlete.lift_emphasis == 'snatch_biased' %}selected{% endif %}>Snatch-biased</option>
           <option value="cj_biased"     {% if athlete.lift_emphasis == 'cj_biased'     %}selected{% endif %}>C&amp;J-biased</option>
         </select>
       </div>
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="competition_experience">Competition experience</label>
-        <select name="competition_experience" id="competition_experience" class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+        <label class="field-label" for="competition_experience">Competition experience</label>
+        <select name="competition_experience" id="competition_experience" class="field w-full">
           <option value="none"          {% if (athlete.competition_experience or 'none') == 'none'          %}selected{% endif %}>None — never competed</option>
           <option value="local"         {% if athlete.competition_experience == 'local'         %}selected{% endif %}>Local / club meets</option>
           <option value="national"      {% if athlete.competition_experience == 'national'      %}selected{% endif %}>National level</option>
@@ -210,30 +199,30 @@
     {# two columns: four squeezed the option text ("Written into the…", QA-1) #}
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="pref_warmups">Warm-up sets</label>
-        <select name="pref_warmups" id="pref_warmups" class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+        <label class="field-label" for="pref_warmups">Warm-up sets</label>
+        <select name="pref_warmups" id="pref_warmups" class="field w-full">
           <option value="prescribed" {% if (prefs.get('warmups') or 'prescribed') == 'prescribed' %}selected{% endif %}>Written into the program</option>
           <option value="own"        {% if prefs.get('warmups') == 'own' %}selected{% endif %}>I warm up on my own</option>
         </select>
       </div>
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="pref_deload_style">Deload week</label>
-        <select name="pref_deload_style" id="pref_deload_style" class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+        <label class="field-label" for="pref_deload_style">Deload week</label>
+        <select name="pref_deload_style" id="pref_deload_style" class="field w-full">
           <option value="volume"    {% if (prefs.get('deload_style') or 'volume') == 'volume' %}selected{% endif %}>Cut volume (fewer sets)</option>
           <option value="intensity" {% if prefs.get('deload_style') == 'intensity' %}selected{% endif %}>Cut intensity (lighter loads)</option>
           <option value="none"      {% if prefs.get('deload_style') == 'none' %}selected{% endif %}>No deload week</option>
         </select>
       </div>
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="pref_volume_table">Volume table</label>
-        <select name="pref_volume_table" id="pref_volume_table" class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+        <label class="field-label" for="pref_volume_table">Volume table</label>
+        <select name="pref_volume_table" id="pref_volume_table" class="field w-full">
           <option value="prilepin" {% if (prefs.get('volume_table') or 'prilepin') == 'prilepin' %}selected{% endif %}>Prilepin's chart (per session)</option>
           <option value="medvedev" {% if prefs.get('volume_table') == 'medvedev' %}selected{% endif %}>Medvedyev (monthly lifts by level)</option>
         </select>
       </div>
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="pref_deload_every_weeks">Extra deload every</label>
-        <select name="pref_deload_every_weeks" id="pref_deload_every_weeks" class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+        <label class="field-label" for="pref_deload_every_weeks">Extra deload every</label>
+        <select name="pref_deload_every_weeks" id="pref_deload_every_weeks" class="field w-full">
           <option value="" {% if not prefs.get('deload_every_weeks') %}selected{% endif %}>Only at block end</option>
           {% for n in [3, 4, 5, 6] %}
           <option value="{{ n }}" {% if prefs.get('deload_every_weeks') == n %}selected{% endif %}>{{ n }} weeks</option>
@@ -241,8 +230,8 @@
         </select>
       </div>
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="pref_max_test">Max test at peak</label>
-        <select name="pref_max_test" id="pref_max_test" class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+        <label class="field-label" for="pref_max_test">Max test at peak</label>
+        <select name="pref_max_test" id="pref_max_test" class="field w-full">
           <option value="auto"   {% if (prefs.get('max_test') or 'auto') == 'auto' %}selected{% endif %}>Phase decides</option>
           <option value="always" {% if prefs.get('max_test') == 'always' %}selected{% endif %}>Always</option>
           <option value="never"  {% if prefs.get('max_test') == 'never' %}selected{% endif %}>Never</option>
@@ -250,15 +239,15 @@
       </div>
       {# UX-5: display only — loads are stored and planned in kg #}
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="pref_display_unit">Show weights in</label>
-        <select name="pref_display_unit" id="pref_display_unit" class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+        <label class="field-label" for="pref_display_unit">Show weights in</label>
+        <select name="pref_display_unit" id="pref_display_unit" class="field w-full">
           <option value="kg" {% if (prefs.get('display_unit') or 'kg') == 'kg' %}selected{% endif %}>Kilograms</option>
           <option value="lb" {% if prefs.get('display_unit') == 'lb' %}selected{% endif %}>Pounds</option>
         </select>
       </div>
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="pref_bar_kg">Plate loading</label>
-        <select name="pref_bar_kg" id="pref_bar_kg" class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+        <label class="field-label" for="pref_bar_kg">Plate loading</label>
+        <select name="pref_bar_kg" id="pref_bar_kg" class="field w-full">
           <option value="" {% if not prefs.get('bar_kg') %}selected{% endif %}>Don't show</option>
           {% for b in [20, 15, 10] %}
           <option value="{{ b }}" {% if prefs.get('bar_kg') == b %}selected{% endif %}>Show plates for a {{ b }} kg bar</option>
@@ -267,10 +256,35 @@
       </div>
     </div>
 
+    {# UX-25: display only — dates the sessions of the running program #}
+    {% set training_days = prefs.get('training_weekdays') or [] %}
+    <fieldset>
+      <legend class="field-label">Training days <span class="text-ink-faint font-normal">(optional)</span></legend>
+      <div class="flex flex-wrap gap-x-4 gap-y-1">
+        {% for label, n in weekday_options %}
+        <label class="flex items-center gap-2 text-sm text-ink-700">
+          <input type="checkbox" name="pref_training_weekdays" value="{{ n }}"
+                 {% if n in training_days %}checked{% endif %}
+                 class="rounded border-line-dark text-ink">
+          {{ label }}
+        </label>
+        {% endfor %}
+      </div>
+      {% if training_days and training_days | length < (athlete.sessions_per_week or 4) | int %}
+      <p class="text-xs text-amber-700 mt-1">Not used yet: you train {{ athlete.sessions_per_week or 4 }} times a week and chose
+        {{ training_days | length }} day{{ 's' if training_days | length != 1 }}. Choose at least as many days as sessions.</p>
+      {% else %}
+      <p class="text-xs text-ink-faint mt-1">Choose at least as many days as sessions, and your program shows the date of each one.</p>
+      {% endif %}
+    </fieldset>
+
+    {% import "partials/terms.html" as terms %}
+    {{ terms.help(['deload', 'volume_table', 'intensity', 'phase']) }}
+
     <!-- Strength limiters -->
     <div>
       <p class="text-xs font-medium text-ink-sec mb-2">Strength limiters <span class="text-ink-faint">(what's holding performance back?)</span></p>
-      <div class="grid grid-cols-2 gap-1">
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-1">
         {# canonical list shared with setup — registered as a Jinja global (WEB-M3) #}
         {% for label, val in limiter_options %}
         <label class="flex items-center gap-2 text-sm text-ink-700">
@@ -286,7 +300,7 @@
     <!-- Technical faults -->
     <div>
       <p class="text-xs font-medium text-ink-sec mb-2">Technical faults (for coaching cues)</p>
-      <div class="grid grid-cols-2 gap-1">
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-1">
         {# canonical list shared with setup — registered as a Jinja global (WEB-M3) #}
         {% for label, val in fault_options %}
         <label class="flex items-center gap-2 text-sm text-ink-700">
@@ -300,31 +314,32 @@
     </div>
 
     <div>
-      <label class="block text-xs font-medium text-ink-sec mb-1" for="injuries">Injuries / limitations</label>
+      <label class="field-label" for="injuries">Injuries / limitations</label>
       <textarea name="injuries" id="injuries" rows="2" maxlength="1000"
-                class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">{{ (athlete.injuries or []) | join(', ') }}</textarea>
+                class="field w-full">{{ (athlete.injuries or []) | join(', ') }}</textarea>
     </div>
 
     <div>
-      <label class="block text-xs font-medium text-ink-sec mb-1" for="notes">Notes</label>
+      <label class="field-label" for="notes">Notes</label>
       <textarea name="notes" id="notes" rows="2" maxlength="2000"
-                class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">{{ athlete.notes or '' }}</textarea>
+                class="field w-full">{{ athlete.notes or '' }}</textarea>
     </div>
 
     <div class="flex justify-end pt-2">
       <button type="submit"
-              class="px-5 py-2 bg-navy text-white text-sm font-medium rounded-lg hover:bg-navy-700 transition-colors">
+              class="btn-primary">
         Save profile
       </button>
     </div>
   </form>
 
   <!-- ── Goals ───────────────────────────────────────────────── -->
-  <form method="post" action="/profile/goals" class="bg-paper rounded-xl border border-line shadow-sm p-6 space-y-5">
+  <form id="goals" method="post" action="/profile/goals" class="scroll-mt-4 bg-paper rounded-xl border border-line shadow-sm p-6 space-y-5">
+    {% include "partials/athlete_field.html" %}
     <h2 class="font-semibold text-ink">Training Goal</h2>
 
     {% if error and goal_error %}
-    <div class="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm text-red-700">
+    <div role="alert" class="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm text-red-700">
       {{ error }}
     </div>
     {% endif %}
@@ -332,8 +347,8 @@
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
 
       <div class="col-span-1 sm:col-span-2">
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="goal">Goal type</label>
-        <select name="goal" id="goal" class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+        <label class="field-label" for="goal">Goal type</label>
+        <select name="goal" id="goal" class="field w-full">
           {% set current_goal = goal.goal if goal else "general_strength" %}
           {% for label, value in goal_options %}
           <option value="{{ value }}" {% if current_goal == value %}selected{% endif %}>{{ label }}</option>
@@ -342,46 +357,46 @@
       </div>
 
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="target_snatch_kg">Target snatch (kg)</label>
+        <label class="field-label" for="target_snatch_kg">Target snatch (kg)</label>
         <input type="number" name="target_snatch_kg" id="target_snatch_kg"
-               value="{{ goal.target_snatch_kg | int if goal and goal.target_snatch_kg else '' }}"
+               value="{{ '%g' | format(goal.target_snatch_kg) if goal and goal.target_snatch_kg else '' }}"
                min="20" max="300" step="0.5"
-               class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+               class="field w-full">
       </div>
 
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="target_cj_kg">Target C&amp;J (kg)</label>
+        <label class="field-label" for="target_cj_kg">Target C&amp;J (kg)</label>
         <input type="number" name="target_cj_kg" id="target_cj_kg"
-               value="{{ goal.target_cj_kg | int if goal and goal.target_cj_kg else '' }}"
+               value="{{ '%g' | format(goal.target_cj_kg) if goal and goal.target_cj_kg else '' }}"
                min="20" max="400" step="0.5"
-               class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+               class="field w-full">
       </div>
 
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="competition_date">Competition date <span class="text-ink-faint">(optional)</span></label>
+        <label class="field-label" for="competition_date">Competition date <span class="text-ink-faint">(optional)</span></label>
         <input type="date" name="competition_date" id="competition_date"
                value="{{ goal.competition_date.isoformat() if goal and goal.competition_date else '' }}"
-               class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+               class="field w-full">
       </div>
 
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="competition_name">Competition name <span class="text-ink-faint">(optional)</span></label>
+        <label class="field-label" for="competition_name">Competition name <span class="text-ink-faint">(optional)</span></label>
         <input type="text" name="competition_name" id="competition_name" maxlength="200"
                value="{{ goal.competition_name or '' if goal else '' }}"
-               class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+               class="field w-full">
       </div>
 
       <div class="col-span-1 sm:col-span-2">
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="goal_notes">Notes <span class="text-ink-faint">(optional)</span></label>
+        <label class="field-label" for="goal_notes">Notes <span class="text-ink-faint">(optional)</span></label>
         <textarea name="goal_notes" id="goal_notes" rows="2" maxlength="500"
-                  class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">{{ goal.notes or '' if goal else '' }}</textarea>
+                  class="field w-full">{{ goal.notes or '' if goal else '' }}</textarea>
       </div>
 
     </div>
 
     <div class="flex justify-end pt-2">
       <button type="submit"
-              class="px-5 py-2 bg-navy text-white text-sm font-medium rounded-lg hover:bg-navy-700 transition-colors">
+              class="btn-primary">
         Save goal
       </button>
     </div>
@@ -389,7 +404,7 @@
 
   <!-- ── Security ─────────────────────────────────────────────── -->
   {% if error and security_error %}
-  <div class="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm text-red-700">
+  <div role="alert" class="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm text-red-700">
     {{ error }}
   </div>
   {% endif %}
@@ -407,22 +422,22 @@
     <!-- Change username -->
     <form method="post" action="/profile/username" class="space-y-4">
       <h3 class="text-sm font-medium text-ink-700">Change username</h3>
-      <div class="grid grid-cols-2 gap-4">
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
-          <label class="block text-xs font-medium text-ink-sec mb-1" for="new_username">New username</label>
+          <label class="field-label" for="new_username">New username</label>
           <input type="text" name="new_username" id="new_username" value="{{ athlete.username or '' }}"
                  minlength="3" maxlength="100" autocomplete="username"
-                 class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+                 class="field w-full">
         </div>
         <div>
-          <label class="block text-xs font-medium text-ink-sec mb-1" for="confirm_password_u">Confirm with password</label>
+          <label class="field-label" for="confirm_password_u">Confirm with password</label>
           <input type="password" name="confirm_password_u" id="confirm_password_u" autocomplete="current-password"
-                 class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+                 class="field w-full">
         </div>
       </div>
       <div class="flex justify-end">
         <button type="submit"
-                class="px-5 py-2 bg-navy text-white text-sm font-medium rounded-lg hover:bg-navy-700 transition-colors">
+                class="btn-primary">
           Update username
         </button>
       </div>
@@ -434,26 +449,26 @@
     <form method="post" action="/profile/password" class="space-y-4">
       <h3 class="text-sm font-medium text-ink-700">Change password</h3>
       <div>
-        <label class="block text-xs font-medium text-ink-sec mb-1" for="current_password">Current password</label>
+        <label class="field-label" for="current_password">Current password</label>
         <input type="password" name="current_password" id="current_password" autocomplete="current-password"
-               class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+               class="field w-full">
       </div>
-      <div class="grid grid-cols-2 gap-4">
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
-          <label class="block text-xs font-medium text-ink-sec mb-1" for="new_password">New password</label>
+          <label class="field-label" for="new_password">New password</label>
           <input type="password" name="new_password" id="new_password" minlength="8" autocomplete="new-password"
-                 class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+                 class="field w-full">
           <p class="text-xs text-ink-faint mt-1">Min. 8 characters</p>
         </div>
         <div>
-          <label class="block text-xs font-medium text-ink-sec mb-1" for="confirm_password">Confirm new password</label>
+          <label class="field-label" for="confirm_password">Confirm new password</label>
           <input type="password" name="confirm_password" id="confirm_password" autocomplete="new-password"
-                 class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+                 class="field w-full">
         </div>
       </div>
       <div class="flex justify-end">
         <button type="submit"
-                class="px-5 py-2 bg-navy text-white text-sm font-medium rounded-lg hover:bg-navy-700 transition-colors">
+                class="btn-primary">
           Change password
         </button>
       </div>
@@ -469,13 +484,29 @@
       including session wellness data, prescribed vs. actual weights, RPE, and make rates.
     </p>
     <a href="/export/log.csv"
-       class="inline-flex items-center gap-2 px-4 py-2 bg-navy text-white text-sm font-medium rounded-lg hover:bg-navy-700 transition-colors">
+       class="btn-secondary">
       <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
         <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
       </svg>
       Download training_log.csv
     </a>
+    {% if not request.session.get("acting_athlete_id") %}
+    <p class="text-xs text-ink-muted mt-6 mb-4">
+      Or take everything in one JSON file: profile, goals, maxes, programs with their sessions and rationale,
+      training logs, meet results and grades.
+    </p>
+    <a href="/export/account.json" class="btn-secondary">Download my data</a>
+    {% endif %}
   </div>
+
+  {% if not request.session.get("acting_athlete_id") %}
+  <!-- ── Delete account (FEAT-17) ─────────────────────────────── -->
+  <div class="bg-paper rounded-xl border border-line shadow-sm p-6">
+    <h2 class="font-semibold text-ink mb-1">Delete account</h2>
+    <p class="text-xs text-ink-muted mb-4">The next page lists what is deleted and asks for your password.</p>
+    <a href="/account/delete" class="btn-danger">Delete my account</a>
+  </div>
+  {% endif %}
 
 </div>
 {% endblock %}

@@ -1,11 +1,12 @@
 # web/routers/admin.py
-"""Admin pages — visible to any authenticated user."""
+"""Admin pages — admin accounts only (`web.auth.require_admin`)."""
 
 import logging
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse
-from web.deps import get_db, get_settings, require_admin
+from web.auth import require_admin
+from web.deps import get_db, get_settings
 from web.queries.admin import get_job_detail, get_recent_jobs
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])

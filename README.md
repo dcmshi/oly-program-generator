@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/dcmshi/oly-program-generator/actions/workflows/ci.yml/badge.svg)](https://github.com/dcmshi/oly-program-generator/actions/workflows/ci.yml)
 
-Generates personalised Olympic weightlifting mesocycles from a RAG pipeline built on ~7,550 live chunks of coaching literature — 23 books, 31 research papers and ~700 web articles (current counts: [docs/CORPUS.md](docs/CORPUS.md)). A 6-step agent pipeline — ASSESS → PLAN → RETRIEVE → GENERATE → VALIDATE → EXPLAIN — applies Prilepin's chart programmatically to enforce per-session volume and intensity constraints before writing each session to the database. Ships with a full FastAPI + HTMX web UI, ARQ background job queue, session logging with PR detection, and a no-key test suite for both subsystems (`make test`).
+Generates personalised Olympic weightlifting mesocycles from a RAG pipeline built on ~7,600 live chunks of coaching literature — 23 books, 31 research papers and ~700 web articles (current counts: [docs/CORPUS.md](docs/CORPUS.md)). A 6-step agent pipeline — ASSESS → PLAN → RETRIEVE → GENERATE → VALIDATE → EXPLAIN — applies Prilepin's chart programmatically to enforce per-session volume and intensity constraints before writing each session to the database. Ships with a full FastAPI + HTMX web UI, ARQ background job queue, session logging with PR detection, and a no-key test suite for both subsystems (`make test`).
 
-**Stack:** Python 3.11 · FastAPI · HTMX · asyncpg · Postgres 16 + pgvector · Redis · ARQ · LLMs via OpenRouter (Kimi K3 / DeepSeek V4.1 Flash by default) or Anthropic Claude · OpenAI `text-embedding-3-large` embeddings · Alembic · uv · Docker
+**Stack:** Python 3.11 · FastAPI · HTMX · asyncpg · Postgres 16 + pgvector · Redis · ARQ · LLMs via OpenRouter (GPT-6.1 Sol / Kimi K3 / DeepSeek V4.1 Flash by default) or Anthropic Claude · OpenAI `text-embedding-3-large` embeddings · Alembic · uv · Docker
 
 ![Dashboard](screenshots/02-dashboard.png)
 
@@ -62,7 +62,7 @@ flowchart TB
     end
 
     subgraph DB["🗄  Postgres 16 + pgvector"]
-        KC[("knowledge_chunks<br/>7,987 chunks (7,552 live) · embeddings")]
+        KC[("knowledge_chunks<br/>8,051 chunks (7,610 live) · embeddings")]
         PP[("programming_principles<br/>extracted if/then rules")]
         EX[("exercises · 50+<br/>substitutions · complexes")]
         PC[("prilepin_chart<br/>4 intensity zones")]
@@ -104,7 +104,7 @@ flowchart TB
         FEEDBACK["feedback.py<br/>outcome + max promotion"]
     end
 
-    CLAUDE(["LLM via LLM_PROVIDER<br/>default: Kimi K3 on OpenRouter"])
+    CLAUDE(["LLM via LLM_PROVIDER<br/>default: GPT-6.1 Sol on OpenRouter"])
 
     Sources --> EXT
     EXT --> CLASS
@@ -138,14 +138,14 @@ Each program generation runs 6 steps in sequence:
 |------|--------|-------------|
 | 1 · ASSESS | `assess.py` | Load athlete profile, maxes, active goal, recent training history, technical faults |
 | 2 · PLAN | `plan.py` | Select phase (accumulation / intensification / realization / general prep) and duration; build per-week intensity and volume targets using Prilepin's chart |
-| 3 · RETRIEVE | `retrieve.py` | Fetch fault-targeted exercises via structured lookup; per-session knowledge retrieval — hybrid pgvector + tsvector search fused by reciprocal rank, chunk_type as a soft preference, cosine floor 0.45 |
+| 3 · RETRIEVE | `retrieve.py` | Fetch fault-targeted exercises via structured lookup; per-session knowledge retrieval — pgvector search, chunk_type as a soft preference, cosine floor 0.45 |
 | 4 · GENERATE | `generate.py` | One LLM call per session with a static-first, prefix-cached prompt (labelled `[Cn]` context chunks, per-session principles, the matching template week); retries on JSON parse or validation failures |
 | 5 · VALIDATE | `validate.py` | Enforce Prilepin rep ranges, intensity envelope, reps-per-set limits, avoid-list, and principle adherence |
 | 6 · EXPLAIN | `explain.py` | One LLM call producing a structured rationale with per-section headings |
 
-A 4-week, 4-session/week program = 16 sessions × ~1–2 LLM calls + 1 explain call. Measured on the default Kimi K3 via OpenRouter: **$0.24** for a full 16-session program (vs $0.42 on Claude Sonnet 5; TODO.md MODEL-2).
+A 4-week, 4-session/week program = 16 sessions × ~1–2 LLM calls + 1 explain call. Measured on the default GPT-6.1 Sol via OpenRouter: about **$0.011** per session (vs $0.017 on Kimi K3; TODO.md MODEL-3).
 
-**Models.** `LLM_PROVIDER` picks the endpoint and the per-role defaults (`shared/config.py`): `openrouter` (default) runs generation, explanation and ingestion on Kimi K3, light tasks on DeepSeek V4.1 Flash and the retrieval-eval judge on GLM-5.3 Flash; `anthropic` runs Claude Sonnet 5 / Haiku 4.5 and is the only provider with Message Batches for ingestion. Every role can be overridden by env var.
+**Models.** `LLM_PROVIDER` picks the endpoint and the per-role defaults (`shared/config.py`): `openrouter` (default) runs generation, explanation, template parsing and vision OCR on GPT-6.1 Sol, principle extraction on Kimi K3, light tasks on DeepSeek V4.1 Flash and the retrieval-eval judge on GLM-5.3 Flash; `anthropic` runs Claude Sonnet 5 / Haiku 4.5 and is the only provider with Message Batches for ingestion. Every role can be overridden by env var.
 
 ---
 
@@ -163,13 +163,13 @@ A 4-week, 4-session/week program = 16 sessions × ~1–2 LLM calls + 1 explain c
 
 Content routed before chunking — classifier sends each section to exactly one path (prose → vector store, if-then rules → principle extraction, tables → structured tables, mixed → both).
 
-Live chunks (quarantined non-content excluded) and extracted principles, 2026-12-09:
+Live chunks (quarantined non-content excluded) and extracted principles, 2026-12-22:
 
 | Source | Format | Chunks | Principles |
 |--------|--------|-------:|-----------:|
 | Charniga — Sportivny Press essays (Wayback) | Web | 1,196 | 344 |
 | Catalyst Athletics articles | Web | 1,083 | 495 |
-| Research papers — tapering, block periodization, pulling derivatives, deload, sleep, injury, RIR-RPE, female/masters/youth athletes, nutrition, the NSCA weightlifting position statement (31) | PDF / Europe PMC | 915 | 318 |
+| Research papers — tapering, block periodization, pulling derivatives, deload, sleep, injury, RIR-RPE, female/masters/youth athletes, nutrition, the NSCA weightlifting position statement (31) | PDF / Europe PMC | 973 | 318 |
 | Drechsler — *Weightlifting Encyclopedia* | PDF | 695 | 459 |
 | Everett — *Olympic Weightlifting* | EPUB | 574 | 76 |
 | Stronger by Science articles | Web | 285 | 140 |
@@ -195,10 +195,10 @@ Live chunks (quarantined non-content excluded) and extracted principles, 2026-12
 | Everett — *Olympic Weightlifting for Sports* | PDF | 25 | 40 |
 | Pendlay — beginner program | Web | 7 | 10 |
 | Cissik — summary of Medvedyev's *A System of Multi-Year Training* (tables transcribed) | Web | 4 | 52 |
-| **Total** | | **7,552** | **5,099** |
+| **Total** | | **7,610** | **5,099** |
 
 > Source ids, chunk-size profiles, and ingestion notes: [docs/CORPUS.md](docs/CORPUS.md)
-> Retrieval quality — graded golden set (57 queries) and the regression gate: [docs/RETRIEVAL_EVAL.md](docs/RETRIEVAL_EVAL.md)
+> Retrieval quality — graded golden set (72 queries) and the regression gate: [docs/RETRIEVAL_EVAL.md](docs/RETRIEVAL_EVAL.md)
 
 ---
 
@@ -209,14 +209,17 @@ FastAPI + Jinja2 + HTMX — no JavaScript build at runtime; the Tailwind CSS is 
 | Page | URL | Description |
 |------|-----|-------------|
 | Login / Signup | `/login` `/setup` | bcrypt auth, session cookies, multi-athlete support |
-| Dashboard | `/` | Current week, adherence, active warnings, lift ratio analysis |
+| Dashboard | `/` | Current week, adherence, active warnings, max sparklines, lift ratio analysis |
 | Programs | `/program` | Every program with its phase and status |
-| Program detail | `/program/{id}` | Week accordions, exercise tables, rationale; activate / complete / abandon; CSV export |
-| Log session | `/log/{session_id}` | Prescribed exercises prefilled; inline add/edit/delete; PR banner |
-| Exercise history | `/history` | Per-exercise trend across all logged sessions |
-| Generate | `/generate` | Background job via ARQ + Redis; HTMX polls every 3 s |
-| Profile | `/profile` | Edit athlete fields, change password/username, download training log CSV |
-| Admin | `/admin/jobs` | Generation job history — cost, session counts, errors per program (admin only) |
+| Program detail | `/program/{id}` | Week accordions, exercise tables, rationale; activate / complete / abandon; CSV export, calendar (`.ics`), printable block report |
+| Log session | `/log/{session_id}` | Each prescribed exercise saved on its own: "✓ As prescribed", edited, or set by set with the kind of miss; video links, extras, PR banner |
+| Exercise history | `/history` | Per-exercise trend across all logged sessions; PR timeline with a projection to the goal total |
+| Competition | `/competition` | Meet-day attempts and warm-ups; logged meet results update the maxes |
+| Generate | `/generate` | Background job via ARQ + Redis; HTMX polls every 3 s. Free plan preview, and two plans side by side at `/generate/compare` |
+| Coach | `/coach` | Roster of linked athletes (adherence, make rate, RPE drift, flags), saved briefs |
+| Profile | `/profile` | Edit athlete fields, change password/username, download the training log CSV or the whole account as JSON, delete the account |
+| Usage | `/usage` | What your generations cost, against a monthly budget |
+| Admin | `/admin/jobs` `/admin/trace/{id}` `/admin/eval` `/admin/usage` | Generation job history, per-program trace, eval dashboard, spend and budgets (admin only) |
 
 ---
 
@@ -241,13 +244,11 @@ make coverage # coverage report
 
 ## Roadmap
 
-The system is production-capable as a single-user app. These are the extensions that would make it genuinely deployable and architecturally interesting:
+The system is production-capable as a small multi-user app. These are the extensions that would make it genuinely deployable and architecturally interesting:
 
 | # | Area | Description |
 |---|------|-------------|
 | 1 | **Cloud deployment** | Stack is already containerised with Docker Compose, PgBouncer, Redis, and a `/health` endpoint. Next step is Fly.io / Railway for low-friction deploy, or ECS + RDS + ElastiCache for a stronger AWS infrastructure story. [`docs/design/SCALING.md`](docs/design/SCALING.md) tracks the remaining gaps. |
-| 2 | **Multi-agent pipeline** | Current pipeline is a linear chain. Natural evolution: run all session generations in parallel, add a Validation Agent that acts as a critic and sends specific sessions back for targeted revision (rather than retrying with appended errors). LangGraph would fit cleanly on the current stack and produces visualisable agent graphs. |
-| 3 | **Real-time autoregulation** | Feedback loop currently operates between programs. V2 would adjust within a running program: RPE consistently above target → reduce next session's intensity by 3–5% automatically, with a confirmation step before applying. Open design question around how much autonomy to grant vs. requiring athlete sign-off. |
-| 4 | **Coach mode** | Multi-athlete dashboard showing progression, flagging declining make rates, missed sessions, and RPE drift across athletes. Data model already supports it (athletes table is normalised, auth is in place) — primarily a permissions layer and aggregate query work. |
-| 5 | **Retrieval feedback loop** | `source_chunk_ids` and `source_principle_ids` on each session exercise capture which knowledge was used. Chunks cited in high-outcome programs (strong adherence, max improvements) could be boosted in future similarity searches — a lightweight RLHF loop on the RAG pipeline. |
-| 6 | **Mobile PWA / API-first** | Athletes log training in the gym on their phones. Either a PWA with offline session logging (sync on reconnect) or an API-first refactor exposing REST endpoints for a React Native / Flutter frontend — both would demonstrate real-world UX thinking and enable integrations with existing training log tools. |
+| 2 | **Multi-agent pipeline** | Weeks already generate in parallel, and a deterministic whole-program audit sends specific sessions back for one repair round. Next: design the block before generating it, and give a session a tool loop when it needs one. [`docs/AGENTIC_PLANNING.md`](docs/AGENTIC_PLANNING.md) has the staged plan. |
+| 3 | **Retrieval feedback loop** | `source_chunk_ids` and `source_principle_ids` on each session exercise capture which knowledge was used. Chunks cited in high-outcome programs (strong adherence, max improvements) could be boosted in future similarity searches — a lightweight RLHF loop on the RAG pipeline. |
+| 4 | **Mobile PWA / API-first** | Athletes log training in the gym on their phones. Either a PWA with offline session logging (sync on reconnect) or an API-first refactor exposing REST endpoints for a React Native / Flutter frontend — both would demonstrate real-world UX thinking and enable integrations with existing training log tools. |

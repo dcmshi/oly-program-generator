@@ -51,11 +51,14 @@ the plan snapshot (RESUME-1) can be audited too.
 import re
 from collections import defaultdict
 from dataclasses import asdict, dataclass
+from datetime import date
 from typing import Any
 
-from complexes import comp_reps_per_set, counts_as_competition_lift
-from dosing import _counts_for_volume
+from complexes import counts_as_competition_lift
+from exercise_rows import intensity_pct
+from models import ProgramPlan
 from phase_profiles import wave_anchor_weeks
+from volume import total_comp_reps as comp_reps  # the validator's count; audit_repair imports it from here
 from weight_resolver import cited_context_labels
 
 from shared.constants import (
@@ -65,6 +68,7 @@ from shared.constants import (
     AUDIT_VOLUME_ERROR_FRACTION,
     DOSING_VOLUME_TOLERANCE,
 )
+from shared.db import plain_row
 from shared.exercise_mapping import MOVEMENT_FAMILY_PATTERNS, infer_movement_family, is_warmup_set
 
 AUDIT_VERSION = 3          # 2: the `context` check and `sessions_without_context` (RAGX-6)
@@ -99,7 +103,7 @@ class Finding:
 
 # ── Plan adapters ────────────────────────────────────────────────────────────
 
-def session_plans_from_plan(plan, level: str = "intermediate") -> list[SessionPlan]:
+def session_plans_from_plan(plan: ProgramPlan, level: str = "intermediate") -> list[SessionPlan]:
     """The plan the orchestrator generated from, one entry per (week, day),
     with the same session rep target `_generate_session` put in the prompt."""
     from shared.volume_tables import session_rep_target
@@ -112,7 +116,7 @@ def session_plans_from_plan(plan, level: str = "intermediate") -> list[SessionPl
                 week=wt.week_number, day=st.day_number,
                 floor=wt.intensity_floor, ceiling=wt.intensity_ceiling, is_deload=bool(wt.is_deload),
                 rep_target=session_rep_target(
-                    getattr(wt, "volume_table", "prilepin"),
+                    wt.volume_table,
                     intensity_floor=wt.intensity_floor, intensity_ceiling=wt.intensity_ceiling,
                     session_volume_share=st.session_volume_share, volume_modifier=wt.volume_modifier,
                     sessions_per_week=days, level=level, phase=plan.phase,
@@ -157,25 +161,13 @@ def session_plan_from_prompt(week: int, day: int, prompt: str) -> SessionPlan:
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
-def _pct(ex: dict) -> float | None:
-    try:
-        return float(ex["intensity_pct"]) if ex.get("intensity_pct") is not None else None
-    except (TypeError, ValueError):
-        return None
-
-
 def _working(exercises: list[dict]) -> list[dict]:
     return [ex for ex in exercises or []
             if not is_warmup_set(ex.get("intensity_reference"), ex.get("intensity_pct"))]
 
 
-def comp_reps(exercises: list[dict]) -> int:
-    """Competition-lift reps the validator counts: above the warm-up band."""
-    return sum(int(ex.get("sets") or 1) * comp_reps_per_set(ex) for ex in exercises or [] if _counts_for_volume(ex))
-
-
 def top_comp_pct(exercises: list[dict]) -> float | None:
-    pcts = [p for ex in exercises or [] if counts_as_competition_lift(ex) and (p := _pct(ex)) is not None]
+    pcts = [p for ex in exercises or [] if counts_as_competition_lift(ex) and (p := intensity_pct(ex)) is not None]
     return max(pcts) if pcts else None
 
 
@@ -220,56 +212,41 @@ def citation_supported(chunk_text: str, exercise_name: str, faults: list[str]) -
     return False
 
 
-# ── The audit ────────────────────────────────────────────────────────────────
+# ── The checks (one function each; the report keeps their order) ─────────────
 
-def audit_program(
-    sessions: list[dict],
-    plans: list[SessionPlan],
-    *,
-    coach: dict | None = None,
-    avoid: list[str] | None = None,
-    faults: list[str] | None = None,
-    retrieval_sets: dict[tuple[int, int], list[dict]] | None = None,
-    chunk_texts: dict[int, str] | None = None,
-) -> dict:
-    """Audit realised `sessions` ({week, day, label, exercises}) against `plans`.
+Slots = dict[tuple[Any, Any], dict]               # (week, day) → the realised session
 
-    `retrieval_sets` maps (week, day) to the final attempt's logged retrieval
-    set ([{label: "C1", id, …}]); `chunk_texts` the cited chunks' raw text.
-    Either missing → the citation checks are skipped for those sessions.
-    Returns the report stored in `generation_params.audit`."""
-    findings: list[Finding] = []
-    coach = coach or {}
-    by_slot = {(s.get("week"), s.get("day")): s for s in sessions}
-    plan_by_slot = {(p.week, p.day): p for p in plans}
 
-    # slots
+def _check_slots(plans: list[SessionPlan], by_slot: Slots, findings: list[Finding]) -> None:
     for p in plans:
         s = by_slot.get((p.week, p.day))
         if s is None or not s.get("exercises"):
             findings.append(Finding("error", "slots", "planned session is missing or empty", p.week, p.day))
-    extra = sorted(k for k in by_slot if k not in plan_by_slot)
+    planned = {(p.week, p.day) for p in plans}
+    extra = sorted(k for k in by_slot if k not in planned)
     if extra:
         findings.append(Finding("info", "slots", "sessions outside the plan (max test or cap): "
                                 + ", ".join(f"W{w}D{d}" for w, d in extra)))
 
-    # weekly volume + intensity
-    weeks: dict[int, list[SessionPlan]] = defaultdict(list)
-    for p in plans:
-        weeks[p.week].append(p)
-    week_rows = []
-    for week in sorted(weeks):
-        wplans = weeks[week]
-        wsessions = [by_slot[(p.week, p.day)] for p in wplans if (p.week, p.day) in by_slot]
-        exercises = [ex for s in wsessions for ex in s.get("exercises") or []]
-        complete = len(wsessions) == len(wplans) and all(s.get("exercises") for s in wsessions)
-        known = [p.rep_target for p in wplans if p.rep_target is not None]
-        target = sum(known) if len(known) == len(wplans) else None
-        row: dict[str, Any] = {"week": week, "deload": any(p.is_deload for p in wplans), "comp_reps": comp_reps(exercises),
-               "target": target, "top_pct": top_comp_pct(exercises),
-               "ceiling": wplans[0].ceiling, "floor": wplans[0].floor, "complete": complete}
-        week_rows.append(row)
-        if complete and target:
+
+def _week_row(week: int, wplans: list[SessionPlan], by_slot: Slots) -> dict[str, Any]:
+    """One week planned against realised, as the report's `weeks` shows it."""
+    wsessions = [by_slot[(p.week, p.day)] for p in wplans if (p.week, p.day) in by_slot]
+    exercises = [ex for s in wsessions for ex in s.get("exercises") or []]
+    known = [p.rep_target for p in wplans if p.rep_target is not None]
+    return {"week": week, "deload": any(p.is_deload for p in wplans), "comp_reps": comp_reps(exercises),
+            "target": sum(known) if len(known) == len(wplans) else None, "top_pct": top_comp_pct(exercises),
+            "ceiling": wplans[0].ceiling, "floor": wplans[0].floor,
+            "complete": len(wsessions) == len(wplans) and all(s.get("exercises") for s in wsessions)}
+
+
+def _check_weeks(weeks: dict[int, list[SessionPlan]], week_rows: list[dict[str, Any]], by_slot: Slots,
+                 intensity_cap, findings: list[Finding]) -> None:
+    """Weekly volume, and every comp-lift set against the coach's cap / the
+    week's ceiling and floor."""
+    for row in week_rows:
+        week, target = row["week"], row["target"]
+        if row["complete"] and target:
             delta = (row["comp_reps"] - target) / target
             over_only = row["deload"]
             off = delta if over_only else abs(delta)
@@ -278,27 +255,27 @@ def audit_program(
                 findings.append(Finding(sev, "weekly_volume",
                                         f"{row['comp_reps']} comp-lift reps vs {target} planned "
                                         f"({delta:+.0%}{', deload' if over_only else ''})", week))
-        for p in wplans:
-            s = by_slot.get((p.week, p.day))
-            for ex in (s or {}).get("exercises") or []:
-                pct = _pct(ex)
+        for p in weeks[week]:
+            for ex in by_slot.get((p.week, p.day), {}).get("exercises") or []:
+                pct = intensity_pct(ex)
                 if pct is None or not counts_as_competition_lift(ex):
                     continue
-                cap = coach.get("intensity_cap")
-                if cap is not None and pct > float(cap) + AUDIT_CEILING_SLACK_PCT:
-                    findings.append(Finding("error", "coach", f"{pct:g}% is over the coach's {cap}% cap",
+                if intensity_cap is not None and pct > float(intensity_cap) + AUDIT_CEILING_SLACK_PCT:
+                    findings.append(Finding("error", "coach", f"{pct:g}% is over the coach's {intensity_cap}% cap",
                                             p.week, p.day, ex.get("exercise_name")))
                 elif p.ceiling is not None and pct > p.ceiling + AUDIT_CEILING_SLACK_PCT:
                     findings.append(Finding("error", "intensity", f"{pct:g}% is over the week's {p.ceiling:g}% ceiling",
                                             p.week, p.day, ex.get("exercise_name")))
-        if (complete and not row["deload"] and row["floor"] is not None and row["top_pct"] is not None
+        if (row["complete"] and not row["deload"] and row["floor"] is not None and row["top_pct"] is not None
                 and row["top_pct"] < row["floor"]):
             findings.append(Finding("warning", "intensity",
                                     f"top comp-lift set {row['top_pct']:g}% never reaches the week's "
                                     f"{row['floor']:g}% floor", week))
 
-    # block shape
-    anchors = wave_anchor_weeks([_WeekStub(r["week"], r["deload"]) for r in week_rows])
+
+def _check_block_shape(week_rows: list[dict[str, Any]], anchors: dict[int, int], findings: list[Finding]) -> None:
+    """Each week against the one before it: a deload lighter, a planned rise
+    not reversed within a wave."""
     for prev, cur in zip(week_rows, week_rows[1:], strict=False):
         if not (prev["complete"] and cur["complete"]):
             continue
@@ -329,7 +306,10 @@ def audit_program(
                                         f"planned volume {planned:+.0%} on week {prev['week']}, "
                                         f"realised {realised:+.0%}", cur["week"]))
 
-    # lift drift: per day, wave and main-lift family
+
+def _check_lift_drift(plans: list[SessionPlan], by_slot: Slots, anchors: dict[int, int],
+                      findings: list[Finding]) -> None:
+    """Main-lift exercises that change from week to week, per day and wave."""
     seen: dict[tuple[int, int], list[tuple[int, dict[str, tuple[str, ...]]]]] = defaultdict(list)
     for p in sorted(plans, key=lambda p: (p.week, p.day)):
         s = by_slot.get((p.week, p.day))
@@ -348,7 +328,11 @@ def audit_program(
                     + " → ".join(f"W{w} {' + '.join(names) or '—'}" for w, names in seq),
                     seq[0][0], day))
 
-    # coach: avoid list, sessions per week
+
+def _check_coach(sessions: list[dict], weeks: dict[int, list[SessionPlan]], coach: dict, avoid: list[str] | None,
+                 findings: list[Finding]) -> None:
+    """The avoid list and the sessions per week the coach asked for (the
+    intensity cap is judged set by set in `_check_weeks`)."""
     avoid_norm = {_norm_name(a) for a in [*(avoid or []), *(coach.get("avoid_exercises") or [])] if a}
     for s in sessions:
         for ex in s.get("exercises") or []:
@@ -362,57 +346,100 @@ def audit_program(
                 findings.append(Finding("error", "coach",
                                         f"{len(weeks[week])} sessions planned, coach asked for {spw}", week))
 
-    # citations
+
+def _check_citations(sessions: list[dict], retrieval_sets: dict[tuple[int, int], list[dict]] | None,
+                     chunk_texts: dict[int, str] | None, faults: list[str] | None,
+                     findings: list[Finding]) -> dict[str, int]:
+    """Every cited [Cn] against what the session's prompt showed. Returns the
+    report's `citations` counts."""
     cite = {"cited_exercises": 0, "citations": 0, "outside_prompt": 0, "unsupported": 0, "checked": 0,
             "population": 0}
-    if retrieval_sets is not None:
-        for s in sessions:
-            rset = retrieval_sets.get((s.get("week"), s.get("day")))
-            if not rset:
+    if retrieval_sets is None:
+        return cite
+    for s in sessions:
+        rset = retrieval_sets.get((s["week"], s["day"]))
+        if not rset:
+            continue
+        labels = {str(e.get("label")): e for e in rset}
+        ids = {e.get("id") for e in rset}
+        for ex in s.get("exercises") or []:
+            cited = cited_context_labels(ex.get("selection_rationale"))
+            if not cited:
                 continue
-            labels = {str(e.get("label")): e for e in rset}
-            ids = {e.get("id") for e in rset}
-            for ex in s.get("exercises") or []:
-                cited = cited_context_labels(ex.get("selection_rationale"))
-                if not cited:
+            name = ex.get("exercise_name") or ""
+            where = (s["week"], s["day"], ex.get("exercise_name"))
+            cite["cited_exercises"] += 1
+            cite["citations"] += len(cited)
+            for n in cited:
+                entry = labels.get(f"C{n}")
+                if entry is None:
+                    cite["outside_prompt"] += 1
+                    findings.append(Finding("error", "citations", f"cites C{n}, which the prompt didn't show", *where))
                     continue
-                name = ex.get("exercise_name")
-                cite["cited_exercises"] += 1
-                cite["citations"] += len(cited)
-                for n in cited:
-                    entry = labels.get(f"C{n}")
-                    if entry is None:
-                        cite["outside_prompt"] += 1
-                        findings.append(Finding("error", "citations", f"cites C{n}, which the prompt didn't show",
-                                                s.get("week"), s.get("day"), name))
-                        continue
-                    if entry.get("population"):
-                        cite["population"] += 1
-                        continue
-                    text = (chunk_texts or {}).get(entry.get("id"))
-                    if text is None:
-                        continue
-                    cite["checked"] += 1
-                    if not citation_supported(text, name, faults or []):
-                        cite["unsupported"] += 1
-                        findings.append(Finding("warning", "citations",
-                                                f"C{n} (chunk {entry.get('id')}) names neither the exercise, "
-                                                f"its family nor a targeted fault", s.get("week"), s.get("day"), name))
-                stray = [i for i in ex.get("source_chunk_ids") or [] if i not in ids]
-                if stray:
-                    cite["outside_prompt"] += len(stray)
-                    findings.append(Finding("error", "citations",
-                                            f"source chunk(s) {stray} were not in the session's prompt",
-                                            s.get("week"), s.get("day"), name))
+                if entry.get("population"):
+                    cite["population"] += 1
+                    continue
+                text = (chunk_texts or {}).get(entry["id"]) if entry.get("id") is not None else None
+                if text is None:
+                    continue
+                cite["checked"] += 1
+                if not citation_supported(text, name, faults or []):
+                    cite["unsupported"] += 1
+                    findings.append(Finding("warning", "citations",
+                                            f"C{n} (chunk {entry['id']}) names neither the exercise, "
+                                            f"its family nor a targeted fault", *where))
+            stray = [i for i in ex.get("source_chunk_ids") or [] if i not in ids]
+            if stray:
+                cite["outside_prompt"] += len(stray)
+                findings.append(Finding("error", "citations",
+                                        f"source chunk(s) {stray} were not in the session's prompt", *where))
+    return cite
 
-    # context (RAGX-6): sessions whose prompt showed no knowledge chunks — a
-    # failed or disabled vector search leaves a program uncited, and it reads
-    # like a cited one until someone notices the rationale has no [Cn]
-    no_context = context_free_sessions(sessions, retrieval_sets)
+
+def _check_context(no_context: list[tuple[int, int]], findings: list[Finding]) -> None:
+    """RAGX-6: a failed or disabled vector search leaves a program uncited, and
+    it reads like a cited one until someone notices the rationale has no [Cn]."""
     if no_context:
         findings.append(Finding("warning", "context",
                                 f"{len(no_context)} session(s) generated with no knowledge context: "
                                 + ", ".join(f"W{w}D{d}" for w, d in no_context)))
+
+
+# ── The audit ────────────────────────────────────────────────────────────────
+
+def audit_program(
+    sessions: list[dict],
+    plans: list[SessionPlan],
+    *,
+    coach: dict | None = None,
+    avoid: list[str] | None = None,
+    faults: list[str] | None = None,
+    retrieval_sets: dict[tuple[int, int], list[dict]] | None = None,
+    chunk_texts: dict[int, str] | None = None,
+) -> dict:
+    """Audit realised `sessions` ({week, day, label, exercises}) against `plans`.
+
+    `retrieval_sets` maps (week, day) to the final attempt's logged retrieval
+    set ([{label: "C1", id, …}]); `chunk_texts` the cited chunks' raw text.
+    Either missing → the citation checks are skipped for those sessions.
+    Returns the report stored in `generation_params.audit`."""
+    findings: list[Finding] = []
+    coach = coach or {}
+    by_slot = {(s.get("week"), s.get("day")): s for s in sessions}
+    weeks: dict[int, list[SessionPlan]] = defaultdict(list)
+    for p in plans:
+        weeks[p.week].append(p)
+    week_rows = [_week_row(week, weeks[week], by_slot) for week in sorted(weeks)]
+    anchors = wave_anchor_weeks([_WeekStub(r["week"], r["deload"]) for r in week_rows])
+    no_context = context_free_sessions(sessions, retrieval_sets)
+
+    _check_slots(plans, by_slot, findings)
+    _check_weeks(weeks, week_rows, by_slot, coach.get("intensity_cap"), findings)
+    _check_block_shape(week_rows, anchors, findings)
+    _check_lift_drift(plans, by_slot, anchors, findings)
+    _check_coach(sessions, weeks, coach, avoid, findings)
+    cite = _check_citations(sessions, retrieval_sets, chunk_texts, faults, findings)
+    _check_context(no_context, findings)
 
     counts = {sev: sum(f.severity == sev for f in findings) for sev in SEVERITIES}
     return {
@@ -475,6 +502,29 @@ def _fetch(fetch):
     return fetch_all
 
 
+def attach_complex_definitions(conn, exercises: list[dict], fetch=None) -> list[dict]:
+    """Attach each stored complex's `exercise_complexes` row as `complex` (in
+    place) — what `annotate_complexes` does for a freshly generated one, so
+    `counts_as_competition_lift` / `reps_for_prilepin` / `comp_reps_per_set`
+    judge a stored complex by its components, not its name. The one loader for
+    the audit (`load_program_sessions`) and the replay of saved sessions
+    (`program_resume.load_saved_sessions`: resume, single-session regenerate,
+    audit repair — BUG-27). No query when no row has a `complex_id`.
+
+    The definition is kept JSON-safe (NUMERIC → float, timestamps dropped): a
+    replayed exercise can be serialised with json.dumps like a live one."""
+    complex_ids = sorted({ex["complex_id"] for ex in exercises if ex.get("complex_id")})
+    if not complex_ids:
+        return exercises
+    complexes = {
+        c["id"]: plain_row({k: v for k, v in c.items() if not isinstance(v, date)})      # datetime is a date subclass
+        for c in _fetch(fetch)(conn, "SELECT * FROM exercise_complexes WHERE id = ANY(%s)", (complex_ids,))}
+    for ex in exercises:
+        if ex.get("complex_id") in complexes:
+            ex["complex"] = complexes[ex["complex_id"]]
+    return exercises
+
+
 def load_program_sessions(conn, program_id: int, fetch=None) -> list[dict]:
     """Stored sessions as {week, day, label, exercises}, with each complex's
     definition attached as `complex` so its components are counted. `fetch`
@@ -484,22 +534,16 @@ def load_program_sessions(conn, program_id: int, fetch=None) -> list[dict]:
         SELECT ps.week_number, ps.day_number, ps.session_label, se.*
         FROM program_sessions ps LEFT JOIN session_exercises se ON se.session_id = ps.id
         WHERE ps.program_id = %s ORDER BY ps.week_number, ps.day_number, se.exercise_order""", (program_id,))
-    complex_ids = sorted({r["complex_id"] for r in rows if r.get("complex_id")})
-    complexes = {}
-    if complex_ids:
-        complexes = {c["id"]: c for c in fetch_all(
-            conn, "SELECT * FROM exercise_complexes WHERE id = ANY(%s)", (complex_ids,))}
     sessions: dict[tuple[int, int], dict] = {}
     for r in rows:
         key = (r["week_number"], r["day_number"])
         s = sessions.setdefault(key, {"week": key[0], "day": key[1], "label": r["session_label"], "exercises": []})
         if r.get("exercise_name") is None:
             continue
-        ex = {k: (float(v) if hasattr(v, "as_tuple") else v) for k, v in r.items()
-              if k not in ("week_number", "day_number", "session_label", "session_id", "created_at")}
-        if ex.get("complex_id") in complexes:
-            ex["complex"] = complexes[ex["complex_id"]]
-        s["exercises"].append(ex)
+        s["exercises"].append(plain_row({
+            k: v for k, v in r.items()
+            if k not in ("week_number", "day_number", "session_label", "session_id", "created_at")}))
+    attach_complex_definitions(conn, [ex for s in sessions.values() for ex in s["exercises"]], fetch=fetch_all)
     return list(sessions.values())
 
 
@@ -538,18 +582,21 @@ SUPERSEDE_ATTEMPTS_SQL = """
      WHERE program_id = %s AND week_number = %s AND day_number = %s AND id > %s AND id <= %s"""
 
 
-def supersede_attempts(execute, conn, program_id: int, week: int, day: int, *,
-                       after_id: int = 0, up_to_id: int = 2**31 - 1) -> None:
+def supersede_attempts(conn, program_id: int, week: int, day: int, *,
+                       after_id: int = 0, up_to_id: int = 2**31 - 1, execute=None) -> None:
     """Mark a slot's attempts in (after_id, up_to_id] as replaced, so the
     final-attempt reader skips them (FEAT-1 / GEN-2): the attempts behind a
     session that was swapped out, or a repair candidate that was rejected.
-    Their cost still counts — only the reader ignores them."""
+    Their cost still counts — only the reader ignores them. `execute` defaults
+    to shared.db.execute, as `fetch` does to fetch_all (REFAC-51)."""
+    if execute is None:
+        from shared.db import execute
     execute(conn, SUPERSEDE_ATTEMPTS_SQL, (program_id, week, day, after_id, up_to_id))
 
 
-def last_attempt_id(fetch_all, conn, program_id: int) -> int:
-    rows = fetch_all(conn, "SELECT COALESCE(MAX(id), 0) AS id FROM generation_log WHERE program_id = %s",
-                     (program_id,))
+def last_attempt_id(conn, program_id: int, fetch=None) -> int:
+    rows = _fetch(fetch)(conn, "SELECT COALESCE(MAX(id), 0) AS id FROM generation_log WHERE program_id = %s",
+                         (program_id,))
     return int(rows[0]["id"]) if rows else 0
 
 
@@ -559,29 +606,30 @@ def load_final_attempts(conn, program_id: int, columns: str = "week_number, day_
     return _fetch(fetch)(conn, final_attempts_sql(columns), (program_id,))
 
 
-def load_citation_context(conn, program_id: int, fetch=None
+def load_citation_context(conn, program_id: int, fetch=None, known_texts: dict[int, str] | None = None
                           ) -> tuple[dict[tuple[int, int], list[dict]], dict[int, str]]:
     """(retrieval set of each session's final attempt, raw text of every chunk
     in those sets) from generation_log and knowledge_chunks. A flagged session
     is checked like a successful one (BUG-6: the old `status IN ('success',
     'flagged')` filter never matched a flagged session); a session that failed
-    outright has no exercises, so its set cites nothing."""
+    outright has no exercises, so its set cites nothing. Chunks whose text the
+    caller already holds (`known_texts`) are not read again (PERF-8)."""
     rows = load_final_attempts(conn, program_id, "week_number, day_number, retrieval_set", fetch=fetch)
     fetch_all = _fetch(fetch)
     sets = {(r["week_number"], r["day_number"]): r["retrieval_set"] or [] for r in rows}
-    ids = sorted({e["id"] for rset in sets.values() for e in rset if e.get("id") is not None})
-    texts = {}
-    if ids:
-        texts = {r["id"]: r["raw_content"] for r in fetch_all(
-            conn, "SELECT id, raw_content FROM knowledge_chunks WHERE id = ANY(%s)", (ids,))}
+    ids = {e["id"] for rset in sets.values() for e in rset if e.get("id") is not None}
+    texts = {i: known_texts[i] for i in ids if i in known_texts} if known_texts else {}
+    missing = sorted(ids - texts.keys())
+    if missing:
+        texts.update({r["id"]: r["raw_content"] for r in fetch_all(
+            conn, "SELECT id, raw_content FROM knowledge_chunks WHERE id = ANY(%s)", (missing,))})
     return sets, texts
 
 
 def session_plans_from_log(conn, program_id: int, fetch=None) -> list[SessionPlan]:
-    """The plan read back from each session's first logged prompt."""
-    fetch_all = _fetch(fetch)
-    rows = fetch_all(conn, """
-        SELECT DISTINCT ON (week_number, day_number) week_number, day_number, prompt_text
-        FROM generation_log WHERE program_id = %s AND week_number IS NOT NULL
-        ORDER BY week_number, day_number, attempt_number""", (program_id,))
+    """The plan read back from the prompt of each session's final attempt (a
+    retry only appends to the prompt, so the plan lines are the same in every
+    attempt of a run). Not the lowest attempt_number: a resumed or regenerated
+    session has several attempt 1 rows, and Postgres picked any of them."""
+    rows = load_final_attempts(conn, program_id, "week_number, day_number, prompt_text", fetch=fetch)
     return [session_plan_from_prompt(r["week_number"], r["day_number"], r["prompt_text"]) for r in rows]

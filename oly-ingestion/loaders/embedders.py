@@ -30,6 +30,14 @@ import logging
 import time
 from abc import ABC, abstractmethod
 
+from shared.constants import (
+    EMBED_BATCH_SIZE,
+    EMBED_COMPAT_REQUEST_TIMEOUT_S,
+    EMBED_REQUEST_ATTEMPTS,
+    EMBED_REQUEST_TIMEOUT_S,
+    EMBED_RETRY_AFTER_MAX_S,
+)
+from shared.retry import backoff_delay, parse_retry_after
 from shared.spend import record_embedding
 
 logger = logging.getLogger(__name__)
@@ -69,10 +77,10 @@ class Embedder(ABC):
 
 
 class _OpenAIStyleEmbedder(Embedder):
-    """Shared body for the OpenAI API and any OpenAI-compatible endpoint."""
+    """Shared body for the OpenAI API and any OpenAI-compatible endpoint.
 
-    BATCH_SIZE = 100          # texts per call (OpenAI allows 2048; smaller keeps long chunks safe)
-    MAX_ATTEMPTS = 3
+    Subclasses build the client with `max_retries=0` and an explicit timeout:
+    the loop in `embed_documents` owns every retry (REFAC-19)."""
 
     def __init__(self, model_name: str, dim: int, client, *, send_dimensions: bool):
         super().__init__(model_name, dim)
@@ -87,22 +95,23 @@ class _OpenAIStyleEmbedder(Embedder):
 
         retryable = (RateLimitError, APITimeoutError, APIConnectionError, InternalServerError)
         out: list[list[float]] = []
-        for i in range(0, len(texts), self.BATCH_SIZE):
-            batch = texts[i:i + self.BATCH_SIZE]
-            logger.info(f"  Embedding batch {i // self.BATCH_SIZE + 1} ({len(batch)} texts)")
-            for attempt in range(self.MAX_ATTEMPTS):
+        for i in range(0, len(texts), EMBED_BATCH_SIZE):
+            batch = texts[i:i + EMBED_BATCH_SIZE]
+            logger.info(f"  Embedding batch {i // EMBED_BATCH_SIZE + 1} ({len(batch)} texts)")
+            for attempt in range(1, EMBED_REQUEST_ATTEMPTS + 1):
                 try:
                     response = self.client.embeddings.create(model=self.model_name, input=batch, **self._kwargs())
                     record_embedding(self.model_name, getattr(response, "usage", None))
                     out.extend(item.embedding for item in response.data)
                     break
                 except retryable as e:
-                    if attempt < self.MAX_ATTEMPTS - 1:
-                        wait = 2 ** attempt
-                        logger.warning(f"  Embedding call failed ({type(e).__name__}), retrying in {wait}s...")
-                        time.sleep(wait)
-                    else:
+                    # no response on a timeout / connection error
+                    retry_after = parse_retry_after(getattr(getattr(e, "response", None), "headers", None))
+                    if attempt == EMBED_REQUEST_ATTEMPTS or (retry_after or 0.0) > EMBED_RETRY_AFTER_MAX_S:
                         raise
+                    wait = backoff_delay(attempt, retry_after, base=1.0)
+                    logger.warning(f"  Embedding call failed ({type(e).__name__}), retrying in {wait:.0f}s...")
+                    time.sleep(wait)
         return fit_dimension(out, self.dim) if out else out
 
 
@@ -115,7 +124,8 @@ class OpenAIEmbedder(_OpenAIStyleEmbedder):
         if not api_key:
             raise ValueError("OPENAI_API_KEY is required for embeddings. Set it in .env or as an environment variable.")
         # text-embedding-3-* accept Matryoshka `dimensions`; older models reject it
-        super().__init__(model_name, dim, OpenAI(api_key=api_key), send_dimensions=model_name.startswith("text-embedding-3"))
+        super().__init__(model_name, dim, OpenAI(api_key=api_key, timeout=EMBED_REQUEST_TIMEOUT_S, max_retries=0),
+                         send_dimensions=model_name.startswith("text-embedding-3"))
 
 
 class OpenAICompatEmbedder(_OpenAIStyleEmbedder):
@@ -129,7 +139,9 @@ class OpenAICompatEmbedder(_OpenAIStyleEmbedder):
         if not base_url:
             raise ValueError("EMBEDDING_BASE_URL is required for EMBEDDING_PROVIDER=openai_compat")
         # `dimensions` is not portable across servers; vectors are fitted client-side instead
-        super().__init__(model_name, dim, OpenAI(api_key=api_key or "none", base_url=base_url), send_dimensions=False)
+        client = OpenAI(api_key=api_key or "none", base_url=base_url,
+                        timeout=EMBED_COMPAT_REQUEST_TIMEOUT_S, max_retries=0)
+        super().__init__(model_name, dim, client, send_dimensions=False)
 
 
 def make_embedder(settings) -> Embedder:

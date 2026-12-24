@@ -5,6 +5,7 @@
 <div class="flex items-center gap-3 mb-6">
   <a href="/admin/jobs" class="text-ink-faint hover:text-ink-700 text-sm">← Jobs</a>
   <h1 class="text-2xl font-bold">Program #{{ program_id }} — Generation Log</h1>
+  <a href="/admin/trace/{{ program_id }}" class="link text-sm">Trace</a>
 </div>
 
 {% if rows %}
@@ -12,14 +13,14 @@
   <table class="w-full text-sm border-collapse">
     <thead>
       <tr class="text-left text-xs text-ink-muted border-b border-line">
-        <th class="pb-2 pr-4 font-medium">Week</th>
-        <th class="pb-2 pr-4 font-medium">Day</th>
-        <th class="pb-2 pr-4 font-medium">Attempt</th>
-        <th class="pb-2 pr-4 font-medium">Status</th>
-        <th class="pb-2 pr-4 font-medium hidden sm:table-cell">Model</th>
-        <th class="pb-2 pr-4 font-medium">Tokens</th>
-        <th class="pb-2 pr-4 font-medium">Cost</th>
-        <th class="pb-2 font-medium">Error</th>
+        <th scope="col" class="pb-2 pr-4 font-medium">Week</th>
+        <th scope="col" class="pb-2 pr-4 font-medium">Day</th>
+        <th scope="col" class="pb-2 pr-4 font-medium">Attempt</th>
+        <th scope="col" class="pb-2 pr-4 font-medium">Status</th>
+        <th scope="col" class="pb-2 pr-4 font-medium hidden sm:table-cell">Model</th>
+        <th scope="col" class="pb-2 pr-4 font-medium">Tokens</th>
+        <th scope="col" class="pb-2 pr-4 font-medium">Cost</th>
+        <th scope="col" class="pb-2 font-medium">Error</th>
       </tr>
     </thead>
     <tbody class="divide-y divide-line-light">
@@ -54,14 +55,14 @@
           —
           {% endif %}
         </td>
-        <td class="py-2 text-xs text-red-600 max-w-xs truncate">
+        <td class="py-2 text-xs text-red-700 max-w-xs truncate">
           {% if row.error_message %}
           <span title="{{ row.error_message }}">{{ row.error_message[:80] }}{% if row.error_message | length > 80 %}…{% endif %}</span>
           {% elif row.validation_errors %}
           {# validation_errors is a TEXT[] — join then truncate CHARS, not the
              first 60 list elements which rendered a Python list repr (audit5 web-L5) #}
           {% set _ve = row.validation_errors | join('; ') %}
-          <span class="text-yellow-600" title="{{ _ve }}">validation: {{ _ve[:60] }}{% if _ve | length > 60 %}…{% endif %}</span>
+          <span class="text-yellow-800" title="{{ _ve }}">validation: {{ _ve[:60] }}{% if _ve | length > 60 %}…{% endif %}</span>
           {% else %}
           <span class="text-ink-ghost">—</span>
           {% endif %}

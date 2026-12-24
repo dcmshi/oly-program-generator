@@ -22,14 +22,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-_HERE = Path(__file__).resolve().parent
-_AGENT = _HERE.parent
-_REPO = _AGENT.parent
-for p in (str(_AGENT),):     # shared/ is installed (CLEAN-5)
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
-from program_audit import (  # noqa: E402
+from program_audit import (
     audit_program,
     audit_summary,
     load_citation_context,
@@ -37,8 +30,8 @@ from program_audit import (  # noqa: E402
     session_plans_from_log,
 )
 
-from shared.config import Settings  # noqa: E402
-from shared.db import execute, fetch_all, get_connection  # noqa: E402
+from shared.config import Settings
+from shared.db import execute, fetch_all, get_connection
 
 
 def audit_stored_program(conn, program_id: int) -> dict | None:

@@ -25,7 +25,6 @@ Usage (from oly-ingestion/):
 """
 
 import argparse
-import hashlib
 import json
 import logging
 import re
@@ -36,17 +35,15 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent))
+from paths import INGESTION_DIR, SOURCES_DIR
+
+from shared.hashing import text_sha256
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-HERE = Path(__file__).parent
-REFERENCE = HERE / "eval_refs" / "template_parse_reference.json"
-SECTIONS = HERE / "sources" / "eval" / "template_sections.json"
-
-
-def sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+REFERENCE = INGESTION_DIR / "eval_refs" / "template_parse_reference.json"
+SECTIONS = SOURCES_DIR / "eval" / "template_sections.json"
 
 
 # ── Building the fixed sections ──────────────────────────────
@@ -96,7 +93,7 @@ def build_sections(reference: dict) -> list[dict]:
         if ref["ordinal"] >= len(programs):
             raise SystemExit(f"{ref['id']}: {prefix!r} has only {len(programs)} program sections")
         text = programs[ref["ordinal"]]
-        out.append({"id": ref["id"], "sha256": sha256(text), "text": text})
+        out.append({"id": ref["id"], "sha256": text_sha256(text), "text": text})
     return out
 
 
@@ -190,12 +187,10 @@ def run_model(model: str, sections: list[dict], reference: dict, checkpoint=None
 
     from shared.llm import (
         LLMRefusal,
-        billed_cost,
         create_llm_client,
-        estimate_cost,
         is_refusal,
         message_text,
-        served_tier,
+        response_cost,
         usage_tokens,
     )
 
@@ -214,7 +209,7 @@ def run_model(model: str, sections: list[dict], reference: dict, checkpoint=None
 
         def on_message(msg, usage=usage):
             u = usage_tokens(msg.usage)
-            billed = billed_cost(msg.usage)
+            cost, billed = response_cost(msg, model_id)
             usage["calls"] += 1
             usage["stops"].append(str(getattr(msg, "stop_reason", None)))
             try:
@@ -223,11 +218,8 @@ def run_model(model: str, sections: list[dict], reference: dict, checkpoint=None
                 usage["declined"] += 1
             usage["input"] += u["input"]
             usage["output"] += u["output"]
-            if billed is None:
-                usage["billed"] = False
-            usage["cost"] += billed if billed is not None else estimate_cost(
-                u["input"], u["output"], model_id, service_tier=served_tier(msg.usage),
-                cache_read_tokens=u["cache_read"], cache_creation_tokens=u["cache_creation"])
+            usage["billed"] = usage["billed"] and billed
+            usage["cost"] += cost
 
         errors: list[str] = []
         t0 = time.perf_counter()
@@ -292,6 +284,8 @@ def main() -> None:
                     help="with --out: continue an aborted run — sections in <out>.partial.jsonl are not re-sent")
     ap.add_argument("--rescore", type=Path, help="re-score a saved --out file against the current reference")
     args = ap.parse_args()
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
 
     reference = json.loads(REFERENCE.read_text(encoding="utf-8"))
     if args.build:

@@ -32,10 +32,16 @@ from pathlib import Path
 import psycopg2
 
 sys.path.insert(0, str(Path(__file__).parent))
+from cli_mode import add_write_flags, print_mode
 from config import Settings
 
 from shared import spend
-from shared.constants import RELABEL_MAX_TOKENS
+from shared.constants import (
+    RELABEL_BATCH_SIZE,
+    RELABEL_MAX_TOKENS,
+    RELABEL_MIN_CONFIDENCE,
+    RELABEL_PASSAGE_CHARS,
+)
 from shared.llm import (
     BatchRequestFailed,
     create_llm_client,
@@ -54,9 +60,9 @@ logger = logging.getLogger(__name__)
 
 from shared.schema_enums import CHUNK_TYPES  # mirrors the DB enum; test_schema_enums asserts it
 
-DEFAULT_BATCH_SIZE = 10
-DEFAULT_MIN_CONFIDENCE = 0.6
-PASSAGE_CHARS = 1500  # enough to decide the type; keeps the batch under ~4k input tokens
+DEFAULT_BATCH_SIZE = RELABEL_BATCH_SIZE
+DEFAULT_MIN_CONFIDENCE = RELABEL_MIN_CONFIDENCE
+PASSAGE_CHARS = RELABEL_PASSAGE_CHARS
 
 RELABEL_PROMPT = """\
 You label passages from Olympic weightlifting coaching literature with exactly ONE content type.
@@ -279,11 +285,11 @@ def relabel(
     return transitions
 
 
-if __name__ == "__main__":
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Relabel knowledge_chunks.chunk_type with an LLM (RAG-H2)")
     parser.add_argument("--source-id", type=int, help="Limit to one source")
     parser.add_argument("--min-id", type=int, default=0, help="Only chunks with id >= N (relabel just the new rows after an ingest)")
-    parser.add_argument("--dry-run", action="store_true", help="Show the distribution shift without writing")
+    add_write_flags(parser, dry_run_help="Show the distribution shift without writing")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--min-confidence", type=float, default=DEFAULT_MIN_CONFIDENCE,
                         help="Only rewrite when the model's confidence is at least this (default 0.6)")
@@ -295,7 +301,12 @@ if __name__ == "__main__":
     parser.add_argument("--judge", choices=("llm", "jev"), default="llm",
                         help="llm = the light model (default); jev = TypeSafe's Jev, calibrated confidence, "
                              "~$0.08 for the corpus (needs TYPESAFE_API_KEY)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    print_mode(not args.dry_run, "knowledge_chunks.chunk_type", how="--dry-run to preview")
     spend.track_cli()                    # COST-2: prints what the run paid at exit
     relabel(args.source_id, args.dry_run, args.batch_size, args.min_confidence, args.model, args.limit,
             use_batch=args.batch, judge=args.judge, min_id=args.min_id)
+
+
+if __name__ == "__main__":
+    main()

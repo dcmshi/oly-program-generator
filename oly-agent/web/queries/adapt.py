@@ -15,13 +15,14 @@ from redose import (
     redose_for_maxes,
     summarize,
 )
-from web.async_db import async_execute, async_fetch_all, async_fetch_one
+from web.async_db import async_execute, async_fetch_all
 
 from shared.exercise_mapping import COMP_LIFT_REFS
+from shared.timeutil import today_in_tz
 
 _REMAINING_ROWS = """
     SELECT se.id, se.exercise_name, se.sets, se.reps, se.intensity_pct,
-           se.intensity_reference, se.absolute_weight_kg,
+           se.intensity_reference, se.absolute_weight_kg, se.complex_id,
            ps.week_number, ps.day_number
     FROM session_exercises se
     JOIN program_sessions ps ON ps.id = se.session_id
@@ -32,19 +33,35 @@ _REMAINING_ROWS = """
 
 
 async def remaining_rows(conn, program_id: int) -> list[dict]:
-    return await async_fetch_all(conn, _REMAINING_ROWS, program_id)
+    """The unlogged sessions' exercises, each complex with its definition as
+    `complex` so `redose.apply_adaptation` judges it by its components (BUG-27)."""
+    rows = [dict(r) for r in await async_fetch_all(conn, _REMAINING_ROWS, program_id)]
+    complex_ids = sorted({r["complex_id"] for r in rows if r.get("complex_id")})
+    if complex_ids:
+        defs = {c["id"]: dict(c) for c in await async_fetch_all(
+            conn,
+            "SELECT id, name, intensity_reference, exercises_ordered"
+            " FROM exercise_complexes WHERE id = ANY($1::int[])",
+            complex_ids,
+        )}
+        for r in rows:
+            if r.get("complex_id") in defs:
+                r["complex"] = defs[r["complex_id"]]
+    return rows
 
 
 async def effective_maxes(conn, athlete_id: int, phase: str | None) -> dict[str, float]:
     """The maxes generation would use today: recorded + estimated, with the
     goal's targets in realization (`weight_resolver.apply_projected_maxes`)."""
+    from web.queries.dashboard import get_athlete_timezone
     from web.queries.profile import get_active_goal
     from web.queries.program import get_athlete_maxes
     from weight_resolver import apply_projected_maxes, build_maxes_dict
 
     rows = await get_athlete_maxes(conn, athlete_id)
     maxes = build_maxes_dict([{"name": r["exercise_name"], "weight_kg": r["weight_kg"]} for r in rows])
-    return apply_projected_maxes(maxes, await get_active_goal(conn, athlete_id), phase or "")
+    return apply_projected_maxes(maxes, await get_active_goal(conn, athlete_id), phase or "",
+                                 today=today_in_tz(await get_athlete_timezone(conn, athlete_id)))
 
 
 def _last_adapted_log_id(program: dict) -> int:
@@ -112,23 +129,24 @@ async def preview(conn, program: dict) -> dict:
 async def apply_changes(conn, program_id: int, changes: list[RowChange]) -> int:
     """Write the changes, each only while its session is still unlogged and
     the program still active. Returns the number of rows written."""
-    written = 0
-    for c in changes:
-        row = await async_fetch_one(
-            conn,
-            """
-            UPDATE session_exercises se
-               SET intensity_pct = $2, sets = $3, absolute_weight_kg = $4
-              FROM program_sessions ps, generated_programs gp
-             WHERE se.id = $1 AND ps.id = se.session_id AND gp.id = ps.program_id
-               AND gp.id = $5 AND gp.status = 'active'
-               AND NOT EXISTS (SELECT 1 FROM training_logs tl WHERE tl.session_id = ps.id)
-            RETURNING se.id
-            """,
-            c.id, c.new_pct, c.new_sets, c.new_kg, program_id,
-        )
-        written += row is not None
-    return written
+    if not changes:
+        return 0
+    rows = await async_fetch_all(
+        conn,
+        """
+        UPDATE session_exercises se
+           SET intensity_pct = c.pct, sets = c.sets, absolute_weight_kg = c.kg
+          FROM unnest($2::int[], $3::numeric[], $4::int[], $5::numeric[]) AS c(id, pct, sets, kg),
+               program_sessions ps, generated_programs gp
+         WHERE se.id = c.id AND ps.id = se.session_id AND gp.id = ps.program_id
+           AND gp.id = $1 AND gp.status = 'active'
+           AND NOT EXISTS (SELECT 1 FROM training_logs tl WHERE tl.session_id = ps.id)
+        RETURNING se.id
+        """,
+        program_id, [c.id for c in changes], [c.new_pct for c in changes],
+        [c.new_sets for c in changes], [c.new_kg for c in changes],
+    )
+    return len(rows)
 
 
 async def record(conn, program_id: int, changes: list[RowChange],

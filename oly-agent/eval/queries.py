@@ -35,14 +35,7 @@ the production session search does. Queries without it search unpenalised,
 as their production twins do.
 """
 
-import sys
-from pathlib import Path
 
-_AGENT = Path(__file__).resolve().parent.parent
-_REPO = _AGENT.parent
-for p in (str(_REPO), str(_AGENT), str(_REPO / "oly-ingestion")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
 
 from demographics import athlete_populations
 from models import AthleteContext, ProgramPlan, SessionTemplate, WeekTarget
@@ -93,7 +86,7 @@ def _plan(phase: str, level: str = EVAL_LEVEL, week: int = 1) -> tuple[ProgramPl
                     is_deload=target["is_deload"])
     plan = ProgramPlan(phase=phase, duration_weeks=EVAL_DURATION_WEEKS, sessions_per_week=EVAL_SESSIONS_PER_WEEK,
                        deload_week=EVAL_DELOAD_WEEK, weekly_targets=[wt], session_templates=templates,
-                       active_principles=[], supporting_chunks=[])
+                       active_principles=[])
     return plan, wt
 
 

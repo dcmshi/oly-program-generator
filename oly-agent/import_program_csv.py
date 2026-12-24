@@ -56,7 +56,7 @@ import program_store
 
 from shared.config import Settings
 from shared.constants import STORABLE_INTENSITY_PCT_MAX
-from shared.db import execute, execute_returning, fetch_all, fetch_one, get_connection
+from shared.db import athlete_today, execute, execute_returning, fetch_all, fetch_one, get_connection
 from shared.exercise_aliases import (  # noqa: F401 — re-exported for import_program_md and the tests
     EXACT_ALIASES,
     SUBSTRING_ALIASES,
@@ -65,6 +65,8 @@ from shared.exercise_aliases import (  # noqa: F401 — re-exported for import_p
     intensity_reference_for,
 )
 from shared.exercise_mapping import COMP_LIFT_REFS
+from shared.program_sql import DELETE_GRADES, psycopg, psycopg_params
+from shared.timeutil import today_in_tz
 
 logger = logging.getLogger(__name__)
 
@@ -235,7 +237,7 @@ def parse_exercise_row(row: list[str], pair_end: int) -> list[Prescription]:
 def _to_int(cell: str) -> int | None:
     try:
         return int(float(cell.strip()))
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, OverflowError):      # OverflowError: "1e999" → inf
         return None
 
 
@@ -328,7 +330,7 @@ def session_label(week: Week, day: Day) -> str:
 def focus_area(day: Day) -> str | None:
     for ex in day.exercises:
         if ex.intensity_reference in COMP_LIFT_REFS:
-            return "snatch" if ex.intensity_reference == "snatch" else "clean"
+            return ex.intensity_reference.split("_")[0]          # clean_and_jerk → clean
     for ex in day.exercises:
         if ex.intensity_reference:
             return ex.intensity_reference.split("_")[0]
@@ -372,6 +374,7 @@ def delete_import(conn, program_ids: list[int]) -> None:
         DELETE FROM training_logs WHERE session_id IN (
             SELECT id FROM program_sessions WHERE program_id = ANY(%s))
     """, (program_ids,))
+    execute(conn, psycopg(DELETE_GRADES), psycopg_params(program_ids, None))
     execute(conn, "DELETE FROM generated_programs WHERE id = ANY(%s)", (program_ids,))
 
 
@@ -405,7 +408,7 @@ def write_program(conn, athlete_id: int, program: ParsedProgram, *, name: str, p
         sessions_per_week=program.sessions_per_week, start_date=start_date, end_date=end_date,
         athlete=athlete, maxes_snapshot=maxes,
         generation_params={"source": source, "file": source_name, "model": None,
-                           "imported_on": date.today().isoformat()},
+                           "imported_on": today_in_tz(athlete.get("timezone")).isoformat()},
         rationale=rationale if rationale is not None else rationale_text(program, source_name),
     )
 
@@ -493,6 +496,8 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
     program = load_program_csv(args.file)
+    from program_import import exit_unless_storable  # imports this module
+    exit_unless_storable("csv", program)
     source_name = args.file.name
     settings = Settings()
     conn = get_connection(settings.database_url)
@@ -511,7 +516,7 @@ def main(argv: list[str] | None = None) -> int:
         if previous:
             delete_import(conn, previous)
             logger.info(f"Deleted previous import(s) {previous}")
-        start = args.start_date or (date.today() - timedelta(days=7 * len(program.weeks)))
+        start = args.start_date or (athlete_today(conn, args.athlete_id) - timedelta(days=7 * len(program.weeks)))
         program_id = write_program(
             conn, args.athlete_id, program, name=args.name, phase=args.phase, start_date=start,
             source_name=source_name, log_as_completed=args.log_as_completed, make_rate=args.make_rate,

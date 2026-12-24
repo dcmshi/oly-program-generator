@@ -18,26 +18,27 @@ from shared.constants import (
     ADVANCE_MIN_ADHERENCE_PCT,
     ADVANCE_MIN_MAKE_RATE,
     MAKE_RATE_TREND_THRESHOLD,
+    OUTCOME_FEEDBACK_NOTES_MAX,
     RPE_TREND_THRESHOLD,
+    TREND_MIN_VALUES,
+    TREND_WINDOW,
 )
-from shared.db import execute, fetch_all, fetch_one
+from shared.db import athlete_today, execute, fetch_all, fetch_one, plain_row
 from shared.exercise_mapping import COMP_LIFT_REFS, to_intensity_ref
 
 logger = logging.getLogger(__name__)
 
 
-def compute_outcome(program_id: int, athlete_id: int, conn) -> ProgramOutcome:
-    """Compute outcome metrics when a program completes.
+# ── The queries behind compute_outcome (REFAC-39) ─────────────
 
-    Queries training logs vs prescriptions to compute:
-    - Max progression (before vs after)
-    - Session adherence
-    - RPE deviation (actual vs target)
-    - Make rate on competition lifts
+def _rows(conn, query: str, params) -> list[dict]:
+    """Rows with NUMERIC as float: float − Decimal raises in
+    phase_progression.compute_load_deltas (BUG-11)."""
+    return [plain_row(r) for r in fetch_all(conn, query, params)]
 
-    Also promotes any new maxes found in training logs to athlete_maxes.
-    """
-    # ── Session adherence ─────────────────────────────────────
+
+def _session_counts(conn, program_id: int) -> tuple[int, int]:
+    """(sessions prescribed, sessions with a training log)."""
     sessions_prescribed = fetch_one(
         conn,
         "SELECT COUNT(*) AS cnt FROM program_sessions WHERE program_id = %s",
@@ -55,10 +56,12 @@ def compute_outcome(program_id: int, athlete_id: int, conn) -> ProgramOutcome:
         (program_id,),
     )["cnt"]  # ty: ignore[not-subscriptable] — COUNT(*) always returns a row
 
-    adherence_pct = (sessions_completed / sessions_prescribed * 100) if sessions_prescribed else 0.0
+    return sessions_prescribed, sessions_completed
 
-    # ── RPE deviation (actual - target) ───────────────────────
-    rpe_rows = fetch_all(
+
+def _rpe_deviations(conn, program_id: int) -> list[float]:
+    """Actual − target RPE of every logged exercise that has both, in program order."""
+    rows = _rows(
         conn,
         """
         SELECT tle.rpe - se.rpe_target AS deviation
@@ -71,15 +74,13 @@ def compute_outcome(program_id: int, athlete_id: int, conn) -> ProgramOutcome:
         """,
         (program_id,),
     )
-    # psycopg2 returns NUMERIC as Decimal, and float − Decimal raises in
-    # phase_progression.compute_load_deltas (BUG-11): convert every row value.
-    rpe_deviations = [float(r["deviation"]) for r in rpe_rows]
-    avg_rpe_deviation = (
-        sum(rpe_deviations) / len(rpe_deviations) if rpe_deviations else 0.0
-    )
+    return [r["deviation"] for r in rows]
 
-    # ── Make rate on competition lifts ────────────────────────
-    make_rows = fetch_all(
+
+def _make_rates(conn, program_id: int) -> list[tuple[str, float]]:
+    """(intensity_reference, make rate) of every competition-lift row with a
+    logged make rate, in program order."""
+    rows = _rows(
         conn,
         """
         SELECT tle.make_rate, se.intensity_reference
@@ -93,25 +94,12 @@ def compute_outcome(program_id: int, athlete_id: int, conn) -> ProgramOutcome:
         """,
         (program_id, list(COMP_LIFT_REFS)),
     )
-    # No make rate logged → None, not 0.0: the field is optional in the log
-    # form, and a 0 % reading would repeat the phase, cut the next ceiling and
-    # hold the macrocycle. Readers skip the make-rate test on None (DOG-2h).
-    make_rates = [float(r["make_rate"]) for r in make_rows]
-    avg_make_rate = (
-        sum(make_rates) / len(make_rates) if make_rates else None
-    )
+    return [(r["intensity_reference"], r["make_rate"]) for r in rows]
 
-    # Per-lift make rate breakdown
-    lift_buckets: dict[str, list[float]] = {}
-    for r, rate in zip(make_rows, make_rates, strict=True):
-        lift_buckets.setdefault(r["intensity_reference"], []).append(rate)
-    make_rate_by_lift = {
-        ref: round(sum(vals) / len(vals), 2)
-        for ref, vals in sorted(lift_buckets.items())
-    }
 
-    # ── Volume signal ─────────────────────────────────────────
-    weekly_reps_rows = fetch_all(
+def _avg_weekly_reps(conn, program_id: int) -> float:
+    """Logged reps per week, averaged over the weeks with any (a NULL week counts as 0)."""
+    rows = _rows(
         conn,
         """
         SELECT ps.week_number,
@@ -133,28 +121,13 @@ def compute_outcome(program_id: int, athlete_id: int, conn) -> ProgramOutcome:
         """,
         (program_id,),
     )
-    avg_weekly_reps = (
-        sum(float(r["weekly_reps"] or 0) for r in weekly_reps_rows) / len(weekly_reps_rows)
-        if weekly_reps_rows else 0.0
-    )
+    return sum(r["weekly_reps"] or 0 for r in rows) / len(rows) if rows else 0.0
 
-    # ── RPE trend ─────────────────────────────────────────────
-    rpe_trend = _compute_trend(rpe_deviations[-6:])
-    make_rate_trend = _compute_trend(
-        make_rates[-6:],
-        invert=False,
-        threshold=MAKE_RATE_TREND_THRESHOLD,
-    )
 
-    # ── Max delta (before vs after) ───────────────────────────
-    program_row = fetch_one(
-        conn,
-        "SELECT maxes_snapshot, created_at FROM generated_programs WHERE id = %s",
-        (program_id,),
-    )
-    maxes_before = program_row.get("maxes_snapshot", {}) if program_row else {}
-
-    current_maxes_rows = fetch_all(
+def _maxes_delta(conn, athlete_id: int, maxes_before: dict) -> dict[str, float]:
+    """{display name: kg gained} for every lift in the program's maxes_snapshot
+    whose current max differs from it."""
+    rows = _rows(
         conn,
         """
         SELECT e.name, am.weight_kg
@@ -164,20 +137,21 @@ def compute_outcome(program_id: int, athlete_id: int, conn) -> ProgramOutcome:
         """,
         (athlete_id,),
     )
-    maxes_after = {r["name"]: float(r["weight_kg"]) for r in current_maxes_rows}
-
     maxes_delta: dict[str, float] = {}
-    for name, after_kg in maxes_after.items():
+    for r in rows:
         # maxes_snapshot is keyed by intensity_reference (build_maxes_dict);
-        # current_maxes_rows are keyed by display name — normalize to compare.
-        before_kg = maxes_before.get(to_intensity_ref(name))
+        # these rows are keyed by display name — normalize to compare.
+        before_kg = maxes_before.get(to_intensity_ref(r["name"]))
         if before_kg is not None:
-            delta = after_kg - float(before_kg)
+            delta = r["weight_kg"] - float(before_kg)
             if delta != 0:
-                maxes_delta[name] = delta
+                maxes_delta[r["name"]] = delta
+    return maxes_delta
 
-    # ── Collect athlete feedback ──────────────────────────────
-    feedback_rows = fetch_all(
+
+def _athlete_notes(conn, program_id: int) -> str | None:
+    """The newest OUTCOME_FEEDBACK_NOTES_MAX session notes, joined; None without any."""
+    rows = fetch_all(
         conn,
         """
         SELECT tl.athlete_notes
@@ -185,23 +159,55 @@ def compute_outcome(program_id: int, athlete_id: int, conn) -> ProgramOutcome:
         JOIN program_sessions ps ON tl.session_id = ps.id
         WHERE ps.program_id = %s AND tl.athlete_notes IS NOT NULL
         ORDER BY tl.log_date DESC
-        LIMIT 5
+        LIMIT %s
         """,
-        (program_id,),
+        (program_id, OUTCOME_FEEDBACK_NOTES_MAX),
     )
-    athlete_feedback = (
-        " | ".join(r["athlete_notes"] for r in feedback_rows) if feedback_rows else None
-    )
+    return " | ".join(r["athlete_notes"] for r in rows) if rows else None
 
-    # ── Phase progression verdict ─────────────────────────────
-    phase_row = fetch_one(
-        conn,
-        "SELECT phase FROM generated_programs WHERE id = %s",
-        (program_id,),
-    )
-    prev_phase = phase_row["phase"] if phase_row else None
+
+def compute_outcome(program_id: int, athlete_id: int, conn) -> ProgramOutcome:
+    """Compute outcome metrics when a program completes.
+
+    Compares the training logs with the prescriptions: session adherence, RPE
+    deviation (actual − target) and make rate on the competition lifts, each
+    with its trend, weekly reps, max progression (the program's maxes_snapshot
+    vs the current maxes), the athlete's notes, and the phase verdict.
+    Read-only: `save_outcome` stores the result, and new maxes are promoted
+    when a set is logged, not here.
+    """
+    program = fetch_one(
+        conn, "SELECT phase, maxes_snapshot FROM generated_programs WHERE id = %s", (program_id,)) or {}
+
+    sessions_prescribed, sessions_completed = _session_counts(conn, program_id)
+    adherence_pct = (sessions_completed / sessions_prescribed * 100) if sessions_prescribed else 0.0
+
+    # No RPE logged → None, not 0.0: "✓ As prescribed" stores no RPE, and 0.0
+    # would read as "exactly on target". Readers skip the RPE test on None.
+    rpe_deviations = _rpe_deviations(conn, program_id)
+    avg_rpe_deviation = sum(rpe_deviations) / len(rpe_deviations) if rpe_deviations else None
+
+    # No make rate logged → None, not 0.0: the field is optional in the log
+    # form, and a 0 % reading would repeat the phase, cut the next ceiling and
+    # hold the macrocycle. Readers skip the make-rate test on None (DOG-2h).
+    logged_rates = _make_rates(conn, program_id)
+    make_rates = [rate for _, rate in logged_rates]
+    avg_make_rate = sum(make_rates) / len(make_rates) if make_rates else None
+    by_lift: dict[str, list[float]] = {}
+    for ref, rate in logged_rates:
+        by_lift.setdefault(ref, []).append(rate)
+    make_rate_by_lift = {ref: round(sum(vals) / len(vals), 2) for ref, vals in sorted(by_lift.items())}
+
+    avg_weekly_reps = _avg_weekly_reps(conn, program_id)
+    maxes_delta = _maxes_delta(conn, athlete_id, program.get("maxes_snapshot") or {})
+
+    # Round first (BUG-74): plan reads the stored, rounded summary, so a verdict
+    # on the raw values could disagree with it at a threshold (69.96 % adherence).
+    adherence_pct = round(adherence_pct, 1)
+    avg_rpe_deviation = round(avg_rpe_deviation, 2) if avg_rpe_deviation is not None else None
+    avg_make_rate = round(avg_make_rate, 2) if avg_make_rate is not None else None
     phase_verdict = _compute_phase_verdict(
-        prev_phase, adherence_pct, avg_make_rate, avg_rpe_deviation
+        program.get("phase"), adherence_pct, avg_make_rate, avg_rpe_deviation
     )
 
     outcome = ProgramOutcome(
@@ -210,21 +216,21 @@ def compute_outcome(program_id: int, athlete_id: int, conn) -> ProgramOutcome:
         maxes_delta=maxes_delta,
         sessions_prescribed=sessions_prescribed,
         sessions_completed=sessions_completed,
-        adherence_pct=round(adherence_pct, 1),
-        avg_rpe_deviation=round(avg_rpe_deviation, 2),
-        avg_make_rate=round(avg_make_rate, 2) if avg_make_rate is not None else None,
+        adherence_pct=adherence_pct,
+        avg_rpe_deviation=avg_rpe_deviation,
+        avg_make_rate=avg_make_rate,
         make_rate_by_lift=make_rate_by_lift,
         phase_verdict=phase_verdict,
         avg_weekly_reps=round(avg_weekly_reps, 1),
-        rpe_trend=rpe_trend,
-        make_rate_trend=make_rate_trend,
-        athlete_feedback=athlete_feedback,
+        rpe_trend=_compute_trend(rpe_deviations[-TREND_WINDOW:]),
+        make_rate_trend=_compute_trend(make_rates[-TREND_WINDOW:], threshold=MAKE_RATE_TREND_THRESHOLD),
+        athlete_feedback=_athlete_notes(conn, program_id),
     )
 
     logger.info(
         f"Program {program_id} outcome: "
         f"adherence={adherence_pct:.0f}%, "
-        f"avg_rpe_dev={avg_rpe_deviation:+.2f}, "
+        f"avg_rpe_dev={_deviation(avg_rpe_deviation)}, "
         f"avg_make_rate={_pct(avg_make_rate)}, "
         f"maxes_delta={maxes_delta}"
     )
@@ -236,7 +242,8 @@ def save_outcome(outcome: ProgramOutcome, conn):
 
     Builds and validates an OutcomeSummary model before serialising — any
     schema mismatch raises immediately rather than silently storing bad data
-    that would corrupt future planning decisions.
+    that would corrupt future planning decisions. The program ends on the
+    athlete's local today.
     """
     summary = OutcomeSummary(
         adherence_pct=outcome.adherence_pct,
@@ -258,10 +265,10 @@ def save_outcome(outcome: ProgramOutcome, conn):
         """
         UPDATE generated_programs
         SET outcome_summary = %s, status = 'completed',
-            end_date = CURRENT_DATE, updated_at = NOW()
+            end_date = %s, updated_at = NOW()
         WHERE id = %s
         """,
-        (summary.model_dump_json(), outcome.program_id),
+        (summary.model_dump_json(), athlete_today(conn, outcome.athlete_id), outcome.program_id),
     )
     conn.commit()
     logger.info(f"Saved outcome for program {outcome.program_id}")
@@ -280,11 +287,16 @@ def _pct(rate: float | None) -> str:
     return "not logged" if rate is None else f"{rate:.0%}"
 
 
+def _deviation(rpe: float | None) -> str:
+    """A signed RPE deviation; "not logged" for None."""
+    return "not logged" if rpe is None else f"{rpe:+.2f}"
+
+
 def _compute_phase_verdict(
     prev_phase: str | None,
     adherence_pct: float,
     avg_make_rate: float | None,
-    avg_rpe_deviation: float,
+    avg_rpe_deviation: float | None,
 ) -> dict:
     """Report what phase comes next and why.
 
@@ -293,8 +305,10 @@ def _compute_phase_verdict(
     to the athlete can't disagree with the program actually generated (A-H3).
     ``avg_make_rate is None`` (nothing logged) makes the make-rate check a
     skipped, neutral check — the same rule decide_next_phase applies (DOG-2h).
+    So does ``avg_rpe_deviation is None`` for the RPE check.
     """
     make_logged = avg_make_rate is not None
+    rpe_logged = avg_rpe_deviation is not None
     checks: list[dict[str, Any]] = [
         {
             "metric":    "Adherence",
@@ -313,10 +327,11 @@ def _compute_phase_verdict(
         },
         {
             "metric":    "RPE deviation",
-            "value":     round(avg_rpe_deviation, 2),
-            "display":   f"{avg_rpe_deviation:+.2f}",
+            "value":     round(avg_rpe_deviation, 2) if rpe_logged else None,
+            "display":   _deviation(avg_rpe_deviation),
             "threshold": f"≤ +{ADVANCE_MAX_RPE_DEVIATION:.1f}",
-            "passed":    avg_rpe_deviation <= ADVANCE_MAX_RPE_DEVIATION,
+            "passed":    not rpe_logged or avg_rpe_deviation <= ADVANCE_MAX_RPE_DEVIATION,
+            "skipped":   not rpe_logged,
         },
     ]
 
@@ -332,7 +347,7 @@ def _compute_phase_verdict(
             "realization_rebuild": "Realization complete — rebuilding with Accumulation",
             "advanced":            "All thresholds met — phase advanced",
             "at_top":              "Already at highest phase",
-            "rpe_held":            f"RPE deviation too high ({avg_rpe_deviation:+.2f}) — "
+            "rpe_held":            f"RPE deviation too high ({_deviation(avg_rpe_deviation)}) — "
                                    f"phase held despite good adherence and make rate",
         }[status]
 
@@ -362,7 +377,7 @@ def _compute_trend(
     must match the metric's scale (whole points for RPE, ~0.07 for 0-1 make
     rates, else a real make-rate decline is misreported as "stable").
     """
-    if len(values) < 3:
+    if len(values) < TREND_MIN_VALUES:
         return "stable"
     first_half = values[: len(values) // 2]
     second_half = values[len(values) // 2 :]

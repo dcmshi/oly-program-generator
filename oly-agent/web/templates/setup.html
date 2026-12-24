@@ -4,43 +4,39 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Create Account — Oly Agent</title>
-  <link rel="stylesheet" href="/static/tailwind.css">
-  <link rel="stylesheet" href="/static/fonts.css">
+  <link rel="stylesheet" href="{{ static_url('tailwind.css') }}">
+  <link rel="stylesheet" href="{{ static_url('fonts.css') }}">
 </head>
 <body class="text-ink min-h-screen py-12">
+{% import "partials/logo.html" as brand %}
+{% import "partials/forms.html" as forms %}
+{% set unit = 'lb' if form.get('weight_unit') == 'lb' else 'kg' %}
+{# UX-34: the fields a first program can do without sit in two closed groups;
+   a group opens when one of its fields has an error #}
+{% set training_fields = ['email', 'height_cm', 'training_age_years', 'session_duration_minutes', 'lift_emphasis', 'competition_experience'] %}
+{% set goal_fields = ['goal_type', 'competition_date', 'target_snatch_kg', 'target_cj_kg'] %}
 
-  <div class="max-w-2xl mx-auto px-4">
+  <main class="max-w-2xl mx-auto px-4">
 
     <!-- Header -->
     <div class="text-center mb-8">
       <a href="/" class="flex items-center justify-center gap-3 text-2xl font-bold tracking-tight">
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 92 28" fill="none" class="h-9 w-auto">
-          <rect x="0" y="13" width="92" height="2" rx="1" fill="#94A3B8"/>
-          <rect x="2"  y="10" width="4" height="8"  rx="0.75" fill="#22C55E"/>
-          <rect x="6"  y="8"  width="5" height="12" rx="1"    fill="#FBBF24"/>
-          <rect x="11" y="6"  width="5" height="16" rx="1"    fill="#3B82F6"/>
-          <rect x="16" y="4"  width="5" height="20" rx="1"    fill="#EF4444"/>
-          <rect x="21" y="8"  width="4" height="12" rx="1"    fill="#64748B"/>
-          <rect x="67" y="8"  width="4" height="12" rx="1"    fill="#64748B"/>
-          <rect x="71" y="4"  width="5" height="20" rx="1"    fill="#EF4444"/>
-          <rect x="76" y="6"  width="5" height="16" rx="1"    fill="#3B82F6"/>
-          <rect x="81" y="8"  width="5" height="12" rx="1"    fill="#FBBF24"/>
-          <rect x="86" y="10" width="4" height="8"  rx="0.75" fill="#22C55E"/>
-        </svg>
+        {{ brand.logo(size='h-9') }}
         Oly Agent
       </a>
-      <p class="text-ink-muted text-sm mt-2">
-        Already have an account?
+      <h1 class="text-2xl font-bold mt-4">Create your account</h1>
+      <p class="text-ink-muted text-sm mt-1">
+        Already have one?
         <a href="/login" class="text-ink font-medium hover:underline">Sign in</a>
       </p>
     </div>
 
     {% if errors %}
-    <div class="mb-6 bg-red-50 border border-red-200 rounded-xl p-4">
+    <div role="alert" class="mb-6 bg-red-50 border border-red-200 rounded-xl p-4">
       <p class="text-sm font-semibold text-red-800 mb-2">Please fix the following:</p>
       <ul class="space-y-1">
-        {% for e in errors %}
-        <li class="text-sm text-red-700">• {{ e }}</li>
+        {% for field, message in errors %}
+        <li class="text-sm text-red-700">• <a href="#{{ field }}" class="hover:underline">{{ message }}</a></li>
         {% endfor %}
       </ul>
     </div>
@@ -51,140 +47,96 @@
       <!-- ── Account ─────────────────────────────────────────── -->
       <div class="bg-paper rounded-xl border border-line shadow-sm p-6">
         <h2 class="font-semibold text-ink mb-4">Account</h2>
-        <div class="grid grid-cols-1 gap-4">
-
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div class="sm:col-span-2">
+            {{ forms.input(field_errors, 'username', 'Username', form.get('username', ''), required=true, maxlength=100, autocomplete='username') }}
+          </div>
           <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="username">Username <span class="text-red-500">*</span></label>
-            <input type="text" name="username" id="username" value="{{ form.get('username','') }}"
-                   required maxlength="100" autocomplete="username"
-                   class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+            {{ forms.input(field_errors, 'password', 'Password', type='password', required=true, hint='Min. 8 characters', minlength=8, autocomplete='new-password') }}
           </div>
-
-          <div class="grid grid-cols-2 gap-4">
-            <div>
-              <label class="block text-xs font-medium text-ink-sec mb-1" for="password">Password <span class="text-red-500">*</span></label>
-              <input type="password" name="password" id="password" required minlength="8" autocomplete="new-password"
-                     class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
-              <p class="text-xs text-ink-faint mt-1">Min. 8 characters</p>
-            </div>
-            <div>
-              <label class="block text-xs font-medium text-ink-sec mb-1" for="confirm_password">Confirm password <span class="text-red-500">*</span></label>
-              <input type="password" name="confirm_password" id="confirm_password" required minlength="8" autocomplete="new-password"
-                     class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
-            </div>
-          </div>
-
           <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="email">Email <span class="text-ink-faint">(optional)</span></label>
-            <input type="email" name="email" id="email" value="{{ form.get('email','') }}" maxlength="300"
-                   class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+            {{ forms.input(field_errors, 'confirm_password', 'Confirm password', type='password', required=true, minlength=8, autocomplete='new-password') }}
           </div>
-
         </div>
       </div>
 
       <!-- ── Profile ─────────────────────────────────────────── -->
       <div class="bg-paper rounded-xl border border-line shadow-sm p-6">
-        <h2 class="font-semibold text-ink mb-4">Profile</h2>
-        <div class="grid grid-cols-2 gap-4">
+        <h2 class="font-semibold text-ink mb-1">About you</h2>
+        <p class="text-xs text-ink-faint mb-4">Your level and days per week shape the program most. Age, sex and bodyweight refine it.</p>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
 
-          <div class="col-span-2">
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="name">Full name <span class="text-red-500">*</span></label>
-            <input type="text" name="name" id="name" value="{{ form.get('name','') }}"
-                   required maxlength="200"
-                   class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+          <div class="sm:col-span-2">
+            {{ forms.input(field_errors, 'name', 'Full name', form.get('name', ''), required=true, maxlength=200, autocomplete='name') }}
           </div>
 
           <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="level">Level <span class="text-red-500">*</span></label>
-            <select name="level" id="level" required
-                    class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+            <label class="field-label" for="level">Level <span class="text-red-700">*</span></label>
+            <select name="level" id="level" required class="field w-full" {{ forms.invalid(field_errors, 'level') }}>
               <option value="">— select —</option>
               {% for v in ["beginner","intermediate","advanced","elite"] %}
-              <option value="{{ v }}" {% if form.get('level') == v %}selected{% endif %}>
-                {{ v | capitalize }}
-              </option>
+              <option value="{{ v }}" {% if form.get('level') == v %}selected{% endif %}>{{ v | capitalize }}</option>
               {% endfor %}
             </select>
-          </div>
-
-          <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="biological_sex">Sex</label>
-            <select name="biological_sex" id="biological_sex"
-                    class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
-              <option value="">— select —</option>
-              <option value="male"   {% if form.get('biological_sex')=='male'   %}selected{% endif %}>Male</option>
-              <option value="female" {% if form.get('biological_sex')=='female' %}selected{% endif %}>Female</option>
-            </select>
-          </div>
-
-          <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="date_of_birth">Date of birth</label>
-            <input type="date" name="date_of_birth" id="date_of_birth" value="{{ form.get('date_of_birth','') }}"
-                   class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+            {{ forms.error(field_errors, 'level') }}
           </div>
 
           {# Bounds come from web/options.py so this form and profile can't drift. #}
           <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="bodyweight_kg">Bodyweight (kg)</label>
-            <input type="number" name="bodyweight_kg" id="bodyweight_kg" value="{{ form.get('bodyweight_kg','') }}"
-                   min="{{ bounds.bodyweight_kg.min }}" max="{{ bounds.bodyweight_kg.max }}" step="{{ bounds.bodyweight_kg.step }}"
-                   class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+            {{ forms.input(field_errors, 'sessions_per_week', 'Sessions per week', form.get('sessions_per_week', '4'), type='number',
+                           min=bounds.sessions_per_week.min, max=bounds.sessions_per_week.max, step=bounds.sessions_per_week.step) }}
+          </div>
+
+          <div class="sm:col-span-2">
+            <label class="flex items-start gap-2 text-sm text-ink-700">
+              <input type="checkbox" name="olympic_lifting_experience" {% if form.get('olympic_lifting_experience') %}checked{% endif %}
+                     class="mt-0.5 rounded border-line-dark text-ink">
+              <span>Has done Olympic lifting before
+                <span class="block text-ink-faint text-xs">Trained the snatch and clean &amp; jerk</span></span>
+            </label>
           </div>
 
           <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="height_cm">Height (cm)</label>
-            <input type="number" name="height_cm" id="height_cm" value="{{ form.get('height_cm','') }}"
-                   min="{{ bounds.height_cm.min }}" max="{{ bounds.height_cm.max }}" step="{{ bounds.height_cm.step }}"
-                   class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+            {{ forms.input(field_errors, 'date_of_birth', 'Date of birth', form.get('date_of_birth', ''), type='date') }}
           </div>
 
           <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="weight_class">Weight class</label>
-            {% with selected = form.get('weight_class',''),
-                    sex = form.get('biological_sex',''),
-                    field_class = "w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy" %}
+            <label class="field-label" for="biological_sex">Sex</label>
+            <select name="biological_sex" id="biological_sex" class="field w-full" {{ forms.invalid(field_errors, 'biological_sex') }}>
+              <option value="">— select —</option>
+              <option value="male"   {% if form.get('biological_sex')=='male'   %}selected{% endif %}>Male</option>
+              <option value="female" {% if form.get('biological_sex')=='female' %}selected{% endif %}>Female</option>
+            </select>
+            {{ forms.error(field_errors, 'biological_sex') }}
+          </div>
+
+          {# UX-45: one unit for every weight on the form; the server converts to kg #}
+          <div class="sm:col-span-2">
+            <label class="field-label" for="weight_unit">I give weights in</label>
+            <select name="weight_unit" id="weight_unit" class="field w-full sm:w-48">
+              <option value="kg" {% if unit == 'kg' %}selected{% endif %}>Kilograms</option>
+              <option value="lb" {% if unit == 'lb' %}selected{% endif %}>Pounds</option>
+            </select>
+            <p class="text-xs text-ink-faint mt-1">For bodyweight, maxes and targets on this page. Programs show kilograms until you change “Show weights in” on your profile.</p>
+          </div>
+
+          <div>
+            {{ forms.input(field_errors, 'bodyweight_kg', 'Bodyweight', form.get('bodyweight_kg', ''), type='number', unit=unit,
+                           min=bounds.bodyweight_kg.min, max=bounds.bodyweight_kg.max, step=bounds.bodyweight_kg.step) }}
+          </div>
+
+          <div>
+            <label class="field-label" for="weight_class">Weight class</label>
+            {% with selected = form.get('weight_class',''), sex = form.get('biological_sex',''), field_class = "field w-full" %}
             {% include "partials/weight_class_select.html" %}
             {% endwith %}
-          </div>
-
-        </div>
-      </div>
-
-      <!-- ── Training Setup ──────────────────────────────────── -->
-      <div class="bg-paper rounded-xl border border-line shadow-sm p-6">
-        <h2 class="font-semibold text-ink mb-4">Training</h2>
-        <div class="grid grid-cols-2 gap-4 mb-5">
-
-          <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="training_age_years">Years of weightlifting experience</label>
-            <input type="number" name="training_age_years" id="training_age_years" value="{{ form.get('training_age_years','') }}"
-                   min="{{ bounds.training_age_years.min }}" max="{{ bounds.training_age_years.max }}" step="{{ bounds.training_age_years.step }}"
-                   placeholder="e.g. 3.5"
-                   class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
-          </div>
-
-          <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="sessions_per_week">Sessions per week</label>
-            <input type="number" name="sessions_per_week" id="sessions_per_week" value="{{ form.get('sessions_per_week','4') }}"
-                   min="{{ bounds.sessions_per_week.min }}" max="{{ bounds.sessions_per_week.max }}" step="{{ bounds.sessions_per_week.step }}"
-                   class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
-          </div>
-
-          <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="session_duration_minutes">Session duration (min)</label>
-            <input type="number" name="session_duration_minutes" id="session_duration_minutes" value="{{ form.get('session_duration_minutes','90') }}"
-                   min="{{ bounds.session_duration_minutes.min }}" max="{{ bounds.session_duration_minutes.max }}" step="{{ bounds.session_duration_minutes.step }}"
-                   class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+            {{ forms.error(field_errors, 'weight_class') }}
           </div>
 
           {# Same field as profile.html — dates the athlete's age and "today". #}
-          <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="timezone">Timezone</label>
-            <input type="text" name="timezone" id="timezone" value="{{ form.get('timezone') or 'UTC' }}"
-                   placeholder="e.g. America/New_York" maxlength="64"
-                   class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
-            <p class="text-xs text-ink-faint mt-1">IANA name — used for week &amp; log-date math.</p>
+          <div class="sm:col-span-2">
+            {{ forms.input(field_errors, 'timezone', 'Timezone', form.get('timezone') or 'UTC', placeholder='e.g. America/New_York', maxlength=64,
+                           hint='Used to date your sessions and to tell which training week you are in.') }}
             {# UX-11: start from the browser's zone while the field is empty or the
                UTC default (the server still validates it) #}
             <script>
@@ -197,161 +149,201 @@
           </div>
 
         </div>
-
-        <!-- Equipment -->
-        <p class="text-xs font-medium text-ink-sec mb-2">Available equipment</p>
-        <div class="grid grid-cols-2 sm:grid-cols-3 gap-2 mb-5">
-          {# Multi-value name, same as profile — this form used to invent a
-             per-option equip_<val>/fault_<val> field instead. #}
-          {% for label, val in equipment_options %}
-          <label class="flex items-center gap-2 text-sm cursor-pointer">
-            <input type="checkbox" name="available_equipment" value="{{ val }}"
-                   {% if val in (form.get('available_equipment') or []) %}checked{% endif %}
-                   class="rounded border-line-dark">
-            {{ label }}
-          </label>
-          {% endfor %}
-        </div>
-
-        <!-- Lift emphasis + competition experience -->
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-5">
-          <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="lift_emphasis">Lift emphasis</label>
-            <select name="lift_emphasis" id="lift_emphasis"
-                    class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
-              <option value="balanced"      {% if (form.get('lift_emphasis','balanced')) == 'balanced'      %}selected{% endif %}>Balanced (snatch = C&amp;J)</option>
-              <option value="snatch_biased" {% if form.get('lift_emphasis') == 'snatch_biased' %}selected{% endif %}>Snatch-biased</option>
-              <option value="cj_biased"     {% if form.get('lift_emphasis') == 'cj_biased'     %}selected{% endif %}>C&amp;J-biased</option>
-            </select>
-          </div>
-          <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="competition_experience">Competition experience</label>
-            <select name="competition_experience" id="competition_experience"
-                    class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
-              <option value="none"          {% if (form.get('competition_experience','none')) == 'none'          %}selected{% endif %}>None — never competed</option>
-              <option value="local"         {% if form.get('competition_experience') == 'local'         %}selected{% endif %}>Local / club meets</option>
-              <option value="national"      {% if form.get('competition_experience') == 'national'      %}selected{% endif %}>National level</option>
-              <option value="international" {% if form.get('competition_experience') == 'international' %}selected{% endif %}>International / elite</option>
-            </select>
-          </div>
-          <div class="sm:col-span-2">
-            <label class="flex items-start gap-2 text-sm text-ink-700">
-              <input type="checkbox" name="olympic_lifting_experience" {% if form.get('olympic_lifting_experience') %}checked{% endif %}
-                     class="mt-0.5 rounded border-line-dark text-ink">
-              <span>Has done Olympic lifting before
-                <span class="block text-ink-faint text-xs">Trained the snatch and clean &amp; jerk</span></span>
-            </label>
-          </div>
-        </div>
-
-        <!-- Strength limiters -->
-        <p class="text-xs font-medium text-ink-sec mb-2">Strength limiters <span class="text-ink-faint font-normal">(what's currently holding performance back?)</span></p>
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-5">
-          {# canonical list shared with profile — registered as a Jinja global (WEB-M3) #}
-          {% for label, val in limiter_options %}
-          <label class="flex items-center gap-2 text-sm cursor-pointer">
-            <input type="checkbox" name="strength_limiters" value="{{ val }}"
-                   {% if val in (form.get('strength_limiters') or []) %}checked{% endif %}
-                   class="rounded border-line-dark">
-            {{ label }}
-          </label>
-          {% endfor %}
-        </div>
-
-        <!-- Technical faults -->
-        <p class="text-xs font-medium text-ink-sec mb-2">Technical faults <span class="text-ink-faint font-normal">(check all that apply)</span></p>
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-5">
-          {% for label, val in fault_options %}
-          <label class="flex items-center gap-2 text-sm cursor-pointer">
-            <input type="checkbox" name="technical_faults" value="{{ val }}"
-                   {% if val in (form.get('technical_faults') or []) %}checked{% endif %}
-                   class="rounded border-line-dark">
-            {{ label }}
-          </label>
-          {% endfor %}
-        </div>
-
-        <!-- Injuries -->
-        <div>
-          <label class="block text-xs font-medium text-ink-sec mb-1" for="injuries">Injuries / restrictions</label>
-          <textarea name="injuries" id="injuries" rows="2" maxlength="500"
-                    placeholder="e.g. left shoulder impingement, right knee tendinitis"
-                    class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy resize-none">{{ form.get('injuries','') }}</textarea>
-        </div>
-
       </div>
 
       <!-- ── Current Maxes ────────────────────────────────────── -->
       <div class="bg-paper rounded-xl border border-line shadow-sm p-6">
         <h2 class="font-semibold text-ink mb-1">Current Maxes</h2>
-        <p class="text-xs text-ink-faint mb-4">Leave blank for exercises you haven't tested. You can add or update maxes from the dashboard.</p>
-        <div class="grid grid-cols-2 gap-4">
+        <p class="text-xs text-ink-faint mb-4">Every load is worked out from these. Leave blank what you haven't tested: with a snatch and a clean &amp; jerk the rest can be estimated. You can add or update maxes from the dashboard.</p>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
           {% for ex in max_exercises %}
           {% set field = "max_" ~ ex.lower().replace(" ", "_").replace("&", "and") %}
           <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="{{ field }}">{{ ex }} (kg)</label>
-            <input type="number" name="{{ field }}" id="{{ field }}" value="{{ form.get(field,'') }}"
-                   min="1" max="500" step="0.5"
-                   class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+            {{ forms.input(field_errors, field, ex, form.get(field, ''), type='number', unit=unit, min=1, max=max_kg, step='0.5') }}
           </div>
           {% endfor %}
         </div>
       </div>
 
-      <!-- ── Goal ────────────────────────────────────────────── -->
-      <div class="bg-paper rounded-xl border border-line shadow-sm p-6">
-        <h2 class="font-semibold text-ink mb-1">Training Goal</h2>
-        <p class="text-xs text-ink-faint mb-4">Optional — you can set or change this later.</p>
-        <div class="grid grid-cols-2 gap-4">
+      <!-- ── Training details (optional) ─────────────────────── -->
+      <details class="group bg-paper rounded-xl border border-line shadow-sm"
+               {% if training_fields | select('in', field_errors) | list %}open{% endif %}>
+        <summary class="cursor-pointer p-6">
+          <h2 class="inline font-semibold text-ink">Training details <span class="font-sans font-normal text-sm text-ink-faint">(optional)</span></h2>
+          <p class="text-xs text-ink-faint mt-1">Equipment, session length, what holds you back, injuries. You can fill these in later on your profile.</p>
+        </summary>
+        <div class="px-6 pb-6">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-5">
+            <div>
+              {{ forms.input(field_errors, 'training_age_years', 'Years of weightlifting experience', form.get('training_age_years', ''), type='number',
+                             min=bounds.training_age_years.min, max=bounds.training_age_years.max, step=bounds.training_age_years.step, placeholder='e.g. 3.5') }}
+            </div>
+            <div>
+              {{ forms.input(field_errors, 'session_duration_minutes', 'Session duration (min)', form.get('session_duration_minutes', '90'), type='number',
+                             min=bounds.session_duration_minutes.min, max=bounds.session_duration_minutes.max, step=bounds.session_duration_minutes.step) }}
+            </div>
+            <div>
+              {{ forms.input(field_errors, 'height_cm', 'Height (cm)', form.get('height_cm', ''), type='number',
+                             min=bounds.height_cm.min, max=bounds.height_cm.max, step=bounds.height_cm.step) }}
+            </div>
+            <div>
+              {{ forms.input(field_errors, 'email', 'Email', form.get('email', ''), type='email', maxlength=300, autocomplete='email') }}
+            </div>
+          </div>
 
-          <div class="col-span-2">
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="goal_type">Primary goal</label>
-            <select name="goal_type" id="goal_type"
-                    class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+          <!-- Equipment -->
+          <fieldset class="mb-5">
+            <legend class="text-xs font-medium text-ink-sec mb-2">Available equipment</legend>
+            <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {# Multi-value name, same as profile — this form used to invent a
+                 per-option equip_<val>/fault_<val> field instead. #}
+              {% for label, val in equipment_options %}
+              <label class="flex items-center gap-2 text-sm cursor-pointer">
+                <input type="checkbox" name="available_equipment" value="{{ val }}"
+                       {% if val in (form.get('available_equipment') or []) %}checked{% endif %}
+                       class="rounded border-line-dark">
+                {{ label }}
+              </label>
+              {% endfor %}
+            </div>
+          </fieldset>
+
+          <!-- Lift emphasis + competition experience -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-5">
+            <div>
+              <label class="field-label" for="lift_emphasis">Lift emphasis</label>
+              <select name="lift_emphasis" id="lift_emphasis" class="field w-full" {{ forms.invalid(field_errors, 'lift_emphasis') }}>
+                <option value="balanced"      {% if (form.get('lift_emphasis','balanced')) == 'balanced'      %}selected{% endif %}>Balanced (snatch = C&amp;J)</option>
+                <option value="snatch_biased" {% if form.get('lift_emphasis') == 'snatch_biased' %}selected{% endif %}>Snatch-biased</option>
+                <option value="cj_biased"     {% if form.get('lift_emphasis') == 'cj_biased'     %}selected{% endif %}>C&amp;J-biased</option>
+              </select>
+              {{ forms.error(field_errors, 'lift_emphasis') }}
+            </div>
+            <div>
+              <label class="field-label" for="competition_experience">Competition experience</label>
+              <select name="competition_experience" id="competition_experience" class="field w-full" {{ forms.invalid(field_errors, 'competition_experience') }}>
+                <option value="none"          {% if (form.get('competition_experience','none')) == 'none'          %}selected{% endif %}>None — never competed</option>
+                <option value="local"         {% if form.get('competition_experience') == 'local'         %}selected{% endif %}>Local / club meets</option>
+                <option value="national"      {% if form.get('competition_experience') == 'national'      %}selected{% endif %}>National level</option>
+                <option value="international" {% if form.get('competition_experience') == 'international' %}selected{% endif %}>International / elite</option>
+              </select>
+              {{ forms.error(field_errors, 'competition_experience') }}
+            </div>
+          </div>
+
+          <!-- Strength limiters -->
+          <fieldset class="mb-5">
+            <legend class="text-xs font-medium text-ink-sec mb-2">Strength limiters <span class="text-ink-faint font-normal">(what's currently holding performance back?)</span></legend>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {# canonical list shared with profile — registered as a Jinja global (WEB-M3) #}
+              {% for label, val in limiter_options %}
+              <label class="flex items-center gap-2 text-sm cursor-pointer">
+                <input type="checkbox" name="strength_limiters" value="{{ val }}"
+                       {% if val in (form.get('strength_limiters') or []) %}checked{% endif %}
+                       class="rounded border-line-dark">
+                {{ label }}
+              </label>
+              {% endfor %}
+            </div>
+          </fieldset>
+
+          <!-- Technical faults -->
+          <fieldset class="mb-5">
+            <legend class="text-xs font-medium text-ink-sec mb-2">Technical faults <span class="text-ink-faint font-normal">(check all that apply)</span></legend>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {% for label, val in fault_options %}
+              <label class="flex items-center gap-2 text-sm cursor-pointer">
+                <input type="checkbox" name="technical_faults" value="{{ val }}"
+                       {% if val in (form.get('technical_faults') or []) %}checked{% endif %}
+                       class="rounded border-line-dark">
+                {{ label }}
+              </label>
+              {% endfor %}
+            </div>
+          </fieldset>
+
+          <!-- Injuries -->
+          <div>
+            <label class="field-label" for="injuries">Injuries / restrictions</label>
+            <textarea name="injuries" id="injuries" rows="2" maxlength="500"
+                      placeholder="e.g. left shoulder impingement, right knee tendinitis"
+                      class="field w-full resize-none">{{ form.get('injuries','') }}</textarea>
+          </div>
+        </div>
+      </details>
+
+      <!-- ── Goal (optional) ─────────────────────────────────── -->
+      <details class="group bg-paper rounded-xl border border-line shadow-sm"
+               {% if goal_fields | select('in', field_errors) | list or form.get('goal_type') %}open{% endif %}>
+        <summary class="cursor-pointer p-6">
+          <h2 class="inline font-semibold text-ink">Training goal <span class="font-sans font-normal text-sm text-ink-faint">(optional)</span></h2>
+          <p class="text-xs text-ink-faint mt-1">A competition date or target lifts. You can set or change this later.</p>
+        </summary>
+        <div class="px-6 pb-6 grid grid-cols-1 sm:grid-cols-2 gap-4">
+
+          <div>
+            <label class="field-label" for="goal_type">Primary goal</label>
+            <select name="goal_type" id="goal_type" class="field w-full" {{ forms.invalid(field_errors, 'goal_type') }}>
               <option value="">— none —</option>
               {% for label, v in goal_options %}
               <option value="{{ v }}" {% if form.get('goal_type') == v %}selected{% endif %}>{{ label }}</option>
               {% endfor %}
             </select>
+            {{ forms.error(field_errors, 'goal_type') }}
           </div>
 
           <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="competition_date">Competition date</label>
-            <input type="date" name="competition_date" id="competition_date" value="{{ form.get('competition_date','') }}"
-                   class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
-          </div>
-
-          <div></div><!-- spacer -->
-
-          <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="target_snatch_kg">Target Snatch (kg)</label>
-            <input type="number" name="target_snatch_kg" id="target_snatch_kg" value="{{ form.get('target_snatch_kg','') }}"
-                   min="1" max="400" step="0.5"
-                   class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+            {{ forms.input(field_errors, 'competition_date', 'Competition date', form.get('competition_date', ''), type='date') }}
           </div>
 
           <div>
-            <label class="block text-xs font-medium text-ink-sec mb-1" for="target_cj_kg">Target Clean &amp; Jerk (kg)</label>
-            <input type="number" name="target_cj_kg" id="target_cj_kg" value="{{ form.get('target_cj_kg','') }}"
-                   min="1" max="500" step="0.5"
-                   class="w-full border border-line-dark rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-navy">
+            {{ forms.input(field_errors, 'target_snatch_kg', 'Target Snatch', form.get('target_snatch_kg', ''), type='number', unit=unit, min=1, max=max_kg, step='0.5') }}
+          </div>
+
+          <div>
+            {{ forms.input(field_errors, 'target_cj_kg', 'Target Clean & Jerk', form.get('target_cj_kg', ''), type='number', unit=unit, min=1, max=max_kg, step='0.5') }}
           </div>
 
         </div>
-      </div>
+      </details>
 
       <!-- Submit -->
-      <button type="submit"
-              class="w-full py-3 bg-navy text-white font-medium rounded-xl hover:bg-navy-700 transition-colors">
-        Create account
-      </button>
+      <button type="submit" class="btn-primary w-full">Create account</button>
 
     </form>
 
-    <p class="text-center text-xs text-ink-faint mt-6 pb-6">
-      Already have an account? <a href="/login" class="text-ink-sec hover:underline">Sign in</a>
-    </p>
+  </main>
 
-  </div>
+  <script>
+  (function () {
+    // UX-45: the labels and the browser's own limits follow the chosen unit
+    // (the page's limits are kg; the server checks the converted value).
+    const unit = document.getElementById('weight_unit');
+    const inputs = document.querySelectorAll('input[data-weight]');
+    inputs.forEach(function (i) { i.dataset.kgMin = i.min; i.dataset.kgMax = i.max; });
+    function syncUnit() {
+      const lb = unit.value === 'lb';
+      document.querySelectorAll('[data-unit]').forEach(function (s) { s.textContent = unit.value; });
+      inputs.forEach(function (i) {
+        // step counts from min, so min stays a whole number
+        i.min = lb ? Math.floor(i.dataset.kgMin * 2.20462) : i.dataset.kgMin;
+        i.max = lb ? Math.floor(i.dataset.kgMax * 2.20462) : i.dataset.kgMax;
+      });
+    }
+    unit.addEventListener('change', syncUnit);
+    syncUnit();
+
+    // UX-34: a closed group can't show the browser's message about a field in it
+    document.addEventListener('invalid', function (evt) {
+      const group = evt.target.closest('details');
+      if (group) group.open = true;
+    }, true);
+
+    // UX-44: start at the first field the server turned down
+    const bad = document.querySelector('[aria-invalid="true"]');
+    if (bad) bad.focus();
+  })();
+  </script>
+  {% include "partials/submit_guard.html" %}
 </body>
 </html>

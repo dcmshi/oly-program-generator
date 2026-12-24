@@ -1,0 +1,57 @@
+{
+  "coach": {"intensity_cap": 88, "avoid_exercises": ["Push Jerk"], "sessions_per_week": 3},
+  "avoid": ["Good Morning"],
+  "faults": ["forward_miss"],
+  "plans": [
+    {"week": 1, "day": 1, "floor": 70, "ceiling": 80, "is_deload": false, "rep_target": 18, "label": "Snatch", "primary_movement": "snatch"},
+    {"week": 1, "day": 2, "floor": 70, "ceiling": 80, "is_deload": false, "rep_target": 12, "label": "C&J", "primary_movement": "clean"},
+    {"week": 2, "day": 1, "floor": 72, "ceiling": 84, "is_deload": false, "rep_target": 24, "label": "Snatch", "primary_movement": "snatch"},
+    {"week": 2, "day": 2, "floor": 72, "ceiling": 84, "is_deload": false, "rep_target": 16, "label": "C&J", "primary_movement": "clean"},
+    {"week": 3, "day": 1, "floor": 60, "ceiling": 70, "is_deload": true, "rep_target": 8, "label": "Snatch", "primary_movement": "snatch"},
+    {"week": 3, "day": 2, "floor": 60, "ceiling": 70, "is_deload": true, "rep_target": 6, "label": "C&J", "primary_movement": "clean"},
+    {"week": 4, "day": 1, "floor": 82, "ceiling": 90, "is_deload": false, "rep_target": 14, "label": "Snatch", "primary_movement": "snatch"},
+    {"week": 4, "day": 2, "floor": 82, "ceiling": 90, "is_deload": false, "rep_target": 10, "label": "C&J", "primary_movement": "clean"},
+    {"week": 5, "day": 1, "floor": 85, "ceiling": 92, "is_deload": false, "rep_target": 12, "label": "Snatch", "primary_movement": "snatch"},
+    {"week": 5, "day": 2, "floor": 85, "ceiling": 92, "is_deload": false, "rep_target": null, "label": "C&J", "primary_movement": "clean"}
+  ],
+  "sessions": [
+    {"week": 1, "day": 1, "label": "Snatch", "exercises": [
+      {"exercise_name": "Snatch", "intensity_reference": "snatch", "sets": 2, "reps": 3, "intensity_pct": 55, "selection_rationale": "warm-up [none]", "source_chunk_ids": []},
+      {"exercise_name": "Snatch", "intensity_reference": "snatch", "sets": 6, "reps": 3, "intensity_pct": 78, "selection_rationale": "main lift [C1][C2]", "source_chunk_ids": [11, 12]},
+      {"exercise_name": "Back Squat", "intensity_reference": "back_squat", "sets": 4, "reps": 5, "intensity_pct": 75, "selection_rationale": "legs [C3]", "source_chunk_ids": [13]}]},
+    {"week": 1, "day": 2, "label": "C&J", "exercises": [
+      {"exercise_name": "Clean & Jerk", "intensity_reference": "clean_and_jerk", "sets": 5, "reps": 2, "intensity_pct": 81.5, "selection_rationale": "[C9]", "source_chunk_ids": [99]},
+      {"exercise_name": "Good Morning", "intensity_reference": "back_squat", "sets": 3, "reps": 8, "intensity_pct": 30, "selection_rationale": null, "source_chunk_ids": null}]},
+    {"week": 2, "day": 1, "label": "Snatch", "exercises": [
+      {"exercise_name": "Power Snatch", "intensity_reference": "snatch", "sets": 5, "reps": 2, "intensity_pct": 74, "selection_rationale": "[C1]", "source_chunk_ids": [11]},
+      {"exercise_name": "Snatch + Overhead Squat", "intensity_reference": "snatch", "sets": 3, "reps": 3, "intensity_pct": 73, "complex_id": 3,
+       "complex": {"id": 3, "name": "Snatch + Overhead Squat", "total_reps_per_set": 3, "intensity_reference": "snatch",
+                   "exercises_ordered": [{"exercise_name": "Snatch", "reps": 1}, {"exercise_name": "Overhead Squat", "reps": 2}]},
+       "selection_rationale": "", "source_chunk_ids": []},
+      {"exercise_name": "Front Squat", "intensity_reference": "front_squat", "sets": 4, "reps": 4, "intensity_pct": 80, "selection_rationale": "", "source_chunk_ids": []}]},
+    {"week": 2, "day": 2, "label": "C&J", "exercises": [
+      {"exercise_name": "Clean", "intensity_reference": "clean", "sets": 4, "reps": 2, "intensity_pct": 75, "selection_rationale": "", "source_chunk_ids": []},
+      {"exercise_name": "Push Jerk", "intensity_reference": "jerk", "sets": 3, "reps": 2, "intensity_pct": 72, "selection_rationale": "", "source_chunk_ids": []}]},
+    {"week": 3, "day": 1, "label": "Snatch", "exercises": [
+      {"exercise_name": "Snatch", "intensity_reference": "snatch", "sets": 8, "reps": 2, "intensity_pct": 78, "selection_rationale": "", "source_chunk_ids": []}]},
+    {"week": 3, "day": 2, "label": "C&J", "exercises": [
+      {"exercise_name": "Clean & Jerk", "intensity_reference": "clean_and_jerk", "sets": 7, "reps": 2, "intensity_pct": 65, "selection_rationale": "", "source_chunk_ids": []}]},
+    {"week": 4, "day": 1, "label": "Snatch", "exercises": [
+      {"exercise_name": "Snatch", "intensity_reference": "snatch", "sets": 7, "reps": 2, "intensity_pct": 81, "selection_rationale": "", "source_chunk_ids": []}]},
+    {"week": 4, "day": 2, "label": "C&J", "exercises": [
+      {"exercise_name": "Clean & Jerk", "intensity_reference": "clean_and_jerk", "sets": 5, "reps": 2, "intensity_pct": 80, "selection_rationale": "", "source_chunk_ids": []}]},
+    {"week": 5, "day": 1, "label": "Snatch", "exercises": [
+      {"exercise_name": "Snatch", "intensity_reference": "snatch", "sets": 4, "reps": 1, "intensity_pct": 91, "selection_rationale": "", "source_chunk_ids": []}]},
+    {"week": 5, "day": 2, "label": "C&J", "exercises": []},
+    {"week": 5, "day": 3, "label": "Max test", "exercises": [
+      {"exercise_name": "Snatch", "intensity_reference": "snatch", "sets": 1, "reps": 1, "intensity_pct": 100, "selection_rationale": "", "source_chunk_ids": []}]}
+  ],
+  "retrieval_sets": [
+    [1, 1, [{"label": "C1", "id": 11}, {"label": "C2", "id": 12, "population": "masters"}, {"label": "C3", "id": 13}]],
+    [1, 2, [{"label": "C1", "id": 11}]],
+    [2, 1, [{"label": "C1", "id": 14}]],
+    [2, 2, []],
+    [3, 1, []]
+  ],
+  "chunk_texts": {"11": "The snatch is trained in triples during accumulation.", "13": "Sleep and nutrition drive recovery.", "14": "Lifters who miss forward should pause."}
+}

@@ -24,23 +24,42 @@ def unit_prefs(prefs: dict | None) -> tuple[str, int | None]:
     return unit, (int(bar) if isinstance(bar, (int, float)) and int(bar) in PLATE_BARS_KG else None)
 
 
+def shown_weight(kg, unit: str) -> float:
+    """The number a load is shown as: whole pounds, or the kilos as stored."""
+    return float(round(float(kg) * LB_PER_KG)) if unit == "lb" else float(kg)
+
+
+def entered_kg(value: float | None, unit: str | None, *shown_kg) -> float | None:
+    """A number typed in `unit` as kg, to 0.1 kg like the maxes form (UX-28).
+
+    `shown_kg` are the loads the form displayed (the stored one, the
+    prescription). Pounds are shown rounded, so typing or keeping the number on
+    screen means that load exactly: 100 kg reads "220 lb", and saving 220 must
+    not store 99.8 kg and a deviation. Any unit but "lb" is kg — a form from
+    before the unit field, or a queued one, sends kilos."""
+    if value is None or unit != "lb":
+        return value
+    for kg in shown_kg:
+        if kg is not None and value == shown_weight(kg, "lb"):
+            return float(kg)
+    return round(value / LB_PER_KG, 1)
+
+
 def fmt_weight(kg, unit: str | None = None) -> str:
     if kg is None:
         return "—"
     unit = unit or display_unit_var.get()
-    if unit == "lb":
-        return f"{round(float(kg) * LB_PER_KG):g} lb"
-    return f"{float(kg):g} kg"   # a Decimal keeps its trailing ".0" under :g
+    return f"{shown_weight(kg, unit):g} {unit}"   # float: a Decimal keeps its trailing ".0" under :g
 
 
 def fmt_weight_delta(kg, unit: str | None = None) -> str:
-    """A signed difference ("+2.5 kg", "−6 lb")."""
+    """A signed difference ("+2.5 kg", "−6 lb"). The sign is the shown
+    number's, so a difference that rounds away reads "0 lb" (BUG-79)."""
     if kg is None:
         return "—"
-    v = float(kg)
     unit = unit or display_unit_var.get()
-    shown = round(v * LB_PER_KG) if unit == "lb" else v
-    sign = "+" if v > 0 else ("−" if v < 0 else "")
+    shown = shown_weight(kg, unit)
+    sign = "+" if shown > 0 else ("−" if shown < 0 else "")
     return f"{sign}{abs(shown):g} {unit}"
 
 

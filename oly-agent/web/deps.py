@@ -1,9 +1,10 @@
 # web/deps.py
 """FastAPI shared dependencies."""
 
+import ipaddress
 import logging
 
-from fastapi import HTTPException, Request
+from fastapi import Request
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from web.async_db import get_async_pool
@@ -23,6 +24,23 @@ def get_settings() -> Settings:
     return _settings
 
 
+def client_address(request: Request) -> str:
+    """The rate-limit key: the socket's address, or the client address from
+    TRUSTED_PROXY_HEADER when the app sits behind a proxy that sets it (SEC-3).
+
+    Of a list, only the last entry is read: that is the one the proxy itself
+    added, everything before it came from the client. Anything that isn't an
+    IP address falls back to the socket's."""
+    header = get_settings().trusted_proxy_header
+    values = request.headers.getlist(header) if header else []
+    if values:
+        try:
+            return str(ipaddress.ip_address(values[-1].rsplit(",", 1)[-1].strip()))
+        except ValueError:
+            pass
+    return get_remote_address(request)
+
+
 def _init_limiter() -> Limiter:
     """Create rate limiter, using Redis storage if REDIS_URL is configured.
 
@@ -40,13 +58,13 @@ def _init_limiter() -> Limiter:
     if s.redis_url:
         try:
             return Limiter(
-                key_func=get_remote_address,
+                key_func=client_address,
                 storage_uri=s.redis_url,
                 in_memory_fallback_enabled=True,
             )
         except Exception as e:
             logger.warning(f"Redis rate limiter unavailable ({e}), falling back to in-memory")
-    return Limiter(key_func=get_remote_address)
+    return Limiter(key_func=client_address)
 
 
 limiter = _init_limiter()
@@ -57,14 +75,3 @@ async def get_db():
     async with pool.acquire() as conn:
         async with conn.transaction():
             yield conn
-
-
-def require_admin(request: Request) -> None:
-    """Dependency that restricts a route to admin users.
-
-    Reads is_admin from the session (set at login time). Raises 403 for
-    non-admin authenticated users so the nav link can be hidden in templates
-    without relying solely on UI-level access control.
-    """
-    if not request.session.get("is_admin"):
-        raise HTTPException(status_code=403, detail="Admin access required")

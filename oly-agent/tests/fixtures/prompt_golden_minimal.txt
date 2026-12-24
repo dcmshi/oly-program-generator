@@ -53,7 +53,9 @@ Primary movement: snatch
 Competition lift reps this session: at most 4 (deload week — fewer is fine; never add sets to reach it)
 
 ## Prilepin's Chart Reference
-  (standard Prilepin guidelines apply)
+  Zone 55-65%: optimal 24 reps/session (range 18-30), 3-6 reps/set
+  Zone 65-70%: optimal 20 reps/session (range 15-26), 3-6 reps/set
+  Zone 70-80%: optimal 18 reps/session (range 12-24), 3-6 reps/set
 
 ## Already Prescribed This Week
   (first session of the week)

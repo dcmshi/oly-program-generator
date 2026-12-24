@@ -1,0 +1,20 @@
+{# UX-21: the athlete's generation job in the nav. Polls only while it runs; the
+   last answer stays until the next page, linking to what came out. #}
+{% set regen, progress, program_id = job.get('regen'), job.get('progress'), job.get('program_id') %}
+{% set running = job.status == 'running' %}
+<div id="job-pill" data-quiet class="min-w-0"
+     {% if running %}
+     hx-get="/generate/status/{{ job_id }}?pill=1" hx-trigger="every 10s" hx-swap="outerHTML"
+     {% endif %}>
+  <a href="{% if regen %}/program/{{ regen.program_id }}{% elif program_id and not running %}/program/{{ program_id }}{% else %}/generate{% endif %}"
+     class="inline-flex items-center gap-1.5 rounded-full bg-navy-700 hover:bg-navy-800 px-3 py-1 text-xs text-white whitespace-nowrap">
+    {% if running %}
+    <svg class="animate-spin h-3 w-3" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" aria-hidden="true">
+      <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+      <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
+    </svg>
+    {{ 'Waiting to start' if job.get('no_worker') else ('Regenerating' if regen else 'Generating') }}{% if progress and progress.planned and not regen %} {{ progress.saved }}/{{ progress.planned }}{% endif %}
+    {% elif job.status == 'done' %}✓ {{ 'Session ready' if regen else ('Program ready' if program_id else 'Test run finished') }}
+    {% else %}{{ 'Regenerate failed' if regen else ('Generation stopped' if job.status == 'stopped' else 'Generation failed') }}{% endif %}
+  </a>
+</div>

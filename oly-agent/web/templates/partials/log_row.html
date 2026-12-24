@@ -1,0 +1,92 @@
+{# One prescribed exercise (UX-26): what to do, then "✓ As prescribed" or Edit;
+   once logged, the entry with the prescription under it. #}
+<li id="ex-{{ row.id }}" tabindex="-1"{% if focus == 'ex-' ~ row.id %} autofocus{% endif %}
+    class="scroll-mb-40 bg-paper border border-line rounded-xl p-4 shadow-sm">
+  {% if row.entries %}
+  <div class="space-y-2">
+    {% for tle in row.entries %}{% include "partials/exercise_log_entry.html" %}{% endfor %}
+  </div>
+  <p class="mt-2 text-xs text-ink-muted">
+    Prescribed {{ row | prescription }}{% if row.absolute_weight_kg %} @ {{ row.absolute_weight_kg | fmt_weight }}{% endif %}{% if row.rpe_target %} · {{ row.rpe_target | fmt_rpe }}{% endif %}
+  </p>
+  {% else %}
+  <h3 class="font-semibold">
+    <span class="text-ink-faint font-normal">{{ row.exercise_order }}.</span>
+    <a href="/history?exercise={{ row.exercise_name | urlencode }}&amp;back=/log/{{ session_id }}"
+       class="hover:underline hover:text-blue-600 transition-colors">{{ row.exercise_name }}</a>
+    {% if row.is_warmup %}
+    <span class="ml-1.5 inline-block text-xs font-medium px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-100">Warmup</span>
+    {% elif row.is_max_attempt %}
+    <span class="ml-1.5 inline-block text-xs font-medium px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">Max attempt</span>
+    {% endif %}
+  </h3>
+  <p class="mt-1 text-lg font-medium">
+    {{ row | prescription }}{% if row.absolute_weight_kg %} @ {{ row.absolute_weight_kg | fmt_weight }}{% endif %}
+    <span class="text-sm font-normal text-ink-muted">
+      {% if row.intensity_pct %}· {{ row.intensity_pct | fmt_pct }}{% endif %}
+      {% if row.rpe_target %}· {{ row.rpe_target | fmt_rpe }}{% endif %}
+    </span>
+  </p>
+  {% set plates = row.absolute_weight_kg | plates %}
+  {% if plates %}<p class="text-xs text-ink-muted">{{ plates }}</p>{% endif %}
+  {# a complex's scheme ("complex 1+2") is already in the prescription #}
+  {% if row.notes and not (row.complex_id and row.notes.startswith('complex ')) %}
+  <p class="mt-1 text-sm text-ink-sec">{{ row.notes }}</p>
+  {% endif %}
+
+  {% if row.ramp %}
+  <details class="mt-1">
+    <summary class="cursor-pointer inline-block py-1 text-xs text-blue-700">Warm-up sets</summary>
+    <ul class="mt-1 text-sm text-ink-sec space-y-0.5">
+      {% for w in row.ramp %}
+      {% set side = w.kg | plates %}
+      <li>1×{{ w.reps }} @ {{ w.kg | fmt_weight }}{% if side %} <span class="text-xs text-ink-muted">{{ side }}</span>{% endif %}</li>
+      {% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+  {% set why = row | exercise_why(sources) %}
+  {% if why and why.why %}
+  <details class="mt-1">
+    <summary class="cursor-pointer inline-block py-1 text-xs text-blue-700">Why</summary>
+    <p class="mt-1 text-xs text-ink-sec max-w-prose">{{ why.why }}</p>
+    {% for src in why.sources %}
+    <p class="text-xs text-ink-muted">{{ src.title }}{% if src.author %} · {{ src.author }}{% endif %}</p>
+    {% endfor %}
+  </details>
+  {% endif %}
+
+  <div class="mt-3 flex flex-wrap items-center gap-2">
+    {# a max attempt's result is the point of it: no one-tap answer #}
+    {% if not row.is_max_attempt %}
+    <form hx-post="/log/session/{{ session_id }}/exercise"
+          hx-target="#ex-{{ row.id }}" hx-swap="outerHTML">
+      <input type="hidden" name="session_exercise_id" value="{{ row.id }}">
+      <input type="hidden" name="exercise_name" value="{{ row.exercise_name }}">
+      <input type="hidden" name="as_prescribed" value="1">
+      <button type="submit" class="btn-primary" aria-label="Log {{ row.exercise_name }} as prescribed">✓ As prescribed</button>
+    </form>
+    {% endif %}
+    {% if row.rest_seconds %}
+    <button type="button" class="btn-secondary" data-rest="{{ row.rest_seconds }}" data-rest-name="{{ row.exercise_name }}">
+      <span class="sr-only">Start a rest timer:</span> Rest {{ '%d:%02d' | format(row.rest_seconds // 60, row.rest_seconds % 60) }}
+    </button>
+    {% endif %}
+  </div>
+
+  <details class="mt-2"{% if row.is_max_attempt %} open{% endif %}>
+    <summary class="cursor-pointer inline-block py-1 text-sm text-blue-700" aria-label="Edit {{ row.exercise_name }} before logging">
+      {{ 'Enter your lift' if row.is_max_attempt else 'Edit' }}</summary>
+    <form hx-post="/log/session/{{ session_id }}/exercise"
+          hx-target="#ex-{{ row.id }}" hx-swap="outerHTML"
+          class="grid grid-cols-2 sm:grid-cols-3 gap-3 mt-2">
+      <input type="hidden" name="session_exercise_id" value="{{ row.id }}">
+      <input type="hidden" name="exercise_name" value="{{ row.exercise_name }}">
+      {% with f = row.fields, pid = 'ex-' ~ row.id %}{% include "partials/log_fields.html" %}{% endwith %}
+      <div class="col-span-2 sm:col-span-3">
+        <button type="submit" class="btn-primary btn-sm">Save exercise</button>
+      </div>
+    </form>
+  </details>
+  {% endif %}
+</li>

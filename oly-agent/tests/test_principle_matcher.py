@@ -125,7 +125,7 @@ def _ctx(weeks_out=None, previous=None, logs=None, training_age=None):
 
 def _plan(phase="accumulation"):
     return ProgramPlan(phase=phase, duration_weeks=4, sessions_per_week=4, deload_week=4,
-                       weekly_targets=[], session_templates=[], active_principles=[], supporting_chunks=[])
+                       weekly_targets=[], session_templates=[], active_principles=[])
 
 
 def _tmpl(primary="clean"):

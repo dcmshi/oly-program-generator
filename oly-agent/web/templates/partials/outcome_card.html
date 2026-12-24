@@ -5,7 +5,7 @@
    which does NOT carry sessions_completed/sessions_prescribed — those live only
    on the dataclass — so the session count is guarded. #}
 <div class="bg-blue-50 border border-blue-100 rounded-xl p-5">
-  <h3 class="font-semibold text-blue-900 mb-3">Program Outcome</h3>
+  <h2 class="font-semibold text-blue-900 mb-3">Program Outcome</h2>
 
   {% if macro_next %}
   <div class="text-sm mb-4">
@@ -13,12 +13,13 @@
     {% if macro_next.finished %}
     <p class="text-blue-900">Macrocycle complete.</p>
     {% elif macro_next.queued %}
-    <p class="text-blue-900">The next macrocycle block is being generated — <a href="/generate" class="text-blue-600 hover:underline">follow it on the Generate page</a>.</p>
+    <p class="text-blue-900">The next macrocycle block is being generated — <a href="/generate" class="link">follow it on the Generate page</a>.</p>
     {% endif %}
-    {% if macro_next.error %}<p class="text-amber-700">{{ macro_next.error }}</p>{% endif %}
+    {% if macro_next.error %}<p class="text-amber-800">{{ macro_next.error }}</p>{% endif %}
   </div>
   {% endif %}
 
+  <p data-announce class="sr-only">Program outcome: {{ outcome.adherence_pct | fmt_pct }} adherence.</p>
   <div class="grid grid-cols-3 gap-4 text-center mb-4">
     <div>
       <p class="text-2xl font-bold text-blue-900">{{ outcome.adherence_pct | fmt_pct }}</p>
@@ -29,19 +30,23 @@
     </div>
     <div>
       {% set dev = outcome.avg_rpe_deviation %}
-      <p class="text-2xl font-bold {{ 'text-amber-600' if dev > 1.0 else 'text-blue-900' }}">
+      {% if dev is none %}
+      <p class="text-2xl font-bold text-ink-faint">—</p>
+      {% else %}
+      <p class="text-2xl font-bold {{ 'text-amber-800' if dev > 1.0 else 'text-blue-900' }}">
         {{ '+' if dev > 0 else '' }}{{ '%.2f' | format(dev) }}
       </p>
+      {% endif %}
       <p class="text-xs text-blue-600 mt-0.5">Avg RPE deviation</p>
-      <p class="text-xs text-ink-faint">actual − target</p>
+      <p class="text-xs text-ink-faint">{{ 'not logged' if dev is none else 'actual − target' }}</p>
     </div>
     <div>
       {% set mr = outcome.avg_make_rate %}
-      {% set lift_labels = {"snatch": "SN", "clean_and_jerk": "C&J", "clean": "Clean"} %}
+      {% set lift_labels = {"snatch": "SN", "clean_and_jerk": "C&J", "clean": "Clean", "jerk": "Jerk"} %}
       {% if mr is none %}
       <p class="text-2xl font-bold text-ink-faint">—</p>
       {% else %}
-      <p class="text-2xl font-bold {{ 'text-red-600' if mr < 0.75 else 'text-blue-900' }}">
+      <p class="text-2xl font-bold {{ 'text-red-700' if mr < 0.75 else 'text-blue-900' }}">
         {{ (mr * 100) | round | int }}%
       </p>
       {% endif %}
@@ -49,7 +54,7 @@
       {% if outcome.make_rate_by_lift %}
       <div class="flex flex-wrap justify-center gap-x-2 mt-1">
         {% for ref, rate in outcome.make_rate_by_lift.items() %}
-        <span class="text-xs {{ 'text-red-500' if rate < 0.75 else 'text-ink-faint' }}">
+        <span class="text-xs {{ 'text-red-700' if rate < 0.75 else 'text-ink-faint' }}">
           {{ lift_labels.get(ref, ref) }} {{ (rate * 100) | round | int }}%
         </span>
         {% endfor %}
@@ -99,17 +104,17 @@
       <span class="text-xs font-medium px-2 py-1 rounded bg-blue-100 text-blue-800">
         {{ pv.prev_label }}
       </span>
-      <span class="text-blue-400">→</span>
+      <span class="text-blue-700">→</span>
       <span class="text-xs font-medium px-2 py-1 rounded
                    {{ 'bg-green-100 text-green-800' if pv.advanced else 'bg-blue-100 text-blue-800' }}">
         {{ pv.next_label }}
       </span>
       {% if pv.advanced %}
-      <span class="text-xs text-green-600 font-semibold">↑ Advanced</span>
+      <span class="text-xs text-green-800 font-semibold">↑ Advanced</span>
       {% elif pv.prev_phase == 'realization' %}
-      <span class="text-xs text-blue-500">↻ Rebuild</span>
+      <span class="text-xs text-blue-700">↻ Rebuild</span>
       {% else %}
-      <span class="text-xs text-amber-600">↻ Repeat</span>
+      <span class="text-xs text-amber-800">↻ Repeat</span>
       {% endif %}
     </div>
 
@@ -122,15 +127,15 @@
         <span class="text-blue-700 w-28">{{ c.metric }}</span>
         <span class="font-medium text-ink-faint">{{ c.display }}</span>
         {% else %}
-        <span class="{{ 'text-green-600' if c.passed else 'text-red-500' }}">
+        <span class="{{ 'text-green-800' if c.passed else 'text-red-700' }}">
           {{ '✓' if c.passed else '✗' }}
         </span>
         <span class="text-blue-700 w-28">{{ c.metric }}</span>
-        <span class="font-medium {{ 'text-green-700' if c.passed else 'text-red-600' }}">
+        <span class="font-medium {{ 'text-green-800' if c.passed else 'text-red-700' }}">
           {{ c.display }}
         </span>
         {% endif %}
-        <span class="text-blue-400">(need {{ c.threshold }})</span>
+        <span class="text-blue-700">(need {{ c.threshold }})</span>
       </div>
       {% endfor %}
     </div>

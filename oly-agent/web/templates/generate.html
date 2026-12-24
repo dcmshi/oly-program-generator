@@ -2,10 +2,16 @@
 {% block title %}Generate Program — Oly Agent{% endblock %}
 
 {% block content %}
+{% import "partials/badges.html" as badges %}
 <h1 class="text-2xl font-bold mb-2">Generate Program</h1>
 <p class="text-ink-muted text-sm mb-6">
-  Runs ASSESS → PLAN → RETRIEVE → GENERATE → EXPLAIN. Takes a few minutes —
-  one paid model call per session, so it also costs real money.
+  Plans a training block from your profile, maxes and logged training, then writes every session.
+  It takes a few minutes, and each session is a paid AI call, so it also costs real money.
+  {# UX-32: measured, not promised: what the athlete's last generated program took #}
+  {% if last_stats and last_stats.cost %}
+  Your last one took {{ last_stats.sessions }} session{{ 's' if last_stats.sessions != 1 }}, ${{ '%.2f' | format(last_stats.cost) }}{% if last_stats.minutes %} and about {{ last_stats.minutes }} min{% endif %}.
+  {% endif %}
+  You can leave the page while it runs.
 </p>
 
 <!-- Last program summary -->
@@ -14,13 +20,9 @@
   <p class="text-ink-muted mb-1">Last generated</p>
   <p class="font-semibold">{{ last_program.name }}</p>
   <div class="flex items-center gap-2 mt-1">
-    <span class="text-xs px-2 py-0.5 rounded-full font-medium {{ last_program.phase | phase_color }}">
-      {{ last_program.phase | upper }}
-    </span>
-    <span class="text-xs px-2 py-0.5 rounded-full font-medium {{ last_program.status | status_color }}">
-      {{ last_program.status }}
-    </span>
-    <a href="/program/{{ last_program.id }}" class="text-blue-600 hover:underline text-xs">View →</a>
+    {{ badges.phase_badge(last_program.phase) }}
+    {{ badges.status_badge(last_program.status) }}
+    <a href="/program/{{ last_program.id }}" class="link text-xs">View →</a>
   </div>
 </div>
 {% endif %}
@@ -31,11 +33,12 @@
 {% if macro.can_generate %}
 <div class="bg-paper border border-line rounded-xl p-5 shadow-sm mb-6">
   <form hx-post="/generate/run" hx-target="#gen-output" hx-swap="innerHTML">
+    {% include "partials/athlete_field.html" %}
     <input type="hidden" name="macrocycle_id" value="{{ macro.id }}">
     <p class="text-sm mb-3">
       Next: block {{ macro.next.index + 1 }} — {{ macro.next.phase | replace('_', ' ') }}, {{ macro.next.weeks }} weeks.
     </p>
-    <button type="submit" class="bg-navy text-white px-5 py-2 rounded-lg text-sm hover:bg-navy-700">
+    <button type="submit" class="btn-primary">
       Generate block {{ macro.next.index + 1 }}
     </button>
   </form>
@@ -50,71 +53,71 @@
   <form hx-post="/generate/run"
         hx-target="#gen-output"
         hx-swap="innerHTML">
+    {% include "partials/athlete_field.html" %}
     <label class="block text-sm mb-4">
       <span class="block mb-1">Block length (weeks)</span>
       <input type="number" name="weeks" min="2" max="8" step="1" placeholder="auto"
-             class="border border-line rounded-lg px-3 py-1.5 w-28 bg-paper">
+             class="field w-28">
       <span class="block text-xs text-ink-muted mt-1">Leave blank for the phase default (beginners up to 4, intermediates 6, advanced 8). A competition date overrides this.</span>
     </label>
     <label class="flex items-center gap-2 text-sm mb-2 cursor-pointer">
-      <input type="checkbox" name="macrocycle" class="rounded">
+      <input type="checkbox" name="macrocycle" id="macrocycle" class="rounded">
       Plan a macrocycle{% if macro %} (replaces the current one){% endif %}
     </label>
     <label class="block text-sm mb-4">
       <span class="block mb-1">Macrocycle length (weeks)</span>
-      <input type="number" name="macrocycle_weeks" min="{{ macro_min }}" max="{{ macro_max }}" step="1" placeholder="12"
-             class="border border-line rounded-lg px-3 py-1.5 w-28 bg-paper">
+      <input type="number" name="macrocycle_weeks" id="macrocycle_weeks" min="{{ macro_min }}" max="{{ macro_max }}" step="1" placeholder="12"
+             class="field w-28">
       <span class="block text-xs text-ink-muted mt-1">The whole block sequence ending in a peak / max-test block; block 1 is generated now, each later block when the previous one is completed. A competition date on your goal sets the length.</span>
-    </label>
-    <label class="flex items-center gap-2 text-sm mb-4 cursor-pointer">
-      <input type="checkbox" name="dry_run" class="rounded">
-      Dry run (ASSESS + PLAN only, no LLM calls)
     </label>
 
     <!-- Coach constraints (COACH-1) -->
-    <details class="border border-line rounded-xl p-4 mb-4 bg-paper-100">
+    <details id="coach-constraints" class="border border-line rounded-xl p-4 mb-4 bg-paper-100">
       <summary class="text-sm font-medium cursor-pointer">Coach constraints</summary>
       <p class="text-xs text-ink-muted mt-1 mb-3">
         Pre-filled from the profile. Anything you change applies to this program only — the profile is not edited.
         The block length above still sets the number of weeks.
       </p>
       <label class="flex items-center gap-2 text-sm mb-3 cursor-pointer">
-        <input type="checkbox" name="coach_mode" class="rounded">
-        Apply these constraints
+        <input type="checkbox" name="coach_mode" id="coach_mode" class="rounded">
+        <span>Apply these constraints <span class="text-xs text-ink-muted">(ticked for you when you change one)</span></span>
       </label>
-      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+      {# FEAT-29: filled in after the page loads. Its own target: it would inherit the form's (#gen-output) #}
+      <div hx-get="/generate/emphasis-hint" hx-trigger="load" hx-target="this" hx-swap="innerHTML" data-quiet></div>
+      <div id="coach-fields" class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+        {% include "partials/coach_presets.html" %}
         <label class="block">
-          <span class="block text-xs font-medium text-ink-sec mb-1">Phase</span>
-          <select name="coach_phase" class="w-full border border-line-dark rounded-lg px-3 py-1.5 bg-paper">
+          <span class="field-label">Phase</span>
+          <select name="coach_phase" class="field w-full">
             <option value="">Auto (from goal and history)</option>
-            {% for p in coach_phases %}<option value="{{ p }}">{{ p | replace('_', ' ') | title }}</option>{% endfor %}
+            {% for p in coach_phases %}<option value="{{ p }}"{% if p == coach.phase %} selected{% endif %}>{{ p | phase_label }}</option>{% endfor %}
           </select>
         </label>
         <label class="block">
-          <span class="block text-xs font-medium text-ink-sec mb-1">Sessions per week</span>
+          <span class="field-label">Sessions per week</span>
           <input type="number" name="coach_sessions_per_week" min="{{ coach_spw_range[0] }}" max="{{ coach_spw_range[1] }}"
                  step="1" value="{{ coach.sessions_per_week }}"
-                 class="border border-line-dark rounded-lg px-3 py-1.5 w-28 bg-paper">
+                 class="field w-28">
         </label>
         <label class="block">
-          <span class="block text-xs font-medium text-ink-sec mb-1">Lift emphasis</span>
-          <select name="coach_lift_emphasis" class="w-full border border-line-dark rounded-lg px-3 py-1.5 bg-paper">
+          <span class="field-label">Lift emphasis</span>
+          <select name="coach_lift_emphasis" class="field w-full">
             <option value="balanced" {% if coach.lift_emphasis == 'balanced' %}selected{% endif %}>Balanced (snatch = C&amp;J)</option>
             <option value="snatch_biased" {% if coach.lift_emphasis == 'snatch_biased' %}selected{% endif %}>Snatch-biased</option>
             <option value="cj_biased" {% if coach.lift_emphasis == 'cj_biased' %}selected{% endif %}>C&amp;J-biased</option>
           </select>
         </label>
         <label class="block">
-          <span class="block text-xs font-medium text-ink-sec mb-1">Meet date</span>
+          <span class="field-label">Meet date</span>
           <input type="date" name="coach_competition_date"
                  value="{{ coach.competition_date.isoformat() if coach.competition_date else '' }}"
-                 class="w-full border border-line-dark rounded-lg px-3 py-1.5 bg-paper">
+                 class="field w-full">
         </label>
         <label class="block">
-          <span class="block text-xs font-medium text-ink-sec mb-1">Intensity cap (% of max, competition lifts)</span>
+          <span class="field-label">Intensity cap (% of max, competition lifts)</span>
           <input type="number" name="coach_intensity_cap" min="{{ coach_cap_range[0] }}" max="{{ coach_cap_range[1] }}"
                  step="1" placeholder="none" value="{{ coach.intensity_cap or '' }}"
-                 class="border border-line-dark rounded-lg px-3 py-1.5 w-28 bg-paper">
+                 class="field w-28">
         </label>
         <fieldset class="sm:col-span-2">
           <legend class="text-xs font-medium text-ink-sec mb-1">Strength limiters</legend>
@@ -141,36 +144,90 @@
           </div>
         </fieldset>
         <label class="block">
-          <span class="block text-xs font-medium text-ink-sec mb-1">Injuries / limitations (comma-separated)</span>
+          <span class="field-label">Injuries / limitations (comma-separated)</span>
           <input type="text" name="coach_injuries" maxlength="500" value="{{ coach.injuries | join(', ') }}"
-                 class="w-full border border-line-dark rounded-lg px-3 py-1.5 bg-paper">
+                 class="field w-full">
         </label>
         <label class="block">
-          <span class="block text-xs font-medium text-ink-sec mb-1">Exercises to avoid (comma-separated)</span>
+          <span class="field-label">Exercises to avoid (comma-separated)</span>
           <input type="text" name="coach_avoid_exercises" maxlength="500" list="exercise-names"
                  value="{{ coach.avoid_exercises | join(', ') }}"
-                 class="w-full border border-line-dark rounded-lg px-3 py-1.5 bg-paper">
+                 class="field w-full">
           <datalist id="exercise-names">
             {% for name in exercise_names %}<option value="{{ name }}">{% endfor %}
           </datalist>
         </label>
         <label class="block sm:col-span-2">
-          <span class="block text-xs font-medium text-ink-sec mb-1">Coach note</span>
+          <span class="field-label">Coach note</span>
           <textarea name="coach_note" rows="3" maxlength="{{ coach_note_max }}"
                     placeholder="e.g. Keep squats to 2 days, no max singles before week 4, more pause work"
-                    class="w-full border border-line-dark rounded-lg px-3 py-1.5 bg-paper"></textarea>
+                    class="field w-full">{{ coach.note or '' }}</textarea>
         </label>
       </div>
     </details>
+    <div class="flex flex-wrap items-center gap-2">
     <button type="submit"
-            class="bg-navy text-white px-5 py-2 rounded-lg text-sm hover:bg-navy-700">
+            class="btn-primary">
       Generate program
     </button>
+    {# FEAT-33: free, so it replaced the "Test run" checkbox, which showed no plan #}
+    <button type="button" class="btn-secondary" hx-post="/generate/preview" hx-target="#plan-preview" hx-swap="innerHTML">
+      Preview the plan (free)
+    </button>
+    <a href="/generate/compare" class="link text-sm ml-2">Compare two plans</a>
+    </div>
   </form>
 </div>
+<div id="plan-preview" class="mt-4 empty:hidden" aria-live="polite"></div>
+
+{# UX-36: what the server turned the form down for; filled by the script below #}
+<div id="gen-errors" role="alert" class="mt-4 empty:hidden bg-red-50 border border-red-200 rounded-xl px-4 py-3"></div>
 
 <div id="gen-output" class="mt-6">
   {% if job_id %}{% include "partials/generate_result.html" %}{% endif %}
 </div>
 
+{% import "partials/terms.html" as terms %}
+<div class="mt-6">{{ terms.help(['phase', 'intensity', 'deload', 'superseded']) }}</div>
+
+{% endblock %}
+
+{% block extra_js %}
+<script>
+(function () {
+  // UX-38: the length only means something for a macrocycle
+  const macro = document.getElementById('macrocycle');
+  const macroWeeks = document.getElementById('macrocycle_weeks');
+  function syncMacro() { macroWeeks.disabled = !macro.checked; }
+  macro.addEventListener('change', syncMacro);
+  syncMacro();
+
+  // UX-37: the constraints are only sent when the box is ticked, so the first
+  // edit ticks it — unless the coach has unticked it on purpose.
+  const mode = document.getElementById('coach_mode');
+  let declined = false;
+  document.getElementById('coach-constraints').addEventListener('input', function (evt) {
+    if (evt.target.name === 'preset_name') return;           // naming a brief changes no constraint
+    if (evt.target.name === 'preset_id') declined = false;    // choosing one means using it (FEAT-21)
+    if (evt.target === mode) declined = !mode.checked;
+    else if (!declined) mode.checked = true;
+  });
+
+  // UX-36: htmx drops a 4xx body. The form's own refusals (422 a value, 409 a
+  // run already going) are swapped in under the form and stay there; anything
+  // else still goes to the error toast.
+  const errors = document.getElementById('gen-errors');
+  document.body.addEventListener('htmx:beforeRequest', function (evt) {
+    if (evt.target.tagName === 'FORM') errors.replaceChildren();
+  });
+  document.body.addEventListener('htmx:beforeSwap', function (evt) {
+    if (evt.detail.requestConfig.path !== '/generate/run') return;
+    const status = evt.detail.xhr.status;
+    if (status !== 422 && status !== 409) return;
+    evt.detail.shouldSwap = true;
+    evt.detail.isError = false;
+    evt.detail.target = errors;
+  });
+})();
+</script>
 {% endblock %}

@@ -14,10 +14,11 @@ only what breaks the plan, so a session that already fits comes back unchanged:
      (DOSE-1a; the week's range when the plan set none) — and inside
      Prilepin's per-set limit for the load's zone. Complexes keep their scheme.
   3. Sets are scaled so the session's competition-lift reps land within
-     DOSING_VOLUME_TOLERANCE of the session target (removed from the rows with
-     the most sets first, added to the rows with the fewest sets first, never
-     past DOSING_MAX_SETS, never added on a deload week — DOSE-1b), then
-     trimmed until no Prilepin zone exceeds its range (Prilepin table only).
+     DOSING_VOLUME_TOLERANCE of the session target and no Prilepin zone exceeds
+     its range (Prilepin table only): removed from the rows with the most sets
+     first, then added to the rows with the fewest sets first, never past
+     DOSING_MAX_SETS or a zone's range, never on a deload week (DOSE-1b).
+     Dosing a dosed session changes nothing (BUG-77).
   4. Squats and pulls above the warm-up cutoff move into the week's
      strength-curve band (load and reps).
   5. Any load change moves the RPE by DOSING_RPE_PER_PCT per % (half-point
@@ -30,7 +31,8 @@ wrote them. Every edit is returned as a readable line for generation_log.
 import math
 
 from complexes import comp_reps_per_set, counts_as_competition_lift
-from validate import strength_category
+from exercise_rows import fmt_dose, intensity_pct
+from volume import volume_zone
 
 from shared.constants import (
     CLEAN_AND_JERK_MAX_REPS,
@@ -38,18 +40,9 @@ from shared.constants import (
     DOSING_RPE_PER_PCT,
     DOSING_VOLUME_TOLERANCE,
     WARMUP_INTENSITY_CUTOFF_PCT,
-    WARMUP_VOLUME_EXCLUSION_PCT,
 )
-from shared.exercise_mapping import is_classic_lift
+from shared.exercise_mapping import is_classic_lift, strength_category
 from shared.prilepin import get_prilepin_data, get_prilepin_zone
-
-
-def _pct(ex: dict) -> float | None:
-    try:
-        v = ex.get("intensity_pct")
-        return float(v) if v is not None else None
-    except (TypeError, ValueError):
-        return None
 
 
 def _int(v, default: int = 0) -> int:
@@ -59,14 +52,9 @@ def _int(v, default: int = 0) -> int:
         return default
 
 
-def _fmt(ex: dict) -> str:
-    pct = _pct(ex)
-    return f"{ex.get('sets')}×{ex.get('reps')}" + (f" @ {pct:g}%" if pct is not None else "")
-
-
 def _set_pct(ex: dict, new: float) -> None:
     """Move the load and carry the RPE with it."""
-    old = _pct(ex)
+    old = intensity_pct(ex)
     ex["intensity_pct"] = new
     rpe = ex.get("rpe_target")
     if old is not None and rpe is not None:
@@ -81,13 +69,6 @@ def _prilepin_rep_cap(pct: float) -> int | None:
     zone = get_prilepin_zone(pct)
     data = get_prilepin_data(zone) if zone else None
     return data.get("reps_per_set_high") if data else None
-
-
-def _counts_for_volume(ex: dict) -> bool:
-    """The rows validate's session volume counts: comp lifts above the warm-up band."""
-    pct = _pct(ex)
-    return counts_as_competition_lift(ex) and pct is not None and pct > WARMUP_VOLUME_EXCLUSION_PCT \
-        and get_prilepin_zone(pct) is not None
 
 
 def dose_session(exercises: list[dict], week_target: dict, session_rep_target: int | None = None
@@ -105,9 +86,9 @@ def dose_session(exercises: list[dict], week_target: dict, session_rep_target: i
 
     for ex in exercises:
         name = ex.get("exercise_name") or "exercise"
-        before = _fmt(ex)
+        before = fmt_dose(ex)
         reasons: list[str] = []
-        pct = _pct(ex)
+        pct = intensity_pct(ex)
 
         if counts_as_competition_lift(ex):
             # 1. the week's ceiling
@@ -146,7 +127,7 @@ def dose_session(exercises: list[dict], week_target: dict, session_rep_target: i
                     reasons.append(f"{cat} reps {r_lo}–{r_hi}")
 
         if reasons:
-            edits.append(f"{name}: {before} → {_fmt(ex)} ({'; '.join(reasons)})")
+            edits.append(f"{name}: {before} → {fmt_dose(ex)} ({'; '.join(reasons)})")
 
     edits += _fit_session_volume(exercises, week_target, session_rep_target, floor)
     return exercises, edits
@@ -154,54 +135,65 @@ def dose_session(exercises: list[dict], week_target: dict, session_rep_target: i
 
 def _fit_session_volume(exercises: list[dict], week_target: dict, target: int | None,
                         floor: float) -> list[str]:
-    """3. Sets toward the session target, then under each Prilepin zone's range."""
-    rows = [ex for ex in exercises if _counts_for_volume(ex) and comp_reps_per_set(ex) > 0]
-    adjustable = [ex for ex in rows if (_pct(ex) or 0) >= floor]
+    """3. Sets under the session target's band and each Prilepin zone's range,
+    then up toward the target where both leave room.
+
+    Both cuts come before the additions, and an addition never passes a cap, so
+    a second pass finds nothing to do. Adding first and trimming the zone after
+    moved sets between the rows of a session that already fit (BUG-77)."""
+    zone_of = {id(ex): zone for ex in exercises if (zone := volume_zone(ex)) and comp_reps_per_set(ex) > 0}
+    rows = [ex for ex in exercises if id(ex) in zone_of]
+    adjustable = [ex for ex in rows if (intensity_pct(ex) or 0) >= floor]
     if not adjustable:
         return []
     before = {id(ex): _int(ex.get("sets"), 1) for ex in adjustable}
 
-    def total() -> int:
-        return sum(_int(ex.get("sets"), 1) * comp_reps_per_set(ex) for ex in rows)
+    zone_caps: dict[str, int] = {}
+    if (week_target.get("volume_table") or "prilepin") == "prilepin":
+        for zone in dict.fromkeys(zone_of.values()):
+            cap = (get_prilepin_data(zone) or {}).get("total_reps_range_high")
+            if cap:
+                zone_caps[zone] = cap
 
-    if target:
-        hi = math.floor(target * (1 + DOSING_VOLUME_TOLERANCE))
-        lo = math.ceil(target * (1 - DOSING_VOLUME_TOLERANCE))
-        while total() > hi:
-            cands = [ex for ex in adjustable if _int(ex.get("sets"), 1) > 1]
+    def total(zone: str | None = None) -> int:
+        """The session's reps, or one zone's."""
+        return sum(_int(ex.get("sets"), 1) * comp_reps_per_set(ex) for ex in rows
+                   if zone is None or zone_of[id(ex)] == zone)
+
+    def trim(limit: int, zone: str | None = None) -> None:
+        while total(zone) > limit:
+            cands = [ex for ex in adjustable
+                     if _int(ex.get("sets"), 1) > 1 and (zone is None or zone_of[id(ex)] == zone)]
             if not cands:
                 break
             # most sets first; among equals the latest row, so the primary lift keeps its work
             pick = max(cands, key=lambda ex: (_int(ex.get("sets"), 1), exercises.index(ex)))
             pick["sets"] = _int(pick.get("sets"), 1) - 1
-        # A deload is never filled up to its target (DOSE-1b): a short deload
-        # session is still a deload, and growing one row to reach the target
-        # turned a deload C&J 3×2 into 8×2.
-        while not week_target.get("is_deload") and total() < lo:
+
+    def zone_has_room(ex: dict) -> bool:
+        zone = zone_of[id(ex)]
+        return zone not in zone_caps or total(zone) + comp_reps_per_set(ex) <= zone_caps[zone]
+
+    hi = math.floor(target * (1 + DOSING_VOLUME_TOLERANCE)) if target else None
+    if hi is not None:
+        trim(hi)
+    for zone, cap in zone_caps.items():
+        trim(cap, zone)
+    # A deload is never filled up to its target (DOSE-1b): a short deload
+    # session is still a deload, and growing one row to reach the target
+    # turned a deload C&J 3×2 into 8×2.
+    if target and hi is not None and not week_target.get("is_deload"):
+        lo = math.ceil(target * (1 - DOSING_VOLUME_TOLERANCE))
+        while total() < lo:
             cands = [ex for ex in adjustable
-                     if _int(ex.get("sets"), 1) < DOSING_MAX_SETS and total() + comp_reps_per_set(ex) <= hi]
+                     if _int(ex.get("sets"), 1) < DOSING_MAX_SETS and total() + comp_reps_per_set(ex) <= hi
+                     and zone_has_room(ex)]
             if not cands:
                 break
             # fewest sets first, so added sets spread across the session's lifts
             # (DOSE-1b); among equals the earliest row, the primary lift
             pick = min(cands, key=lambda ex: (_int(ex.get("sets"), 1), exercises.index(ex)))
             pick["sets"] = _int(pick.get("sets"), 1) + 1
-
-    if (week_target.get("volume_table") or "prilepin") == "prilepin":
-        zones: dict[str | None, list[dict]] = {}   # None = below the lowest zone
-        for ex in rows:
-            zones.setdefault(get_prilepin_zone(_pct(ex) or 0.0), []).append(ex)
-        for zone, zrows in zones.items():
-            data = (get_prilepin_data(zone) if zone else None) or {}
-            cap = data.get("total_reps_range_high")
-            if not cap:
-                continue
-            while sum(_int(ex.get("sets"), 1) * comp_reps_per_set(ex) for ex in zrows) > cap:
-                cands = [ex for ex in zrows if ex in adjustable and _int(ex.get("sets"), 1) > 1]
-                if not cands:
-                    break
-                pick = max(cands, key=lambda ex: (_int(ex.get("sets"), 1), exercises.index(ex)))
-                pick["sets"] = _int(pick.get("sets"), 1) - 1
 
     out = []
     for ex in adjustable:

@@ -11,7 +11,7 @@ Run: PYTHONUTF8=1 uv run pytest tests/test_import_program_csv.py -q
 import csv
 import io
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -334,6 +334,32 @@ def test_write_program_inserts_sessions_exercises_logs_and_outcome():
     compute_outcome.assert_called_once_with(100, 1, conn)
     save_outcome.assert_called_once_with(compute_outcome.return_value, conn)
     assert conn.commit.call_count >= 2
+
+
+@pytest.mark.parametrize("zone, today", [("Pacific/Auckland", date(2026, 3, 2)), ("UTC", date(2026, 3, 1)),
+                                         (None, date(2026, 3, 1))])
+def test_cli_default_dates_are_the_athletes(tmp_path, zone, today):
+    """UTIL-13: both importers defaulted the start date from the server's clock."""
+    import import_program_md as ipm
+    from tests.factories import fixed_clock
+
+    import shared.db
+
+    sheet, doc = tmp_path / "s.csv", tmp_path / "p.md"
+    sheet.write_text("x", encoding="utf-8")
+    doc.write_text("**Week 1**\n\n**Day 1**\n**Back SQ:** 70% x4\n", encoding="utf-8")
+    program = _parse()
+    with fixed_clock("2026-03-01T23:30", ipc, ipm), \
+         patch.object(shared.db, "fetch_one", return_value={"timezone": zone}), \
+         patch.object(ipc, "load_program_csv", return_value=program), \
+         patch.object(ipm.program_store, "exercise_lookup", return_value={}):
+        starts = []
+        for mod, path in ((ipc, sheet), (ipm, doc)):
+            with patch.object(mod, "get_connection"), patch.object(mod, "find_previous_import", return_value=[]), \
+                 patch.object(mod, "write_program", return_value=5) as write:
+                assert mod.main(["--file", str(path), "--athlete-id", "1"]) == 0
+            starts.append(write.call_args.kwargs["start_date"])
+    assert starts == [today - timedelta(days=7 * len(program.weeks)), today]
 
 
 def test_write_program_without_logs_skips_outcome():

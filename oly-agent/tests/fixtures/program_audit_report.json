@@ -1,0 +1,42 @@
+{
+  "version": 3,
+  "counts": {"error": 16, "warning": 10, "info": 1},
+  "weeks": [
+    {"week": 1, "deload": false, "comp_reps": 28, "target": 30, "top_pct": 81.5, "ceiling": 80, "floor": 70, "complete": true},
+    {"week": 2, "deload": false, "comp_reps": 27, "target": 40, "top_pct": 75.0, "ceiling": 84, "floor": 72, "complete": true},
+    {"week": 3, "deload": true, "comp_reps": 30, "target": 14, "top_pct": 78.0, "ceiling": 70, "floor": 60, "complete": true},
+    {"week": 4, "deload": false, "comp_reps": 24, "target": 24, "top_pct": 81.0, "ceiling": 90, "floor": 82, "complete": true},
+    {"week": 5, "deload": false, "comp_reps": 4, "target": null, "top_pct": 91.0, "ceiling": 92, "floor": 85, "complete": false}
+  ],
+  "citations": {"cited_exercises": 4, "citations": 5, "outside_prompt": 3, "unsupported": 1, "checked": 3, "population": 1},
+  "sessions_without_context": 2,
+  "findings": [
+    {"severity": "error", "check": "slots", "message": "planned session is missing or empty", "week": 5, "day": 2, "exercise": null},
+    {"severity": "info", "check": "slots", "message": "sessions outside the plan (max test or cap): W5D3", "week": null, "day": null, "exercise": null},
+    {"severity": "error", "check": "intensity", "message": "81.5% is over the week's 80% ceiling", "week": 1, "day": 2, "exercise": "Clean & Jerk"},
+    {"severity": "warning", "check": "weekly_volume", "message": "27 comp-lift reps vs 40 planned (-32%)", "week": 2, "day": null, "exercise": null},
+    {"severity": "error", "check": "weekly_volume", "message": "30 comp-lift reps vs 14 planned (+114%, deload)", "week": 3, "day": null, "exercise": null},
+    {"severity": "error", "check": "intensity", "message": "78% is over the week's 70% ceiling", "week": 3, "day": 1, "exercise": "Snatch"},
+    {"severity": "warning", "check": "intensity", "message": "top comp-lift set 81% never reaches the week's 82% floor", "week": 4, "day": null, "exercise": null},
+    {"severity": "error", "check": "coach", "message": "91% is over the coach's 88% cap", "week": 5, "day": 1, "exercise": "Snatch"},
+    {"severity": "warning", "check": "block_shape", "message": "ceiling rises 80 → 84% but the top set falls 81.5 → 75%", "week": 2, "day": null, "exercise": null},
+    {"severity": "error", "check": "block_shape", "message": "deload has 30 comp-lift reps, not fewer than week 2's 27", "week": 3, "day": null, "exercise": null},
+    {"severity": "warning", "check": "block_shape", "message": "deload top set 78% is heavier than week 2's 75%", "week": 3, "day": null, "exercise": null},
+    {"severity": "warning", "check": "lift_drift", "message": "snatch work changes within the wave from week 1: W1 Snatch → W2 Power Snatch + Snatch + Overhead Squat", "week": 1, "day": 1, "exercise": null},
+    {"severity": "warning", "check": "lift_drift", "message": "squat work changes within the wave from week 1: W1 Back Squat → W2 Front Squat", "week": 1, "day": 1, "exercise": null},
+    {"severity": "warning", "check": "lift_drift", "message": "clean work changes within the wave from week 1: W1 Clean & Jerk → W2 Clean", "week": 1, "day": 2, "exercise": null},
+    {"severity": "warning", "check": "lift_drift", "message": "jerk work changes within the wave from week 1: W1 — → W2 Push Jerk", "week": 1, "day": 2, "exercise": null},
+    {"severity": "error", "check": "coach", "message": "exercise is on the avoid list", "week": 1, "day": 2, "exercise": "Good Morning"},
+    {"severity": "error", "check": "coach", "message": "exercise is on the avoid list", "week": 2, "day": 2, "exercise": "Push Jerk"},
+    {"severity": "error", "check": "coach", "message": "2 sessions planned, coach asked for 3", "week": 1, "day": null, "exercise": null},
+    {"severity": "error", "check": "coach", "message": "2 sessions planned, coach asked for 3", "week": 2, "day": null, "exercise": null},
+    {"severity": "error", "check": "coach", "message": "2 sessions planned, coach asked for 3", "week": 3, "day": null, "exercise": null},
+    {"severity": "error", "check": "coach", "message": "2 sessions planned, coach asked for 3", "week": 4, "day": null, "exercise": null},
+    {"severity": "error", "check": "coach", "message": "2 sessions planned, coach asked for 3", "week": 5, "day": null, "exercise": null},
+    {"severity": "warning", "check": "citations", "message": "C3 (chunk 13) names neither the exercise, its family nor a targeted fault", "week": 1, "day": 1, "exercise": "Back Squat"},
+    {"severity": "error", "check": "citations", "message": "cites C9, which the prompt didn't show", "week": 1, "day": 2, "exercise": "Clean & Jerk"},
+    {"severity": "error", "check": "citations", "message": "source chunk(s) [99] were not in the session's prompt", "week": 1, "day": 2, "exercise": "Clean & Jerk"},
+    {"severity": "error", "check": "citations", "message": "source chunk(s) [11] were not in the session's prompt", "week": 2, "day": 1, "exercise": "Power Snatch"},
+    {"severity": "warning", "check": "context", "message": "2 session(s) generated with no knowledge context: W2D2, W3D1", "week": null, "day": null, "exercise": null}
+  ]
+}

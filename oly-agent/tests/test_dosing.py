@@ -139,3 +139,12 @@ def test_deload_sessions_are_never_filled_up_to_the_target():
     over = [_ex("Snatch", 9, 2, 65)]
     dose_session(over, _week(is_deload=True, intensity_floor=55), session_rep_target=10)
     assert over[0]["sets"] * 2 <= 11                      # still trimmed down to the target
+
+
+def test_a_jerk_off_the_jerk_max_is_clamped_like_the_other_lifts():
+    """BUG-31: a Split Jerk at 95% of the jerk max kept its load in an 80% week."""
+    exs = [_ex("Split Jerk", 3, 5, 95, ref="jerk"), _ex("Jerk Recovery", 3, 1, 105, ref="jerk", order=2)]
+    week = _week(intensity_ceiling=80)
+    dose_session(exs, week)
+    assert exs[0]["intensity_pct"] == 80 and exs[0]["reps"] < 5
+    assert (exs[1]["intensity_pct"], exs[1]["sets"], exs[1]["reps"]) == (105, 3, 1)      # supramaximal on purpose

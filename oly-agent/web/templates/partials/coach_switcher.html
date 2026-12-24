@@ -1,0 +1,8 @@
+{# UX-35: switch straight to another athlete from the coaching banner #}
+<form id="coach-switcher" method="post" action="/coach/switch" class="flex items-center gap-2">
+  <label for="switch-athlete" class="sr-only">Switch athlete</label>
+  <select id="switch-athlete" name="athlete_id" class="rounded-lg border border-amber-200 bg-paper px-2 py-1 text-sm text-ink max-w-[12rem]">
+    {% for a in athletes %}<option value="{{ a.id }}"{% if a.id == acting_id %} selected{% endif %}>{{ a.name }}</option>{% endfor %}
+  </select>
+  <button type="submit" class="font-medium text-amber-800 hover:text-ink">Switch</button>
+</form>

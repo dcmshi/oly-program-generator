@@ -14,28 +14,26 @@ are reused, only the missing page groups go to the model, and the result is
 written back before returning. `--no-ocr-cache` on pipeline.py bypasses it.
 """
 
-import hashlib
 import json
 import logging
 from pathlib import Path
 
+from paths import OCR_CACHE_DIRNAME, ocr_cache_path
+
+from shared.hashing import file_sha256
+from shared.jsonio import write_json_atomic
+
+__all__ = ["CACHE_DIRNAME", "OcrCache", "file_sha256"]
+
 logger = logging.getLogger(__name__)
 
-CACHE_DIRNAME = ".ocr_cache"
-
-
-def file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 16), b""):
-            h.update(block)
-    return h.hexdigest()
+CACHE_DIRNAME = OCR_CACHE_DIRNAME
 
 
 class OcrCache:
     def __init__(self, pdf_path: Path, model: str, cache_dir: Path | None = None):
         self.model = model
-        self.path = (cache_dir or pdf_path.parent / CACHE_DIRNAME) / f"{file_sha256(pdf_path)}.json"
+        self.path = ocr_cache_path(pdf_path, cache_dir or pdf_path.parent / CACHE_DIRNAME)
         self._data = self._load()
 
     def _load(self) -> dict:
@@ -77,8 +75,10 @@ class OcrCache:
         self._data.setdefault("views", {})[f"{page_index}:{view}"] = text
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self._data, ensure_ascii=False), encoding="utf-8")
+        """Replace the cache file in one step (UTIL-2): a kill mid-save used to
+        truncate it, and `_load` then started fresh and paid for the book again.
+        Called from the extractor's main thread only, like every `put`."""
+        write_json_atomic(self.path, self._data)
 
     def __len__(self) -> int:
         return len(self._data["pages"])

@@ -6,7 +6,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse
-from web.auth import get_current_athlete_id
+from web.auth import get_account_id, get_current_athlete_id
 from web.deps import get_db, limiter
 from web.queries import session_edit as q
 
@@ -76,16 +76,18 @@ async def regenerate(
     note: Annotated[str, Form(max_length=NOTE_MAX_CHARS)] = "",
     conn=Depends(get_db),
     athlete_id: int = Depends(get_current_athlete_id),
+    account_id: int = Depends(get_account_id),
 ):
     from web import jobs
     from web.app import templates
     row = _refuse_unless_editable(await q.editable_session(conn, program_id, week, day), athlete_id)
     if not row["resumable_plan"]:
         raise HTTPException(status_code=409, detail="This program predates resume support; its plan can't be rebuilt")
+    await jobs.require_budget(conn, account_id)      # FEAT-40
     try:
         job_id = await jobs.submit_session_regeneration(
             athlete_id, program_id, week, day, note=note.strip() or None,
-            request_id=getattr(request.state, "request_id", "-"))
+            request_id=getattr(request.state, "request_id", "-"), account_id=account_id)
     except jobs.GenerationInFlightError:
         return HTMLResponse('<p class="text-amber-700 text-xs">A generation is already running for your '
                             "account — try again when it finishes.</p>", status_code=409)

@@ -9,10 +9,11 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from max_test import MAX_TEST_LABEL
-from web.auth import get_current_athlete_id
+from web.auth import get_account_id, get_current_athlete_id, get_form_athlete_id
 from web.deps import get_db, limiter
 from web.options import MAX_KG
 from web.queries import program as q
+from web.training_days import session_calendar, too_few_weekdays
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/program")
@@ -93,12 +94,13 @@ async def program_detail(
         logger.warning(f"Athlete {athlete_id} attempted to access program {program_id} owned by {program['athlete_id']}")
         raise HTTPException(status_code=404, detail="Program not found")
     weeks = await q.get_program_weeks(conn, program_id)
-    volume_data = await q.get_program_volume_by_week(conn, program_id)
+    volume_data = await q.get_program_volume_by_week(conn, program_id, weeks)
     macro = (await q.get_macrocycle_view(conn, athlete_id, program["macrocycle_id"])
              if program.get("macrocycle_id") else None)
     # The page opens on the athlete's current week of an active program (UX-10);
     # a draft or finished program has no "current" week and opens on the first.
     current_week = None
+    weekdays: list[int] = []
     if program["status"] == "active" and program.get("start_date") and program.get("duration_weeks"):
         from web.queries import dashboard as dq
         from web.routers.dashboard import _current_week
@@ -106,20 +108,31 @@ async def program_detail(
         from shared.timeutil import today_in_tz
         today = today_in_tz(await dq.get_athlete_timezone(conn, athlete_id))
         current_week = _current_week(program["start_date"], program["duration_weeks"], today)
+        weekdays = await dq.get_training_weekdays(conn, athlete_id)     # UX-25
     # FEAT-2: the sources each session's prompt cited, for the per-exercise "Why"
     from web.queries.share import sources_by_session
     sources = await sources_by_session(conn, program_id)
     # FEAT-4 / GEN-3: loads behind the current maxes, or logs calling for a cut
     from web.queries.adapt import preview
     redose = await preview(conn, program)
+    editable = program["status"] in ("draft", "active")
+    # UX-47: the sessions saved with unresolved validation errors
+    flagged = await q.get_flagged_sessions(conn, program_id) if editable and weeks else set()
+    # UX-29: what activating this draft would supersede
+    replaces = None
+    if program["status"] == "draft":
+        from web.queries.dashboard import get_program_to_replace
+        replaces = await get_program_to_replace(conn, athlete_id, program_id)
     logger.info(f"Program {program_id} detail: {len(weeks)} weeks, status={program['status']}")
     return templates.TemplateResponse(request, "program.html", {
         "request": request, "program": program, "weeks": weeks, "volume_data": volume_data,
         "macro": macro, "current_week": current_week, "sources": sources, "redose": redose,
+        "session_day": session_calendar(program, weekdays), "too_few_weekdays": too_few_weekdays(program, weekdays),
         # FEAT-1: swap / regenerate controls on a draft or the active program
-        "editable": program["status"] in ("draft", "active"),
+        "editable": editable, "flagged_sessions": flagged, "replaces": replaces,
         "can_regenerate": bool((program.get("generation_params") or {}).get("resume")),
         "max_test_label": MAX_TEST_LABEL,
+        "gen_stats": await q.generation_stats(conn, athlete_id, program_id),     # UX-32: the header's cost
     })
 
 
@@ -132,20 +145,29 @@ async def activate(
     athlete_id: int = Depends(get_current_athlete_id),
 ):
     from web.app import templates
-    program = await q.get_program(conn, program_id)
+    program = await q.get_program_head(conn, program_id)
     if not program or program["athlete_id"] != athlete_id:
         raise HTTPException(status_code=404, detail="Program not found")
     # Only a draft can be activated — flipping a completed/abandoned program
     # back to active carries stale outcome_summary/end_date (audit5 web-L1)
     if program["status"] != "draft":
         raise HTTPException(status_code=409, detail="Only a draft program can be activated")
+    # BUG-46: a draft the worker is writing (or resuming) has no finished
+    # rationale; activated, it could no longer be resumed if the run stopped.
+    # A finished draft can be activated while another job runs.
+    from web import jobs
+    unfinished = not (program.get("rationale") or "").strip() or q.is_resumable(program)
+    if unfinished and await jobs.generation_running(athlete_id):
+        logger.info(f"Activation of draft {program_id} refused: a generation is running for athlete {athlete_id}")
+        raise HTTPException(status_code=409,
+                            detail="A program generation is running — activate this draft when it finishes")
     from web.queries import dashboard as dq
 
     from shared.timeutil import today_in_tz
     # Week 1 starts today in the athlete's timezone, not on the generation day (BUG-13)
     today = today_in_tz(await dq.get_athlete_timezone(conn, athlete_id))
     await q.activate_program(conn, program_id, athlete_id, today)
-    program = await q.get_program(conn, program_id)
+    program = await q.get_program_head(conn, program_id)
     logger.info(f"Program {program_id} activated for athlete {athlete_id}")
     return templates.TemplateResponse(request, "partials/program_actions_update.html", {
         "request": request, "program": program,
@@ -159,9 +181,10 @@ async def complete(
     request: Request,
     conn=Depends(get_db),
     athlete_id: int = Depends(get_current_athlete_id),
+    account_id: int = Depends(get_account_id),
 ):
     from web.app import templates
-    program = await q.get_program(conn, program_id)
+    program = await q.get_program_head(conn, program_id)
     if not program or program["athlete_id"] != athlete_id:
         logger.warning(f"Complete requested for missing/unowned program {program_id}")
         raise HTTPException(status_code=404, detail="Program not found")
@@ -174,7 +197,8 @@ async def complete(
     outcome = await q.complete_program(conn, program_id, athlete_id)
     make_rate = "not logged" if outcome.avg_make_rate is None else f"{outcome.avg_make_rate:.0%}"
     logger.info(f"Program {program_id} completed: adherence={outcome.adherence_pct}%, make_rate={make_rate}")
-    macro_next = await _advance_macrocycle(program, outcome, athlete_id, request) if program.get("macrocycle_id") else None
+    macro_next = (await _advance_macrocycle(program, outcome, athlete_id, request, conn, account_id)
+                  if program.get("macrocycle_id") else None)
     return templates.TemplateResponse(request, "partials/outcome_summary.html", {
         "request": request, "outcome": outcome, "program_id": program_id, "macro_next": macro_next,
         # The partial refreshes the action buttons out-of-band, so it needs the
@@ -183,7 +207,8 @@ async def complete(
     })
 
 
-async def _advance_macrocycle(program, outcome, athlete_id: int, request: Request) -> dict | None:
+async def _advance_macrocycle(program, outcome, athlete_id: int, request: Request, conn,
+                              account_id: int) -> dict | None:
     """PLAN-3e: re-flow the macrocycle after a block completes and queue the
     next block. Returns {"message", "finished", "queued", "error"} for the
     outcome card; a failure here never fails the completion itself."""
@@ -200,9 +225,12 @@ async def _advance_macrocycle(program, outcome, athlete_id: int, request: Reques
     if info["finished"]:
         return result
     try:
+        await jobs.require_budget(conn, account_id)      # FEAT-40
         await jobs.submit_generation(athlete_id, request_id=getattr(request.state, "request_id", "-"),
-                                     macrocycle={"id": info["macrocycle_id"]})
+                                     macrocycle={"id": info["macrocycle_id"]}, account_id=account_id)
         result["queued"] = True
+    except jobs.BudgetReached as e:
+        result["error"] = f"{e.message} Generate the next block from the Generate page then."
     except jobs.GenerationInFlightError:
         result["error"] = "Another generation is running — generate the next block from the Generate page when it finishes."
     except Exception as e:
@@ -218,19 +246,21 @@ async def resume_generation(
     request: Request,
     conn=Depends(get_db),
     athlete_id: int = Depends(get_current_athlete_id),
+    account_id: int = Depends(get_account_id),
 ):
     """RESUME-1: continue a draft whose generation stopped early — sessions
     already saved are kept, the rest are generated, the rationale is rewritten."""
     from web import jobs
     from web.app import templates
-    program = await q.get_program(conn, program_id)
+    program = await q.get_program_head(conn, program_id)
     if not program or program["athlete_id"] != athlete_id:
         raise HTTPException(status_code=404, detail="Program not found")
     if not q.is_resumable(program):
         raise HTTPException(status_code=409, detail="This program has nothing to resume")
+    await jobs.require_budget(conn, account_id)      # FEAT-40
     try:
         job_id = await jobs.submit_generation(athlete_id, request_id=getattr(request.state, "request_id", "-"),
-                                              resume_program_id=program_id)
+                                              resume_program_id=program_id, account_id=account_id)
     except jobs.GenerationInFlightError:
         return HTMLResponse(
             '<div class="text-amber-700 text-sm">A program generation is already running for your account — '
@@ -290,7 +320,7 @@ async def delete_program(
     conn=Depends(get_db),
     athlete_id: int = Depends(get_current_athlete_id),
 ):
-    program = await q.get_program(conn, program_id)
+    program = await q.get_program_head(conn, program_id)
     if not program or program["athlete_id"] != athlete_id:
         logger.warning(f"Delete requested for missing/unowned program {program_id} by athlete {athlete_id}")
         raise HTTPException(status_code=404, detail="Program not found")
@@ -316,7 +346,7 @@ async def abandon(
     athlete_id: int = Depends(get_current_athlete_id),
 ):
     from web.app import templates
-    program = await q.get_program(conn, program_id)
+    program = await q.get_program_head(conn, program_id)
     if not program or program["athlete_id"] != athlete_id:
         raise HTTPException(status_code=404, detail="Program not found")
     # Same guard as activate and complete: without it, abandoning a completed
@@ -336,7 +366,7 @@ async def delete_max(
     request: Request,
     exercise_name: Annotated[str, Form(min_length=1, max_length=200)],
     conn=Depends(get_db),
-    athlete_id: int = Depends(get_current_athlete_id),
+    athlete_id: int = Depends(get_form_athlete_id),
 ):
     try:
         await q.delete_athlete_max(conn, athlete_id, exercise_name)
@@ -352,15 +382,17 @@ LB_TO_KG = 0.45359237
 
 
 async def _maxes_response(request: Request, conn, athlete_id: int, **extra):
-    """The maxes partial, plus the dashboard's Goal Progress and Lift Ratios as
-    out-of-band swaps — both read the maxes and showed the old value until a
-    reload (QA-1)."""
+    """The maxes partial, plus the dashboard's Goal Progress, Lift Ratios and
+    sparklines as out-of-band swaps — they read the maxes and showed the old
+    value until a reload (QA-1)."""
     from web.app import templates
     from web.queries import dashboard as dq
+    from web.queries import max_history as mh
     return templates.TemplateResponse(request, "partials/maxes_table.html", {
         "request": request, "maxes": await q.get_athlete_maxes(conn, athlete_id),
         "goal_progress": await dq.get_goal_progress(conn, athlete_id),
         "ratios": await dq.get_lift_ratios(conn, athlete_id),
+        "sparklines": await mh.load_sparklines(conn, athlete_id),
         "oob": True, **extra,
     })
 
@@ -387,7 +419,7 @@ async def update_max(
     weight_kg: Annotated[float, Form(gt=0, le=MAX_KG / LB_TO_KG)],
     unit: Annotated[str, Form(pattern="^(kg|lb)$")] = "kg",
     conn=Depends(get_db),
-    athlete_id: int = Depends(get_current_athlete_id),
+    athlete_id: int = Depends(get_form_athlete_id),
 ):
     from web.queries import dashboard as dq
 

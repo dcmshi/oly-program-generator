@@ -43,24 +43,13 @@ python_files = ["test_*.py"]
 python_functions = ["test_*"]
 addopts = "--tb=short -q"
 markers = [
-    "live_db: requires live Postgres connection",
-    "live_api: requires ANTHROPIC_API_KEY or OPENAI_API_KEY",
-    "integration: requires INTEGRATION_TESTS=1",
+    "live_db: needs Postgres (INTEGRATION_DB=1 or INTEGRATION_TESTS=1)",
+    "live_api: calls a paid API (INTEGRATION_PAID=1 or INTEGRATION_TESTS=1)",
+    "integration: needs both (INTEGRATION_TESTS=1)",
 ]
+filterwarnings = ["error"]    # a deprecation in our own code fails the suite (TEST-34)
 
-[tool.coverage.run]
-source = ["."]
-omit = ["tests/*", ".venv/*", "*/site-packages/*"]
-
-[tool.coverage.report]
-show_missing = true
-skip_empty = true
-exclude_lines = [
-    "pragma: no cover",
-    "if __name__ == .__main__.:",
-    "raise NotImplementedError",
-    "\\.\\.\\.",
-]
+# coverage is configured in .coveragerc (it wins over a [tool.coverage] table here)
 
 [tool.ty.environment]
 python-version = "3.11"

@@ -26,12 +26,15 @@ import import_program_csv as csvi
 import import_program_md as mdi
 import program_store
 
+from shared.constants import EXERCISE_NAME_MAX_CHARS, STORABLE_INTENSITY_PCT_MAX, STORABLE_PROGRAM_WEEKS_MAX
 from shared.db import fetch_all
 
 KINDS = ("csv", "md")
 MODES = ("train", "history")
 IMPORT_MAX_BYTES = 512 * 1024
 _SOURCE = {"csv": "csv_import", "md": mdi.SOURCE}
+SESSION_LABEL_MAX_CHARS = 200     # program_sessions.session_label VARCHAR(200)
+MAX_COUNT = 10_000                # sets, reps, day numbers: far past any program, far inside INT
 
 
 class ImportRefused(ValueError):
@@ -48,15 +51,65 @@ def detect_kind(filename: str) -> str | None:
 
 
 def parse(kind: str, text: str):
-    """The parsed program; ImportRefused with the parser's reason on a bad file."""
+    """The parsed program; ImportRefused with the parser's reason on a bad
+    file, or with what the database would reject (BUG-43)."""
+    if kind not in KINDS:
+        raise ImportRefused(f"Unknown file kind {kind!r}")
+    _refuse_nul("The file", text)
     try:
-        if kind == "csv":
-            return csvi.parse_program_csv(list(csv.reader(io.StringIO(text))))
-        if kind == "md":
-            return mdi.parse_program_md(text)
-    except ValueError as e:
+        program = (csvi.parse_program_csv(list(csv.reader(io.StringIO(text)))) if kind == "csv"
+                   else mdi.parse_program_md(text))
+    except (ValueError, csv.Error) as e:
         raise ImportRefused(f"Couldn't read the file: {e}") from e
-    raise ImportRefused(f"Unknown file kind {kind!r}")
+    check_storable(kind, program)
+    return program
+
+
+def exit_unless_storable(kind: str, program) -> None:
+    """The CLIs' check, before they touch the database: the reason and exit
+    code 1 instead of a constraint error's traceback (BUG-43)."""
+    try:
+        check_storable(kind, program)
+    except ImportRefused as e:
+        raise SystemExit(str(e)) from e
+
+
+def _refuse_nul(what: str, value: str) -> None:
+    if chr(0) in value:           # Postgres text can't hold one; psycopg2 raises a bare ValueError
+        raise ImportRefused(f"{what} contains a NUL character — export it again as plain text.")
+
+
+def check_storable(kind: str, program) -> None:
+    """Refuse what a DB constraint would reject at the INSERT, so a clean
+    preview means the import works: a 17-week sheet used to preview fine and
+    then fail with a 500 (BUG-43)."""
+    label_fn = csvi.session_label if kind == "csv" else mdi.md_session_label
+    weeks = len(program.weeks)
+    if weeks > STORABLE_PROGRAM_WEEKS_MAX:
+        raise ImportRefused(f"The file has {weeks} weeks; a program holds at most {STORABLE_PROGRAM_WEEKS_MAX}. "
+                            "Split it into two files.")
+    if not program.sessions:
+        raise ImportRefused("The file has no training days (“Day 1”, “Day 2”, …).")
+    seen: set[tuple[int, int]] = set()
+    for week, day in program.sessions:
+        where = f"Week {week.number}, day {day.number}"
+        if day.number > MAX_COUNT:
+            raise ImportRefused(f"{where}: the day number is out of range.")
+        if (week.number, day.number) in seen:
+            raise ImportRefused(f"{where} appears twice — number each day of a week once.")
+        seen.add((week.number, day.number))
+        if len(label_fn(week, day)) > SESSION_LABEL_MAX_CHARS:
+            raise ImportRefused(f"{where}: the week or day heading is over {SESSION_LABEL_MAX_CHARS} characters.")
+        for ex in day.exercises:
+            name = ex.exercise_name
+            if len(name) > EXERCISE_NAME_MAX_CHARS:
+                raise ImportRefused(f"{where}: an exercise name is over {EXERCISE_NAME_MAX_CHARS} characters "
+                                    f"(“{name[:40]}…”).")
+            # NaN fails the comparison too
+            if ex.intensity_pct is not None and not 0 < ex.intensity_pct <= STORABLE_INTENSITY_PCT_MAX:
+                raise ImportRefused(f"{where}, {name}: {ex.intensity_pct:g}% isn't a usable intensity.")
+            if not (1 <= ex.sets <= MAX_COUNT and 1 <= ex.reps <= MAX_COUNT):
+                raise ImportRefused(f"{where}, {name}: {ex.sets} sets of {ex.reps} is out of range.")
 
 
 def _title_weeks(filename: str) -> int | None:
@@ -66,6 +119,7 @@ def _title_weeks(filename: str) -> int | None:
 
 def preview(conn, athlete_id: int, kind: str, text: str, filename: str) -> dict:
     """What an import would write — no writes."""
+    _refuse_nul("The file name", filename)
     program = parse(kind, text)
     lookup = program_store.exercise_lookup(conn)
     unmapped = (csvi.resolve_catalogue_ids if kind == "csv" else mdi.resolve_ids)(program, lookup)
@@ -76,7 +130,8 @@ def preview(conn, athlete_id: int, kind: str, text: str, filename: str) -> dict:
         "unmapped": sorted(set(unmapped)),
         "previous": csvi.find_previous_import(conn, athlete_id, PurePath(filename).name, source=_SOURCE[kind]),
         "default_name": (csvi.DEFAULT_NAME if kind == "csv" and filename.lower().startswith("general strength")
-                         else f"{PurePath(filename).stem} (imported)"),
+                         # cut to fit the confirm form's 200-character name
+                         else f"{PurePath(filename).stem[:180]} (imported)"),
     }
 
 
@@ -103,6 +158,8 @@ def import_program(conn, athlete_id: int, kind: str, text: str, filename: str, *
         raise ImportRefused(f"Unknown mode {mode!r}")
     if mode == "history" and kind != "csv":
         raise ImportRefused("Only a CSV sheet can be imported as completed history")
+    _refuse_nul("The file name", filename)
+    _refuse_nul("The program name", name)
     program = parse(kind, text)
     source_name = PurePath(filename).name
     previous = csvi.find_previous_import(conn, athlete_id, source_name, source=_SOURCE[kind])

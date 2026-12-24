@@ -1,0 +1,146 @@
+{# FEAT-13: how the competition maxes moved, the records along the way, and — only
+   when `max_history.project_total` finds enough to go on — when the goal total is
+   due. `timeline` is `max_history.build_timeline`. #}
+{% if timeline.any or timeline.meets %}
+<section class="bg-paper border border-line rounded-xl p-5 shadow-sm mb-6 space-y-5" aria-labelledby="max-timeline-heading">
+  <h2 id="max-timeline-heading" class="font-semibold">Maxes over time</h2>
+
+  {% if timeline.drawn %}
+  <div class="relative print:hidden" style="height: 220px;">
+    <canvas id="max-chart" role="img" aria-label="
+      {%- for lift in timeline.lifts if lift.points -%}
+      {{ lift.name }} max from {{ lift.points[0].y | fmt_weight }} to {{ lift.points[-1].y | fmt_weight }}{{ ', ' }}
+      {%- endfor -%}
+      {{ timeline.meets | length }} meet results marked. The records are listed below."></canvas>
+  </div>
+  {% else %}
+  <p class="text-sm text-ink-sec">The chart starts with your second snatch or clean &amp; jerk max.
+    Update a max on the <a href="/#maxes" class="link">dashboard</a>, or
+    <a href="/competition#meet-results" class="link">log a meet</a>.</p>
+  {% endif %}
+
+  {% set p = timeline.projection %}
+  {% if p %}
+  <div>
+    <h3 class="text-sm font-medium mb-1">On course for a {{ p.target | fmt_weight }} total</h3>
+    <p class="text-sm text-ink-sec">Around <strong>{{ p.date | fmt_date }}</strong> — somewhere between
+      {{ p.early | fmt_date }} and {{ p.late | fmt_date }}.</p>
+    <p class="text-xs text-ink-muted mt-1">This is a straight line through your {{ p.points }} totals since {{ p.first | fmt_date }}
+      ({{ p.per_month | fmt_weight_delta }} a month), with the range that line would hold about four times in five.
+      Progress slows as you get stronger, so read it as the pace so far, not a promise.</p>
+    <div class="relative mt-3 print:hidden" style="height: 180px;">
+      <canvas id="total-chart" role="img" aria-label="Snatch plus clean and jerk total, now {{ timeline.totals[-1].y | fmt_weight }}, with a line to {{ p.target | fmt_weight }} around {{ p.date | fmt_date }}."></canvas>
+    </div>
+  </div>
+  {% endif %}
+
+  <div>
+    <h3 class="text-sm font-medium mb-1">Personal records</h3>
+    {% if timeline.records %}
+    <table class="w-full text-sm">
+      <thead>
+        <tr class="text-xs text-ink-faint border-b border-line-light">
+          <th scope="col" class="text-left py-1 font-medium">Date</th>
+          <th scope="col" class="text-left py-1 font-medium">Lift</th>
+          <th scope="col" class="text-right py-1 font-medium">Max</th>
+          <th scope="col" class="text-right py-1 font-medium">Gain</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-line-faint">
+        {% for r in timeline.records %}
+        <tr>
+          <td class="py-1.5 text-ink-muted whitespace-nowrap">{{ r.date | fmt_date }}</td>
+          <td class="py-1.5">{{ r.lift }}{% if r.meet %} <span class="text-xs text-ink-muted">· meet</span>{% endif %}</td>
+          <td class="py-1.5 text-right whitespace-nowrap">{{ r.kg | fmt_weight }}</td>
+          <td class="py-1.5 text-right text-green-800 whitespace-nowrap">{{ r.delta | fmt_weight_delta }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% if timeline.more_records %}<p class="text-xs text-ink-muted mt-1">{{ timeline.more_records }} older not shown.</p>{% endif %}
+    {% else %}
+    <p class="text-sm text-ink-muted">None yet. The first max you enter for a lift is the starting point; every heavier one after it is listed here.</p>
+    {% endif %}
+  </div>
+</section>
+
+{% if timeline.drawn or p %}
+<script type="application/json" id="max-timeline-data">{{ {
+  'lifts': timeline.lifts, 'meets': timeline.meets, 'totals': timeline.totals,
+  'line': p.line if p else none, 'target': p.target if p else none} | tojson }}</script>
+<script src="{{ static_url('vendor/chart.umd.min.js') }}"></script>
+{# a variable, not a literal: Jinja folds a filter over a constant at compile time #}
+{% set unit_probe = 100000 %}
+<script>
+(function () {
+  const data = JSON.parse(document.getElementById('max-timeline-data').textContent);
+  // the viewer's unit, from the same filter the tables use
+  const [per100t, unit] = {{ unit_probe | fmt_weight | tojson }}.split(' ');
+  const inUnit = kg => Math.round(kg * per100t / 100000 * 10) / 10;
+  const day = (x, options) => new Date(x * 864e5).toLocaleDateString(undefined, { timeZone: 'UTC', ...options });
+  const font = { family: "'DM Sans', sans-serif", size: 11 };
+  const colors = { 'Snatch': '#1C2B3A', 'Clean & Jerk': '#B45309' };
+  const scaled = points => points.map(p => ({ ...p, y: inUnit(p.y) }));
+
+  function draw(id, datasets) {
+    const canvas = document.getElementById(id);
+    if (!canvas) return;
+    new Chart(canvas, {
+      type: 'line',
+      data: { datasets },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        ...(window.matchMedia('(prefers-reduced-motion: reduce)').matches ? { animation: false } : {}),
+        plugins: {
+          legend: { position: 'bottom', labels: { font, usePointStyle: true, filter: item => !item.text.startsWith('_') } },
+          tooltip: {
+            filter: item => !item.dataset.label.startsWith('_'),
+            callbacks: {
+              title: items => items.length ? day(items[0].parsed.x, { day: 'numeric', month: 'short', year: 'numeric' }) : '',
+              label: ctx => `${ctx.raw.meet ? `${ctx.raw.meet} — ${ctx.raw.lift}` : ctx.dataset.label}: ${ctx.parsed.y} ${unit}${ctx.raw.estimated ? ' (estimated)' : ''}`,
+            },
+          },
+        },
+        scales: {
+          y: { ticks: { font, maxTicksLimit: 5, callback: v => `${v} ${unit}` }, grid: { color: '#EAE5DD' }, border: { display: false } },
+          x: { type: 'linear', ticks: { font, maxTicksLimit: 6, maxRotation: 0, precision: 0,
+                                        callback: v => day(v, { month: 'short', year: '2-digit' }) },
+               grid: { display: false }, border: { display: false } },
+        },
+      },
+    });
+  }
+
+  draw('max-chart', [
+    ...data.lifts.filter(l => l.points.length).map(l => ({
+      label: l.name, data: scaled(l.points), borderColor: colors[l.name], borderWidth: 2, tension: 0,
+      pointRadius: 3, pointHitRadius: 10,
+      // an estimate is a hollow point on a dashed line
+      pointBackgroundColor: l.points.map(p => p.estimated ? '#FFFFFF' : colors[l.name]),
+      backgroundColor: colors[l.name],
+      segment: { borderDash: ctx => ctx.p0.raw.estimated || ctx.p1.raw.estimated ? [4, 4] : undefined },
+    })),
+    ...(data.meets.length ? [{
+      label: 'Meet result', data: scaled(data.meets), showLine: false, pointStyle: 'triangle', pointRadius: 7,
+      pointHitRadius: 10, borderColor: '#FFFFFF', borderWidth: 1,
+      backgroundColor: '#6B7280', pointBackgroundColor: data.meets.map(m => colors[m.lift]),
+    }] : []),
+  ]);
+
+  if (data.line) {
+    const edge = key => data.line.map(p => ({ x: p.x, y: inUnit(p[key]) }));
+    const plain = { pointRadius: 0, pointHitRadius: 0, tension: 0 };
+    draw('total-chart', [
+      { label: 'Total', data: scaled(data.totals), borderColor: '#1C2B3A', backgroundColor: '#1C2B3A', borderWidth: 2, pointRadius: 3, tension: 0 },
+      { label: 'Pace so far', data: edge('y'), borderColor: '#1C2B3A', borderDash: [4, 4], borderWidth: 1.5, ...plain },
+      { label: '_low', data: edge('low'), borderWidth: 0, ...plain },
+      { label: 'Likely range', data: edge('high'), borderWidth: 0, backgroundColor: 'rgba(28, 43, 58, 0.10)', fill: '-1', ...plain },
+      { label: 'Goal', data: [data.line[0], data.line[data.line.length - 1]].map(p => ({ x: p.x, y: inUnit(data.target) })),
+        borderColor: '#15803D', borderWidth: 1.5, ...plain },
+    ]);
+  }
+})();
+</script>
+{% endif %}
+{% endif %}

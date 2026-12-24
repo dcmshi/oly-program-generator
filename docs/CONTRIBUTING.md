@@ -86,7 +86,7 @@ Architecture review completed 2026-03-16. All 12 items resolved.
 |---|-------|------|--------|
 | S10 | ARQ `keep_result` TTL — job status returns "not found" after expiry | `oly-agent/web/worker.py` | ✅ Done (`keep_result=86400`; `job_owner` TTL matched) |
 | S11 | No DB `command_timeout` — runaway query holds asyncpg connection indefinitely | `oly-agent/web/async_db.py` | ✅ Done (30 s default; override with `DB_COMMAND_TIMEOUT` env var) |
-| S12 | `cost_limit_per_program` not per-user — global $1.00 cap | `shared/config.py` | ✅ Done (`cost_limit_usd` column on `athletes`; NULL falls back to global; migration `0002`) |
+| S12 | `cost_limit_per_program` not per-user — global $1.00 cap | `shared/config.py` | ✅ Done (`cost_limit_usd` column on `athletes`; NULL falls back to global; migration `0002`). Each login can also have a monthly budget across its paid jobs (`athletes.monthly_budget_usd`, migration `0031`, set on `/admin/usage`) |
 
 ### S9 — Backup procedure
 
@@ -122,7 +122,7 @@ make coverage-agent       # oly-agent only
 make coverage-ingestion   # oly-ingestion only
 ```
 
-Each target runs `coverage run -m pytest` over that subsystem's list in the root `Makefile` (`AGENT_TESTS` / `INGESTION_TESTS`, which is the canonical list of suites that need no DB or keys) and then prints `coverage report` with the missing lines. Scope is set by each subsystem's `.coveragerc`: the source is the subsystem directory, and `tests/` and the venv are omitted. `oly-agent` also omits `web/` (the router tests exercise it, but it is not counted). `shared/` is outside both sources.
+Each target runs `coverage run -m pytest` over that subsystem's list in the root `Makefile` (`AGENT_TESTS` / `INGESTION_TESTS`, which is the canonical list of suites that need no DB or keys) and then prints `coverage report` with the missing lines. Scope is set by each subsystem's `.coveragerc`: the source is the subsystem directory, and `tests/` and the venv are omitted. `web/` and `shared/` are measured too. CI enforces a floor on the pure modules through each subsystem's `coverage-floor.ini`.
 
 Low coverage is expected for code that only runs against a live DB, a paid API or the network: the main paths of `pipeline.py` and `ingest_web.py`, `loaders/vector_loader.py`, `processors/principle_extractor.py`, and the CLI entry points `feedback.py`, `log.py` and `setup_auth.py`. The DB- and key-backed suites that cover them are listed in [SETUP.md → Running Tests](SETUP.md#running-tests).
 

@@ -2,6 +2,7 @@
 """No-key tests for program_audit (AGENT-0a): each check on synthetic programs,
 the prompt read-back the CLI uses, the summary EXPLAIN shows."""
 
+import json
 import sys
 from pathlib import Path
 
@@ -41,6 +42,23 @@ def _clean_program(weeks=3, days=2, sets=5, pct=75):
 
 def _checks(report, severity=None):
     return [(f["check"], f["severity"]) for f in report["findings"] if severity in (None, f["severity"])]
+
+
+def test_the_report_on_a_recorded_program_is_unchanged():
+    """REFAC-35: the report as the single 200-line audit_program wrote it, on a
+    program that trips every check — same findings, wording and order. Update
+    the fixture only for an intended change (and bump AUDIT_VERSION)."""
+    fixtures = Path(__file__).parent / "fixtures"
+    case = json.loads((fixtures / "program_audit_input.json").read_text(encoding="utf-8"))
+    report = audit_program(
+        case["sessions"], [SessionPlan(**p) for p in case["plans"]], coach=case["coach"], avoid=case["avoid"],
+        faults=case["faults"], retrieval_sets={(w, d): rset for w, d, rset in case["retrieval_sets"]},
+        chunk_texts={int(k): v for k, v in case["chunk_texts"].items()})
+    expected = json.loads((fixtures / "program_audit_report.json").read_text(encoding="utf-8"))
+    assert report == expected
+    assert list(report) == list(expected)
+    assert {f["check"] for f in report["findings"]} == {
+        "slots", "weekly_volume", "intensity", "block_shape", "lift_drift", "coach", "citations", "context"}
 
 
 def test_a_program_that_matches_its_plan_has_no_findings():
@@ -235,6 +253,22 @@ def test_citation_context_reads_flagged_sessions_through_the_shared_query():
     sets, texts = load_citation_context(None, 5, fetch=fake_fetch)
     assert sets == {(1, 1): [{"label": "C1", "id": 11}]} and texts == {11: "The snatch."}
     assert "_kept" in seen[0] and "status IN" not in seen[0]
+
+
+def test_plan_is_read_back_from_the_sessions_final_attempt():
+    """REFAC-48: ordering by attempt_number alone left a tie between the attempt 1
+    rows of a resumed / regenerated session, and could read a superseded prompt."""
+    from program_audit import final_attempts_sql, session_plans_from_log
+    seen = []
+
+    def fake_fetch(conn, sql, params):
+        seen.append((sql, params))
+        return [{"week_number": 1, "day_number": 2, "outcome": "success",
+                 "prompt_text": "Intensity range: 70% – 80%\nDeload week: No\n"}]
+
+    plans = session_plans_from_log(None, 5, fetch=fake_fetch)
+    assert [(p.week, p.day, p.floor, p.ceiling) for p in plans] == [(1, 2, 70.0, 80.0)]
+    assert seen == [(final_attempts_sql("week_number, day_number, prompt_text"), (5,))]
 
 
 def test_audit_summary_lists_errors_first_and_caps_the_list():

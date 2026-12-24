@@ -367,3 +367,112 @@ def test_prose_is_not_mistaken_for_a_table():
     assert not chunker._is_table("One sentence.\nAnother line.\nA third line with | one pipe.")
     assert chunker._is_table("A | B | C\n1 | 2 | 3\n4 | 5 | 6")
 
+
+# ── BUG-58: the keep-together extension is bounded ────────────────────
+
+def test_keep_together_extension_is_bounded():
+    """Every boundary of a notation listing "splits a pattern" (the patterns' \\s*
+    spans the blank line), so the extension never stopped: 60 such paragraphs at
+    chunk_size=120 came out as one chunk of ~4,000 tokens."""
+    from processors.tokens import count_tokens
+
+    from shared.constants import KEEP_TOGETHER_MAX_EXTENSION
+    chunker = SemanticChunker(chunk_size_override=120, chunk_overlap_override=20)
+    paragraphs = ["70%/3x2 75%/3x2 80%/2x2 85%/2x2"] * 60
+    chunks = chunker._chunk_section("\n\n".join(paragraphs))
+    bound = KEEP_TOGETHER_MAX_EXTENSION * 120
+    assert len(chunks) > 5
+    assert max(count_tokens(c) for c in chunks) <= bound
+    # nothing lost: every paragraph is still there (the tail overlap may repeat some)
+    assert sum(c.count("70%/3x2") for c in chunks) >= 60
+
+
+def test_keep_together_still_extends_a_chunk_within_the_bound():
+    chunker = SemanticChunker(chunk_size_override=40, chunk_overlap_override=5)
+    first = "The snatch is trained four times a week in this phase of the block, usually for " * 2 + "5"
+    second = "x3 @ 72% and then the pulls follow."
+    third = "Nothing here needs to stay with the paragraph above. " * 6
+    chunks = chunker._chunk_section("\n\n".join([first, second, third]))
+    assert any(first in c and second in c for c in chunks)          # the scheme was not cut at "5 | x3 @ 72%"
+
+
+def test_a_table_with_a_caption_line_keeps_caption_and_column_header_in_every_piece():
+    """BUG-57: a JATS table arrives as one block whose first line is the caption."""
+    from processors.tokens import count_tokens
+    chunker = SemanticChunker()
+    caption, header = "Table 2 Weekly loading of the snatch.", "Week\tExercise\tSets\tReps\tIntensity"
+    rows = [f"{w}\tSnatch\t5\t2\t{70 + w}%" for w in range(1, 400)]
+    table = "\n".join([caption, header, *rows])
+    assert chunker._is_table(table)
+    pieces = chunker._split_long_paragraph(table)
+    assert len(pieces) > 1
+    assert all(p.splitlines()[:2] == [caption, header] for p in pieces)
+    assert all(count_tokens(p) <= chunker.chunk_size for p in pieces)
+    assert [r for p in pieces for r in p.splitlines()[2:]] == rows
+
+
+# ── BUG-66: week labels vs wrapped prose ─────────────────────────
+
+def test_week_label_pattern_takes_labels_not_wrapped_prose():
+    from processors.chunker import WEEK_BOUNDARY_RE
+    for label in ("Week 9", "Week # 9", "Week #10 -", "WEEK 3", "Week 3:", "Week 3 - Control competition",
+                  "Week # 12 - July", "Week # 31 (August)", "Week # 48   December", "Week 9  \nSnatch 3x3",
+                  "WEEK 7 (Preparation Mesocycle) 212 repetitions", "WEEK 7—(Preparation Mesocycle)"):
+        assert WEEK_BOUNDARY_RE.match(label), label
+    for prose in ("Week 3 of the cycle is the heaviest", "Week 1 should always have the lowest volume",
+                  "Week 5 and Week 6 will have four training days", "Week 3-4 of the block", "Weekly volume"):
+        assert not WEEK_BOUNDARY_RE.match(prose), prose
+
+
+def test_a_wrapped_line_starting_with_week_n_does_not_split_the_paragraph():
+    from shared.constants import WEEK_BOUNDARY_FLUSH_FRACTION
+    lead = "The volume climbs steadily while the lifter still recovers between sessions. " * 8
+    prose = lead + "Back off in\nWeek 3 of the cycle, when the total is highest."
+    size = SemanticChunker._estimate_tokens(prose) + 5
+    assert SemanticChunker._estimate_tokens(lead) > size * WEEK_BOUNDARY_FLUSH_FRACTION     # a label here would flush
+    chunker = SemanticChunker(chunk_size_override=size, chunk_overlap_override=20)
+    assert chunker._chunk_section(prose) == [prose]
+    # a label in capitals glued to the line above opens a paragraph, and here a chunk
+    log = lead.strip() + "\nWEEK 3\nSnatch 70% 3x3"
+    assert chunker._chunk_section(log) == [lead.strip(), "WEEK 3\nSnatch 70% 3x3"]
+
+
+# ── PERF-25: joining under a token budget ────────────────────────
+
+def test_token_buffer_matches_counting_every_time_and_counts_far_less():
+    import random
+
+    from processors.chunker import _TokenBuffer
+    from processors.tokens import count_tokens
+
+    rng = random.Random(7)
+    vocab = ["snatch", "70%/3x3", "(85%/4)4", "20:108:280", "Sn.", "|", "1986", "pull-ups", "—"]
+    words = [rng.choice(vocab) for _ in range(1500)]
+    limit = 200
+
+    want, buf = [], []
+    for w in words:                                       # the old way: the whole buffer, every word
+        if buf and count_tokens(" ".join([*buf, w])) > limit:
+            want.append(" ".join(buf))
+            buf = []
+        buf.append(w)
+    want.append(" ".join(buf))
+
+    counted = []
+
+    def count(text):
+        counted.append(len(text))
+        return count_tokens(text)
+
+    got, tb = [], _TokenBuffer(count, limit, " ")
+    for w in words:
+        if not tb.add(w):
+            got.append(tb.take())
+            assert tb.add(w)
+    got.append(tb.take())
+    assert got == want and not tb
+    quadratic = sum(i * len(p) / max(1, p.count(" ")) for p in want for i in range(p.count(" ")))
+    assert sum(counted) < quadratic / 3
+
+    oversized = _TokenBuffer(count_tokens, 1, " ")
+    assert oversized.add("one long unit over the limit") and not oversized.add("x")   # the first is always taken

@@ -1,10 +1,16 @@
 [run]
-source = .
+# web/ and shared/ are measured too (TEST-33): without them the report said 83 %
+# while the web queries sat at 20-60 %. shared/ is outside this directory; each
+# subsystem's report shows what its own suite covers of it.
+source =
+    .
+    ../shared
 omit =
     tests/*
+    migrations/*
     .venv/*
     */site-packages/*
-    web/*
+    web/tailwind/*
 
 [report]
 show_missing = true
@@ -13,4 +19,5 @@ exclude_lines =
     pragma: no cover
     if __name__ == .__main__.:
     raise NotImplementedError
+    if TYPE_CHECKING:
     \.\.\.

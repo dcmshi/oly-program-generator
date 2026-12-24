@@ -58,12 +58,12 @@ from import_program_csv import (
 )
 
 from shared.config import Settings
-from shared.db import execute, fetch_all, get_connection
+from shared.db import athlete_today, execute, fetch_all, get_connection
 from shared.exercise_aliases import MD_ABBREVIATIONS as _ABBREVIATIONS
 from shared.exercise_aliases import MD_ALIASES as _MD_ALIASES
 from shared.exercise_aliases import MD_OF_REFS as _OF_REFS
 from shared.exercise_aliases import catalogue_name_for, hang_variant_for, intensity_reference_for
-from shared.program_sql import ACTIVATE_DRAFT, SUPERSEDE_OTHER_ACTIVE, psycopg, psycopg_params
+from shared.program_sql import ACTIVATE_DRAFT, LOCK_ATHLETE, SUPERSEDE_OTHER_ACTIVE, psycopg, psycopg_params
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +255,7 @@ def activate(conn, program_id: int, athlete_id: int, start_date: date) -> list[i
     """The program page's Activate: supersede the active program, activate this
     one. `start_date` is the import's own first-session date, which the shared
     statement writes again (BUG-13: the web app passes the athlete's today)."""
+    execute(conn, psycopg(LOCK_ATHLETE), psycopg_params(athlete_id))      # BUG-45: before reading who is active
     superseded = [r["id"] for r in fetch_all(
         conn, "SELECT id FROM generated_programs WHERE athlete_id = %s AND status = 'active' AND id != %s",
         (athlete_id, program_id))]
@@ -279,6 +280,8 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
     program = parse_program_md(args.file.read_text(encoding="utf-8-sig"))
+    from program_import import exit_unless_storable  # imports this module
+    exit_unless_storable("md", program)
     source_name = args.file.name
     m = re.match(r"^(\d+)-Week", args.file.stem, re.I)
     title_weeks = int(m.group(1)) if m else None
@@ -300,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
             from import_program_csv import delete_import
             delete_import(conn, previous)
             logger.info(f"Deleted previous import(s) {previous}")
-        start_date = args.start_date or date.today()
+        start_date = args.start_date or athlete_today(conn, args.athlete_id)
         program_id = write_program(
             conn, args.athlete_id, program, name=name, phase=args.phase,
             start_date=start_date, source_name=source_name,

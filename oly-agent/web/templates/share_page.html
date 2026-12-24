@@ -28,6 +28,8 @@
   --intens-tint: #F4E8D6;
   --real: #A23B32;
   --real-tint: #F3E0DC;
+  --prep: #6B4A8E;
+  --prep-tint: #EBE3F2;
   --deload: #6C6761;
   --bar: #2F5E8F;
   --bar-deload: #B9B2A8;
@@ -37,13 +39,13 @@
   --font-data: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   --radius: 10px;
 }
-@media (prefers-color-scheme: dark) {
+@media screen and (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --canvas: #14191F; --paper: #1B222A; --sunken: #232C36; --line: #303A46; --line-faint: #26303A;
     --ink: #E8E4DD; --ink-sec: #B3ADA4; --ink-faint: #9A948B;
     --navy: #0F1822; --on-navy: #E8EDF3; --on-navy-muted: #93A3B4;
     --accum: #8DB4DE; --accum-tint: #22344A; --intens: #E2B06A; --intens-tint: #3A2E1C;
-    --real: #E59287; --real-tint: #3D2522; --deload: #9A948B; --bar: #7FA9D6; --bar-deload: #4A535E;
+    --real: #E59287; --real-tint: #3D2522; --prep: #C3A6E3; --prep-tint: #31263F; --deload: #9A948B; --bar: #7FA9D6; --bar-deload: #4A535E;
     --focus: #8DB4DE; color-scheme: dark;
   }
 }
@@ -52,12 +54,12 @@
   --ink: #E8E4DD; --ink-sec: #B3ADA4; --ink-faint: #9A948B;
   --navy: #0F1822; --on-navy: #E8EDF3; --on-navy-muted: #93A3B4;
   --accum: #8DB4DE; --accum-tint: #22344A; --intens: #E2B06A; --intens-tint: #3A2E1C;
-  --real: #E59287; --real-tint: #3D2522; --deload: #9A948B; --bar: #7FA9D6; --bar-deload: #4A535E;
+  --real: #E59287; --real-tint: #3D2522; --prep: #C3A6E3; --prep-tint: #31263F; --deload: #9A948B; --bar: #7FA9D6; --bar-deload: #4A535E;
   --focus: #8DB4DE; color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
-body { background: var(--canvas); color: var(--ink); font-family: var(--font-body); font-size: 15px; line-height: 1.55; }
+body { margin: 0; background: var(--canvas); color: var(--ink); font-family: var(--font-body); font-size: 15px; line-height: 1.55; }
 .wrap { max-width: 1040px; margin: 0 auto; padding-inline: 16px; padding-block: 0 56px; }
 h1, h2, h3 { font-family: var(--font-display); font-weight: 700; letter-spacing: 0.01em; text-wrap: balance; margin: 0; line-height: 1.1; }
 p { margin: 0; }
@@ -90,6 +92,7 @@ button { font: inherit; color: inherit; }
 /* Controls */
 .controls { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 12px; margin-top: 28px; }
 .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.tabs[hidden] { display: none; }   /* one program: the display above would beat the attribute */
 .tab { border: 1px solid var(--line); background: var(--paper); border-radius: 8px; padding: 8px 14px; cursor: pointer; text-align: left; display: grid; gap: 0; min-width: 0; }
 .tab .t { font-family: var(--font-display); font-size: 18px; font-weight: 700; }
 .tab .s { font-size: 12px; color: var(--ink-faint); }
@@ -109,6 +112,7 @@ button { font: inherit; color: inherit; }
 .stat { display: grid; }
 .stat .v { font-family: var(--font-display); font-size: 22px; font-weight: 700; }
 .chip { display: inline-block; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; font-weight: 600; padding: 2px 8px; border-radius: 999px; }
+.ph-general_prep { background: var(--prep-tint); color: var(--prep); }
 .ph-accumulation { background: var(--accum-tint); color: var(--accum); }
 .ph-intensification { background: var(--intens-tint); color: var(--intens); }
 .ph-realization { background: var(--real-tint); color: var(--real); }
@@ -170,6 +174,21 @@ button { font: inherit; color: inherit; }
 .cite b { font-weight: 600; color: var(--ink-sec); }
 .warmup .ex-name { font-weight: 500; color: var(--ink-sec); }
 
+/* Print: every week of the program on screen, not only the selected one (the
+   script renders them on beforeprint), in ink on white. */
+.week-title { font-size: 22px; margin-top: 18px; }
+@media print {
+  body { background: #fff; font-size: 12px; }
+  .band { background: none; color: var(--ink); padding-inline: 0; }
+  .band p, .eyebrow { color: var(--ink-sec); }
+  .pipeline, .controls, .weeks, .ex details:not([open]) { display: none; }
+  .wrap { max-width: none; padding-inline: 0; padding-bottom: 0; }
+  .chip, .tl-block, .max, .sw { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  .session, .max, .tl-block { break-inside: avoid; }
+  .week-title, .session-head { break-after: avoid; }
+  .chart-wrap { overflow: visible; }
+}
+
 @media (prefers-reduced-motion: no-preference) { .tab, .wk { transition: background-color .15s, color .15s; } }
 </style>
 </head>
@@ -203,7 +222,7 @@ button { font: inherit; color: inherit; }
     </div>
   </div>
 
-  <section class="program" id="program" aria-live="polite"></section>
+  <section class="program" id="program"></section>
 
 </main>
 
@@ -229,7 +248,6 @@ button { font: inherit; color: inherit; }
     return { tab: titleCase(p.phase), sub: `${p.duration_weeks} wk · ${p.sessions_per_week}/wk`,
       title: p.name, lede: PHASE_LEDE[p.phase] || 'Generated from the athlete\'s profile and training history.' };
   }
-  const COMP_REFS = new Set(['snatch', 'clean_and_jerk', 'clean', 'jerk']);
   const WARMUP_MAX_PCT = 60;
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const LABELS = {
@@ -246,10 +264,11 @@ button { font: inherit; color: inherit; }
   let current = DATA.programs[0].id;
   try { const h = location.hash.replace('#', ''); if (/^p\d+$/.test(h) && DATA.programs.some(p => 'p' + p.id === h)) current = +h.slice(1); } catch (e) {}
   const weekByProgram = {};
+  let printing = false;
 
   function load(kg) {
     if (kg == null) return '';
-    return unit === 'kg' ? `${Math.round(kg)} kg` : `${Math.round(kg * KG_TO_LB / 5) * 5} lb`;
+    return unit === 'kg' ? `${Math.round(kg * 10) / 10} kg` : `${Math.round(kg * KG_TO_LB / 5) * 5} lb`;
   }
   function maxLabel(kg) {
     return unit === 'kg' ? { v: `${kg % 1 ? kg.toFixed(1) : kg}`, u: 'kg', alt: `${Math.round(kg * KG_TO_LB)} lb` }
@@ -258,14 +277,15 @@ button { font: inherit; color: inherit; }
 
   function renderAthlete() {
     const a = DATA.athlete;
+    // a field the profile leaves blank is left out, not printed as "null kg"
     const facts = [
-      ['Level', titleCase(a.level)],
-      ['Bodyweight', unit === 'kg' ? `${a.bodyweight_kg} kg` : `${Math.round(a.bodyweight_kg * KG_TO_LB)} lb`],
-      ['Class', `${a.weight_class} kg`],
-      ['Training age', `${a.training_age_years} years`],
+      ['Level', a.level && titleCase(a.level)],
+      ['Bodyweight', a.bodyweight_kg && (unit === 'kg' ? `${a.bodyweight_kg} kg` : `${Math.round(a.bodyweight_kg * KG_TO_LB)} lb`)],
+      ['Class', a.weight_class && `${a.weight_class} kg`],
+      ['Training age', a.training_age_years != null && `${a.training_age_years} year${a.training_age_years === 1 ? '' : 's'}`],
       ['Days / week', a.sessions_per_week],
       ['Technical fault', (a.technical_faults || []).map(titleCase).join(', ') || 'none'],
-    ];
+    ].filter(([, v]) => v);
     document.getElementById('athlete-facts').innerHTML = facts.map(([k, v]) =>
       `<div class="fact"><span class="label">${esc(k)}</span><b class="num">${esc(v)}</b></div>`).join('');
     const first = ['Snatch', 'Clean & Jerk', 'Clean', 'Front Squat', 'Back Squat'];
@@ -282,19 +302,34 @@ button { font: inherit; color: inherit; }
     const tabs = document.getElementById('tabs');
     tabs.innerHTML = DATA.programs.map(p => {
       const m = meta(p);
-      return `<button type="button" class="tab" role="tab" id="tab-${p.id}" aria-selected="${p.id === current}" data-id="${p.id}">
+      return `<button type="button" class="tab" role="tab" id="tab-${p.id}" aria-controls="program" aria-selected="${p.id === current}" tabindex="${p.id === current ? 0 : -1}" data-id="${p.id}">
         <span class="t">${esc(m.tab)}</span><span class="s">${esc(m.sub)}</span></button>`;
     }).join('');
-    tabs.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => {
-      current = +b.dataset.id;
-      try { history.replaceState(null, '', '#p' + current); } catch (e) {}
-      renderTabs(); renderProgram();
-    }));
+    tabs.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => selectTab(+b.dataset.id)));
+    // one program has no tabs, so nothing for a tabpanel to belong to
+    if (DATA.programs.length > 1) {
+      const panel = document.getElementById('program');
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', 'tab-' + current);
+      panel.tabIndex = 0;
+    }
   }
+  function selectTab(id) {
+    current = id;
+    try { history.replaceState(null, '', '#p' + current); } catch (e) {}
+    renderTabs(); renderProgram();
+    document.getElementById('tab-' + id).focus();     // the tab was rebuilt under the focus
+  }
+  // the tab pattern's keys: arrows move and select, Home / End go to the ends
+  document.getElementById('tabs').addEventListener('keydown', evt => {
+    const ids = DATA.programs.map(p => p.id), at = ids.indexOf(current), last = ids.length - 1;
+    const to = { ArrowRight: at === last ? 0 : at + 1, ArrowLeft: at === 0 ? last : at - 1, Home: 0, End: last }[evt.key];
+    if (to === undefined) return;
+    evt.preventDefault();
+    selectTab(ids[to]);
+  });
 
-  function isComp(ex) {
-    return COMP_REFS.has(ex.intensity_reference) && !/pull|deadlift|squat|press|row|recovery/i.test(ex.exercise_name);
-  }
+  function isComp(ex) { return !!ex.is_comp_lift; }   // the app's own rule (get_program_weeks)
   function weekStats(p) {
     const weeks = {};
     for (const s of p.sessions) {
@@ -358,10 +393,14 @@ button { font: inherit; color: inherit; }
     if (!p.macrocycle) return '';
     const blocks = p.macrocycle.blocks || [];
     const total = blocks.reduce((n, b) => n + b.weeks, 0);
-    const cells = blocks.map((b, i) => `<div class="tl-block ph-${b.phase}${i === (p.macrocycle_block_index || 0) ? ' current' : ''}" style="flex:${b.weeks}">
+    const at = p.macrocycle_block_index || 0;
+    const later = blocks.length - at - 1;
+    const rest = later < 1 ? 'It is the last block of the plan.'
+      : `${later === 1 ? `Block ${at + 2} is` : `Blocks ${at + 2}${later === 2 ? ' and ' : '–'}${blocks.length} are`} generated when the previous block is completed, using how it went.`;
+    const cells = blocks.map((b, i) => `<div class="tl-block ph-${b.phase}${i === at ? ' current' : ''}" style="flex:${b.weeks}">
       <b>${esc(titleCase(b.phase))}</b><span class="w num">${b.weeks} weeks${b.note ? ' · ' + esc(b.note) : ''}</span></div>`).join('');
     return `<div class="panel"><span class="label">Macrocycle · ${total} weeks</span><div class="timeline">${cells}</div>
-      <p class="tl-note">Block 1 (outlined) is shown below. Blocks 2 and 3 are generated when the previous block is completed, using how it went.</p></div>`;
+      <p class="tl-note">Block ${at + 1} (outlined) is shown below. ${rest}</p></div>`;
   }
 
   function exerciseHtml(ex, sources) {
@@ -390,10 +429,12 @@ button { font: inherit; color: inherit; }
     const stats = weekStats(p);
     const wk = weekByProgram[p.id] || 1;
     const weeksHtml = stats.map(s => `<button type="button" class="wk" aria-pressed="${s.week === wk}" data-w="${s.week}">Week ${s.week}${s.deload ? '<span class="d">deload</span>' : ''}</button>`).join('');
-    const sessions = p.sessions.filter(s => s.week_number === wk).map(s => `<article class="session">
+    const sessionsOf = n => p.sessions.filter(s => s.week_number === n).map(s => `<article class="session">
       <div class="session-head"><h3>Day ${s.day_number} · ${esc(s.session_label)}</h3><span class="m num">~${s.estimated_duration_minutes || '–'} min</span></div>
       ${s.exercises.map(ex => exerciseHtml(ex, s.sources || {})).join('')}</article>`).join('');
-    return `<div><div class="weeks" role="group" aria-label="Week">${weeksHtml}</div><div class="sessions">${sessions}</div></div>`;
+    if (printing) return stats.map(s => `<div><h2 class="week-title">Week ${s.week}${s.deload ? ' · deload' : ''}</h2>
+      <div class="sessions">${sessionsOf(s.week)}</div></div>`).join('');
+    return `<div><div class="weeks" role="group" aria-label="Week">${weeksHtml}</div><div class="sessions">${sessionsOf(wk)}</div></div>`;
   }
 
   function renderProgram() {
@@ -423,6 +464,7 @@ button { font: inherit; color: inherit; }
     document.querySelectorAll('.wk').forEach(b => b.addEventListener('click', () => {
       weekByProgram[p.id] = +b.dataset.w; renderProgram();
       const target = document.querySelector('.weeks'); if (target) target.scrollIntoView({ block: 'nearest' });
+      const chosen = document.querySelector('.wk[aria-pressed="true"]'); if (chosen) chosen.focus({ preventScroll: true });
     }));
   }
 
@@ -435,6 +477,9 @@ button { font: inherit; color: inherit; }
   }
   document.getElementById('u-kg').addEventListener('click', () => setUnit('kg'));
   document.getElementById('u-lb').addEventListener('click', () => setUnit('lb'));
+
+  window.addEventListener('beforeprint', () => { printing = true; renderProgram(); });
+  window.addEventListener('afterprint', () => { printing = false; renderProgram(); });
 
   renderTabs();
   setUnit(unit);

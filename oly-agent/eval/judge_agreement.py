@@ -16,17 +16,14 @@ candidate's grades beside golden.json for a re-freeze.
 import argparse
 import json
 import logging
-import sys
 from collections import Counter
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
+from eval.build_golden import grade_candidates
 
-from eval.build_golden import grade_candidates  # noqa: E402
-
-from shared.config import Settings  # noqa: E402
-from shared.db import fetch_all, get_connection  # noqa: E402
-from shared.llm import create_llm_client  # noqa: E402
+from shared.config import Settings
+from shared.db import fetch_all, get_connection
+from shared.llm import create_llm_client
 
 logger = logging.getLogger(__name__)
 GOLDEN = Path(__file__).parent / "golden.json"
@@ -60,6 +57,8 @@ def main(argv=None) -> int:
                     help="continue an aborted run: queries already graded (judge_agreement_<model>.json"
                          ".partial.jsonl) are not re-sent")
     args = ap.parse_args(argv)
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
     golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
@@ -82,8 +81,10 @@ def main(argv=None) -> int:
         else:
             cands = [{"id": int(cid), "raw_content": text.get(int(cid), "")}
                      for cid in q["grades"] if int(cid) in text]
-            got = grade_candidates(client, args.model, q["query"], cands)
-            checkpoint.put(q["id"], {str(k): v for k, v in got.items()})
+            got = {int(k): v for k, v in checkpoint.partial(q["id"], {}).items()}    # BUG-81: already paid for
+            got.update(grade_candidates(client, args.model, q["query"], [c for c in cands if c["id"] not in got]))
+            save = checkpoint.put if all(c["id"] in got for c in cands) else checkpoint.failed
+            save(q["id"], {str(k): v for k, v in got.items()})      # failed: --resume asks for the rest
         both = [(int(q["grades"][str(cid)]), int(g)) for cid, g in got.items() if str(cid) in q["grades"]]
         pairs.extend(both)
         exact = sum(1 for a, b in both if a == b) / max(1, len(both))
@@ -108,8 +109,7 @@ def main(argv=None) -> int:
         dest = GOLDEN.parent / "archive" / f"golden_{args.model.replace('/', '_')}.json"   # with JUDGE-1's (EVAL-5)
         dest.write_text(json.dumps(out, indent=1), encoding="utf-8")
         print(f"  candidate grades written to {dest}")
-    checkpoint.finish()
-    return 0
+    return 0 if checkpoint.finish() else 1
 
 
 if __name__ == "__main__":

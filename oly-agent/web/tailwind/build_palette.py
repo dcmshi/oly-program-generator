@@ -79,6 +79,42 @@ def contrast(fg, bg):
     return (hi + 0.05) / (lo + 0.05)
 
 
+# Surfaces text sits on (tailwind.config.js: canvas, paper, paper-100 / -200).
+SURFACES = {"canvas": "#F4F0EA", "paper": PAPER, "paper-100": "#EDE8E0", "paper-200": "#E5DFD7"}
+
+# Accent text on the surface it is printed on, from the template inventory
+# (UX-53). Small text needs 4.5:1. The 400-600 shades of amber, red and green,
+# and blue-400 / -500, fail everywhere: they are for fills, borders and icons.
+TEXT_PAIRS = [
+    ("amber-700", "paper"), ("amber-700", "amber-50"),
+    ("amber-800", "paper-100"), ("amber-800", "amber-50"), ("amber-800", "amber-100"),
+    ("amber-800", "blue-50"),
+    ("blue-600", "canvas"), ("blue-600", "paper"), ("blue-600", "blue-50"),
+    ("blue-700", "paper-100"), ("blue-700", "blue-50"), ("blue-700", "blue-100"),
+    ("blue-800", "blue-100"), ("blue-900", "blue-50"),
+    ("green-700", "paper"), ("green-700", "green-50"),
+    ("green-800", "canvas"), ("green-800", "paper-100"), ("green-800", "blue-50"),
+    ("green-800", "green-100"),
+    ("red-700", "canvas"), ("red-700", "paper"), ("red-700", "paper-100"),
+    ("red-700", "blue-50"), ("red-700", "red-50"), ("red-700", "red-100"),
+    ("orange-800", "orange-100"), ("purple-800", "purple-100"), ("yellow-800", "yellow-100"),
+    ("yellow-800", "paper"),
+]
+AA_TEXT = 4.5
+
+
+def audit():
+    """[(text, surface, ratio)] for TEXT_PAIRS."""
+    palette = build()
+
+    def colour(token):
+        if token in SURFACES:
+            return SURFACES[token]
+        family, shade = token.rsplit("-", 1)
+        return palette[family][int(shade)]
+    return [(fg, bg, contrast(colour(fg), colour(bg))) for fg, bg in TEXT_PAIRS]
+
+
 def build():
     palette = {}
     for family, shades in NEEDED_TINTS.items():
@@ -108,3 +144,7 @@ if __name__ == "__main__":
     for family, shades in tw.items():
         for shade, old in shades.items():
             print(f"  {family}-{shade:<3} {old} -> {palette[family][shade]}")
+
+    print("\n--- accent text contrast (AA: 4.5:1) ---")
+    for fg, bg, ratio in audit():
+        print(f"  {fg:<11} on {bg:<11} {ratio:5.2f}  {'ok' if ratio >= AA_TEXT else 'FAIL'}")

@@ -11,6 +11,7 @@ Key design decisions:
 """
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from processors.sectioning import MARKDOWN_HEADING_RE_SRC
@@ -21,7 +22,7 @@ from processors.topic_tags import (  # noqa: F401 — re-exported: chunker was t
     KEYWORD_TO_TOPIC,
     keyword_tag,
 )
-from shared.constants import TABLE_MIN_ROW_SHARE, WEEK_BOUNDARY_FLUSH_FRACTION
+from shared.constants import KEEP_TOGETHER_MAX_EXTENSION, TABLE_MIN_ROW_SHARE, WEEK_BOUNDARY_FLUSH_FRACTION
 
 # ──────────────────────────────────────────────────────────────
 # Data classes
@@ -44,8 +45,13 @@ class Chunk:
 
 # A line that opens a week of a training log: "Week 9", "Week # 12", "Week #10 -".
 # The chunker starts a paragraph there and prefers to close the chunk before it
-# (WEEK_BOUNDARY_FLUSH_FRACTION), so day-by-day logs chunk per week.
-WEEK_BOUNDARY_RE = re.compile(r"^Week\s*#?\s*\d+\b", re.IGNORECASE)
+# (WEEK_BOUNDARY_FLUSH_FRACTION), so day-by-day logs chunk per week. Without the
+# "#" the label must be the whole line or be followed by a dash, colon, "#" or
+# parenthesis (Takano's "WEEK 7 (Preparation Mesocycle) 212 repetitions"): a
+# wrapped prose line ("… until\nWeek 3 of the cycle, when …") is not one (BUG-66).
+_WEEK_LABEL_SRC = r"Week[ \t]*(?:#[ \t]*\d+\b|\d+[ \t]*(?:[:#(]|[-–—](?!\d)|$))"
+WEEK_BOUNDARY_RE = re.compile(r"^" + _WEEK_LABEL_SRC, re.IGNORECASE | re.MULTILINE)
+_GLUED_WEEK_LABEL_RE = re.compile(r"\n(?=" + _WEEK_LABEL_SRC + r")", re.IGNORECASE | re.MULTILINE)
 
 KEEP_TOGETHER_PATTERNS = {
     # Rep schemes: "5x3 @ 75%", "3×2 at 85%"
@@ -103,10 +109,10 @@ class ChunkValidationResult:
     chunk_index: int
     is_valid: bool
     issues: list[str]
-    severity: str = "info"     # info | warning | error
+    severity: str = "info"     # info | warning
 
 
-_SEVERITY_RANK = {"info": 0, "warning": 1, "error": 2}
+_SEVERITY_RANK = {"info": 0, "warning": 1}
 
 
 def _worse(current: str, new: str) -> str:
@@ -178,6 +184,46 @@ def validate_chunk(chunk: Chunk) -> ChunkValidationResult:
         issues=issues,
         severity=severity,
     )
+
+
+# ──────────────────────────────────────────────────────────────
+# Token-budgeted joining
+# ──────────────────────────────────────────────────────────────
+
+class _TokenBuffer:
+    """Units joined with `sep` up to `limit` tokens, without re-tokenizing the
+    whole buffer for every unit (PERF-25 — quadratic on a long OCR table).
+
+    Keeps an upper bound on the joined count (each unit's tokens + 1 for the
+    separator). Only when the bound passes the limit is the joined text counted
+    exactly, and the bound drops to that count, so the pieces are the ones
+    counting every time gives."""
+
+    def __init__(self, count: Callable[[str], int], limit: int, sep: str):
+        self._count, self._limit, self._sep = count, limit, sep
+        self._units: list[str] = []
+        self._bound = 0
+
+    def __bool__(self) -> bool:
+        return bool(self._units)
+
+    def add(self, unit: str) -> bool:
+        """Append `unit` if the joined text stays within the limit; False (and
+        nothing added) when it doesn't. The first unit is always taken."""
+        bound = self._bound + self._count(unit) + 1
+        if self._units and bound > self._limit:
+            bound = self._count(self._sep.join([*self._units, unit]))
+            if bound > self._limit:
+                return False
+        self._units.append(unit)
+        self._bound = bound
+        return True
+
+    def take(self) -> str:
+        """The joined text; the buffer is empty afterwards."""
+        text = self._sep.join(self._units)
+        self._units, self._bound = [], 0
+        return text
 
 
 # ──────────────────────────────────────────────────────────────
@@ -393,12 +439,16 @@ class SemanticChunker:
         """Chunk within a section using paragraph-aware sliding window.
 
         Respects keep-together patterns: if a chunk boundary would split
-        a matched pattern, the chunk is extended to include the full match.
+        a matched pattern, the chunk is extended to include the full match —
+        up to KEEP_TOGETHER_MAX_EXTENSION × chunk_size. The patterns' whitespace
+        runs span the blank line between paragraphs, so in a notation listing
+        every boundary "splits a pattern" and the extension never ended
+        (BUG-58: one chunk of 4× the profile).
         """
         # A week label glued to the previous session's totals ("F. L. = 67\n
         # Totals for week 8 …\nWeek # 9\n# 3 - February") gets its own
         # paragraph, so the week can start a chunk (MEDVEDEV).
-        text = re.sub(r"\n(?=Week\s*#?\s*\d+\b)", "\n\n", text)
+        text = _GLUED_WEEK_LABEL_RE.sub("\n\n", text)
         paragraphs = [
             piece
             for p in text.split("\n\n") if p.strip()
@@ -409,6 +459,7 @@ class SemanticChunker:
         current_chunk = ""
         current_tokens = 0
         week_flush_at = self.chunk_size * WEEK_BOUNDARY_FLUSH_FRACTION
+        extension_limit = self.chunk_size * KEEP_TOGETHER_MAX_EXTENSION
 
         for para in paragraphs:
             para_tokens = self._estimate_tokens(para)
@@ -425,10 +476,13 @@ class SemanticChunker:
             if current_tokens + para_tokens > self.chunk_size and current_chunk:
                 # Check if splitting here would break a keep-together pattern
                 if self._would_split_pattern(current_chunk, para):
-                    # Extend the chunk to include this paragraph
-                    current_chunk += "\n\n" + para
-                    current_tokens = self._estimate_tokens(current_chunk)
-                    continue
+                    # Extend the chunk to include this paragraph, while the
+                    # result stays under the extension limit
+                    extended = current_chunk + "\n\n" + para
+                    extended_tokens = self._estimate_tokens(extended)
+                    if extended_tokens <= extension_limit:
+                        current_chunk, current_tokens = extended, extended_tokens
+                        continue
 
                 chunks.append(current_chunk)
                 # Tail overlap: keep last N tokens of previous chunk
@@ -524,32 +578,27 @@ class SemanticChunker:
         if self._is_table(para):
             return self._split_table(para)
 
-        def _fit_words(sentence: str) -> list[str]:
-            words, pieces, buf = sentence.split(), [], []
-            for w in words:
-                buf.append(w)
-                if self._estimate_tokens(" ".join(buf)) > self.chunk_size and len(buf) > 1:
-                    buf.pop()
-                    pieces.append(" ".join(buf))
-                    buf = [w]
-            if buf:
-                pieces.append(" ".join(buf))
-            return pieces
-
-        pieces: list[str] = []
-        buf: list[str] = []
+        units: list[str] = []
         for sent in re.split(r"(?<=[.!?])\s+", para):
             if not sent.strip():
                 continue
-            for unit in (_fit_words(sent) if self._estimate_tokens(sent) > self.chunk_size else [sent]):
-                candidate = " ".join([*buf, unit])
-                if buf and self._estimate_tokens(candidate) > self.chunk_size:
-                    pieces.append(" ".join(buf))
-                    buf = [unit]
-                else:
-                    buf.append(unit)
+            if self._estimate_tokens(sent) > self.chunk_size:
+                units.extend(self._pack(sent.split(), self.chunk_size))
+            else:
+                units.append(sent)
+        return self._pack(units, self.chunk_size)
+
+    def _pack(self, units: list[str], limit: int) -> list[str]:
+        """`units` joined with spaces into as few in-order pieces of ≤ `limit`
+        tokens as fit; a single unit over the limit is a piece of its own."""
+        pieces: list[str] = []
+        buf = _TokenBuffer(self._estimate_tokens, limit, " ")
+        for unit in units:
+            if not buf.add(unit):
+                pieces.append(buf.take())
+                buf.add(unit)
         if buf:
-            pieces.append(" ".join(buf))
+            pieces.append(buf.take())
         return pieces
 
     # ── Tables (RAGX-4) ───────────────────────────────────────
@@ -568,31 +617,32 @@ class SemanticChunker:
         """A table over chunk_size split by rows, the header row repeated in every
         piece so each one still says what its columns are. The sentence split
         joined a table's pieces with spaces, flattening every row into one line.
-        A single row over the budget is cut on whitespace."""
+        A single row over the budget is cut on whitespace. A caption line above
+        the column header (the JATS extractor's "Table 1 …" line, BUG-57) is
+        repeated with it."""
         lines = [ln for ln in para.splitlines() if ln.strip()]
-        header, rows = lines[0], lines[1:]
+
+        def _is_row(ln: str) -> bool:
+            return "\t" in ln or ln.count("|") >= 2
+
+        n_head = 2 if len(lines) > 2 and not _is_row(lines[0]) and _is_row(lines[1]) else 1
+        if self._estimate_tokens("\n".join(lines[:n_head])) >= self.chunk_size / 2:
+            n_head = 1                                   # a long caption would leave no room for rows
+        header, rows = "\n".join(lines[:n_head]), lines[n_head:]
         budget = self.chunk_size - self._estimate_tokens(header)
         pieces: list[str] = []
-        buf: list[str] = []
+        buf = _TokenBuffer(self._estimate_tokens, budget, "\n")
         for row in rows:
             if self._estimate_tokens(row) > budget:
                 if buf:
-                    pieces.append("\n".join([header, *buf]))
-                    buf = []
-                words, part = row.split(), []
-                for w in words:
-                    part.append(w)
-                    if self._estimate_tokens(" ".join(part)) > budget and len(part) > 1:
-                        part.pop()
-                        pieces.append(header + "\n" + " ".join(part))
-                        part = [w]
-                if part:
-                    buf = [" ".join(part)]
+                    pieces.append(header + "\n" + buf.take())
+                *full, rest = self._pack(row.split(), budget)
+                pieces.extend(header + "\n" + part for part in full)
+                buf.add(rest)                            # the next rows may still fit beside it
                 continue
-            if buf and self._estimate_tokens("\n".join([*buf, row])) > budget:
-                pieces.append("\n".join([header, *buf]))
-                buf = []
-            buf.append(row)
+            if not buf.add(row):
+                pieces.append(header + "\n" + buf.take())
+                buf.add(row)
         if buf:
-            pieces.append("\n".join([header, *buf]))
+            pieces.append(header + "\n" + buf.take())
         return pieces

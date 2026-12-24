@@ -20,8 +20,8 @@ from processors.classifier import ContentClassifier, ContentType
 # which a mock can't): gated like the repo's other live-API tests. Without the
 # gate they ran — and were paid for — in every local "no-key" run, and passed
 # vacuously in CI, where the missing key makes _llm_classify return (PROSE, 0.5).
-_live_llm = pytest.mark.skipif(os.environ.get("INTEGRATION_TESTS") != "1",
-                               reason="calls the real classifier LLM — set INTEGRATION_TESTS=1")
+_live_llm = pytest.mark.skipif("1" not in (os.environ.get("INTEGRATION_TESTS"), os.environ.get("INTEGRATION_PAID")),
+                               reason="calls the real classifier LLM — set INTEGRATION_PAID=1 or INTEGRATION_TESTS=1")
 
 
 def make_classifier() -> ContentClassifier:
@@ -371,3 +371,57 @@ def test_jev_classifier_overrides_heuristic_when_confident():
         raise AssertionError("expected ValueError")
     except ValueError:
         pass
+
+
+def test_markdown_heading_pattern_tells_labels_from_numbered_headings():
+    """BUG-64: `\\d+` backtracked, so any heading opening with a multi-digit or
+    dotted number read as an OCR session label. Every label shape Medvedev's
+    OCR produced stays rejected; numbered headings are headings."""
+    import re
+
+    from processors.chunker import SemanticChunker
+    from processors.sectioning import MARKDOWN_HEADING_RE_SRC
+
+    heading = re.compile(rf"^{MARKDOWN_HEADING_RE_SRC}$", re.MULTILINE)
+    for label in ("# 4 - February (Monday)", "# 8 February (Wednesday)", "# 4. - January (Friday)",
+                  "# 2 - 1. P. Cl.", "# 2 - 1. P. Cl. + Fr. Sq.", "# 4 - March (Monday)", "# 12 - March (Monday)",
+                  "# 12 February (Wednesday)", "# 10. - January (Friday)", "# 14 - 1. P. Sn.", "# 3 – July (Friday)",
+                  "# 3 (Friday)", "# 11 (Friday)", "# 2-1. P. Cl.", "# 2 1. P. Cl."):
+        assert not heading.search(label), label
+    for title in ("# 12-Week Program", "## 2019 Results", "# 10 Rules", "## 2.1 Methods", "### 2.1. Participants",
+                  "### 2.10. Data Analysis", "# 5 Rules", "# 3. Results", "# Loading Dynamics"):
+        assert heading.search(title), title
+
+    # both splitters use it: a JATS paper's subsections split and carry their title
+    body = "Twelve lifters trained four times a week for eleven weeks. " * 8
+    text = f"## 2. Methods\n\n{body}\n\n### 2.1. Participants\n\n{body}\n\n### 2.2. Training\n\n{body}"
+    titles = ["## 2. Methods", "### 2.1. Participants", "### 2.2. Training"]
+    assert [m["title"] for _t, m in make_classifier()._split_into_sections(text)] == titles
+    assert [s["title"] for s in SemanticChunker()._split_on_sections(text)] == titles
+
+
+def test_text_part_opening_with_an_indented_heading_lookalike_is_kept():
+    """BUG-63: the part's first line, stripped, matched the heading pattern, so
+    the whole part was taken for a heading and its body dropped."""
+    body = "Load the bar so that the last set is hard but never missed. " * 8
+    text = f"\n  1.2 Loading Parameters\n{body}\n# Real Heading\n\n{body}"
+    sections = make_classifier()._split_into_sections(text)
+    assert [m["title"] for _t, m in sections] == ["", "# Real Heading"]
+    assert sections[0][0].startswith("1.2 Loading Parameters\n") and body.strip() in sections[0][0]
+    # the same look-alike below a real heading
+    sections = make_classifier()._split_into_sections(f"# First\n\n  1.2 Loading Parameters\n{body}")
+    assert [m["title"] for _t, m in sections] == ["# First"] and body.strip() in sections[0][0]
+
+
+def test_llm_classify_reads_the_type_in_any_case():
+    """MODEL-17: enum casing isn't guaranteed; "Principle" fell back to prose."""
+    from unittest.mock import MagicMock, patch
+
+    clf = make_classifier()
+    clf._client = MagicMock()
+    for raw, want in (("Principle", ContentType.PRINCIPLE), ("PROGRAM_TEMPLATE", ContentType.PROGRAM_TEMPLATE),
+                      ("nonsense", ContentType.PROSE)):
+        reply = MagicMock()
+        reply.content = [MagicMock(text=f'{{"content_type": "{raw}", "confidence": 0.9}}')]
+        with patch("processors.classifier.create_message_with_retries", return_value=reply):
+            assert clf._llm_classify("some ambiguous text", "Book") == (want, 0.9), raw

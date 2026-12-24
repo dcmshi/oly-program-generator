@@ -13,7 +13,6 @@ friends keep working; patch `web_fetch.SESSION` / `web_fetch._policy` to
 change what the fetcher itself sees.
 """
 
-import hashlib
 import json
 import logging
 import time
@@ -23,6 +22,12 @@ from urllib.parse import urlsplit
 from urllib.robotparser import RobotFileParser
 
 import requests
+from paths import WEB_CACHE_DIR
+
+from shared.constants import WEB_HOST_DOWN_AFTER_URLS, WEB_MIN_REQUEST_INTERVAL_S, WEB_RETRY_AFTER_MAX_S
+from shared.hashing import text_sha256
+from shared.jsonio import write_json_atomic
+from shared.retry import backoff_delay, parse_retry_after
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +45,19 @@ SESSION.headers.update({
 # request now goes through `_get_with_retry`'s policy: robots.txt for
 # BOT_UA_TOKEN, at least WEB_MIN_REQUEST_INTERVAL_S between requests to one
 # host (the robots Crawl-delay when longer), and a per-run circuit breaker — a
-# host whose failures persist through the retries is not contacted again this
-# run. Article pages are cached on disk (`_get_with_retry(cache=True)`), so a
+# host that stops answering (connection errors, a persistent 429, a long
+# Retry-After) is not contacted again this run, and neither is one whose pages
+# fail with 403 / 5xx on WEB_HOST_DOWN_AFTER_URLS different URLs in a row
+# (BUG-56: one always-failing URL used to take the host down by itself, on
+# every run). Article pages are cached on disk (`_get_with_retry(cache=True)`), so a
 # re-run, an audit or an eval reads the copy instead of the site. The policy
 # is off until a CLI calls `configure_web_fetching()`, which keeps library
 # callers and the unit tests from sleeping or writing a cache.
-WEB_CACHE_DIR = Path(__file__).parent / "sources" / ".web_cache"   # gitignored with the sources
-WEB_MIN_REQUEST_INTERVAL_S = 3.0
-RETRY_AFTER_MAX_S = 300.0          # longest Retry-After we wait out; beyond it the host is left for the next run
+# The cache is `paths.WEB_CACHE_DIR` (sources/.web_cache, gitignored with the sources).
+# `_throttle` is the only place a request is spaced (REFAC-25): a caller that
+# wants a longer pause between units of work calls `hold_requests`, which costs
+# nothing when the next page comes from the cache.
+RETRY_AFTER_MAX_S = WEB_RETRY_AFTER_MAX_S
 
 
 class _WebPolicy:
@@ -55,9 +65,13 @@ class _WebPolicy:
         self.enabled = False
         self.min_interval_s = 0.0
         self.cache_dir: Path | None = None
+        self.hold_until = 0.0               # no request to any host before this (time.monotonic)
         self.last_request: dict[str, float] = {}
         self.robots: dict[str, RobotFileParser | None] = {}
         self.down_hosts: set[str] = set()
+        # host → the URLs that failed with a retryable HTTP status since the
+        # host's last success (BUG-56)
+        self.failed_urls: dict[str, set[str]] = {}
 
 
 _policy = _WebPolicy()
@@ -81,10 +95,17 @@ def _host(url: str) -> str:
 def _throttle(host: str) -> None:
     rp = _policy.robots.get(host)
     interval = max(_policy.min_interval_s, float((rp.crawl_delay(BOT_UA_TOKEN) if rp else None) or 0))
-    wait = _policy.last_request.get(host, 0.0) + interval - time.monotonic()
+    wait = max(_policy.last_request.get(host, 0.0) + interval, _policy.hold_until) - time.monotonic()
     if wait > 0:
         time.sleep(wait)
     _policy.last_request[host] = time.monotonic()
+
+
+def hold_requests(seconds: float) -> None:
+    """Keep the next live request, to any host, at least `seconds` from now, on
+    top of the per-host interval. Nothing sleeps here: the wait happens in
+    `_throttle`, so a page read from the cache isn't delayed."""
+    _policy.hold_until = max(_policy.hold_until, time.monotonic() + seconds)
 
 
 def _robots_for(url: str) -> RobotFileParser | None:
@@ -124,7 +145,7 @@ def _cache_file(url: str, params: dict | None) -> Path | None:
     if not (_policy.enabled and _policy.cache_dir):
         return None
     key = url + ("?" + json.dumps(params, sort_keys=True) if params else "")
-    return _policy.cache_dir / f"{hashlib.sha256(key.encode()).hexdigest()}.json"
+    return _policy.cache_dir / f"{text_sha256(key)}.json"
 
 
 class _CachedResponse:
@@ -146,22 +167,6 @@ class _CachedResponse:
 _RETRYABLE_HTTP_STATUSES = {403, 408, 429, 500, 502, 503, 504}
 
 
-def _retry_after_s(resp) -> float | None:
-    """Seconds a 429/503 asks us to wait (Retry-After: delta-seconds or an
-    HTTP date); None when absent or unparseable."""
-    value = (getattr(resp, "headers", None) or {}).get("Retry-After")
-    if not isinstance(value, str) or not value.strip():
-        return None
-    value = value.strip()
-    if value.isdigit():
-        return float(value)
-    try:
-        from email.utils import parsedate_to_datetime
-        return max(0.0, (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds())
-    except (TypeError, ValueError):
-        return None
-
-
 def _get_with_retry(url: str, timeout: int = 30, attempts: int = 3, params: dict | None = None,
                     cache: bool = False):
     """GET with exponential backoff on transient failures (Wayback + live sites).
@@ -171,8 +176,11 @@ def _get_with_retry(url: str, timeout: int = 30, attempts: int = 3, params: dict
     connection drops are retried and, if they persist, reported as transient so
     the caller keeps the URL pending for the next run (ING-H1, audit2-L1).
     Under `configure_web_fetching()` (WEB-POLITE) a URL robots.txt disallows is
-    permanent, a host that already failed this run is transient without a
-    request, and `cache=True` (article pages — never listings or CDX queries,
+    permanent, a host on the down list is transient without a request — it
+    goes there when it stops answering (connection errors, a persistent 429, a
+    Retry-After too long to wait out) or when WEB_HOST_DOWN_AFTER_URLS different
+    URLs in a row fail with 403 / 5xx; one URL that keeps failing fails alone
+    (BUG-56) — and `cache=True` (article pages — never listings or CDX queries,
     which change) answers from / writes to the on-disk page cache.
     """
     cache_file = _cache_file(url, params) if cache else None
@@ -192,6 +200,8 @@ def _get_with_retry(url: str, timeout: int = 30, attempts: int = 3, params: dict
             logger.warning(f"robots.txt disallows {url} for {BOT_UA_TOKEN} — skipping")
             return None, True
     err = None
+    status = None             # the last failure's HTTP status; None = no answer at all
+    gave_up_on_host = False   # a Retry-After longer than we wait out
     for attempt in range(1, attempts + 1):
         try:
             if _policy.enabled:
@@ -199,11 +209,11 @@ def _get_with_retry(url: str, timeout: int = 30, attempts: int = 3, params: dict
             resp = SESSION.get(url, timeout=timeout, params=params)
             resp.raise_for_status()
             if cache_file:
-                cache_file.parent.mkdir(parents=True, exist_ok=True)
-                cache_file.write_text(json.dumps({
+                write_json_atomic(cache_file, {
                     "url": url, "params": params, "encoding": resp.encoding, "text": resp.text,
                     "fetched_at": datetime.now(UTC).isoformat(timespec="seconds"),
-                }, ensure_ascii=False), encoding="utf-8")
+                })
+            _policy.failed_urls.pop(host, None)        # the host answers: start counting again
             return resp, False
         except requests.HTTPError as e:
             status = e.response.status_code if e.response is not None else None
@@ -211,19 +221,28 @@ def _get_with_retry(url: str, timeout: int = 30, attempts: int = 3, params: dict
                 logger.warning(f"Permanent HTTP {status} for {url}")
                 return None, True
             err = e
-            retry_after = _retry_after_s(e.response)
+            retry_after = parse_retry_after(getattr(e.response, "headers", None))
         except requests.RequestException as e:
             err = e
             retry_after = None
+            status = None
         if attempt < attempts:
             if retry_after is not None and retry_after > RETRY_AFTER_MAX_S:
                 logger.warning(f"{host} asks for a {retry_after:.0f}s pause — leaving it for the next run")
+                gave_up_on_host = True
                 break
-            wait = max(2 ** attempt, retry_after or 0)
-            logger.warning(f"Fetch failed ({err}); retrying in {wait}s ({attempt}/{attempts})")
+            wait = backoff_delay(attempt, retry_after)
+            logger.warning(f"Fetch failed ({err}); retrying in {wait:.0f}s ({attempt}/{attempts})")
             time.sleep(wait)
     logger.warning(f"Transient failure persists for {url} — leaving pending for next run")
     if _policy.enabled:
-        logger.warning(f"{host} is not answering — no more requests to it this run")
-        _policy.down_hosts.add(host)
+        # A page-level failure (403 members-only, an always-500 URL) says nothing
+        # about the host's other pages, so it only counts toward the breaker;
+        # no answer at all, a rate limit or a long Retry-After is the host.
+        host_level = gave_up_on_host or status is None or status == 429
+        failed = _policy.failed_urls.setdefault(host, set())
+        failed.add(url + ("?" + json.dumps(params, sort_keys=True) if params else ""))
+        if host_level or len(failed) >= WEB_HOST_DOWN_AFTER_URLS:
+            logger.warning(f"{host} is not answering — no more requests to it this run")
+            _policy.down_hosts.add(host)
     return None, False

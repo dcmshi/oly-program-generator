@@ -47,6 +47,26 @@ exists, just not wired.
 | 3.8 | Max test only in intensification / realization | `PHASE_PROFILES[*].includes_max_test` | — | **A** "test at end of block" toggle |
 | 3.9 | Competition lifts are snatch / clean / jerk / C&J and their variants | `shared/exercise_mapping.COMP_LIFT_REFS` | — | fine for this sport; note for masters/para variants |
 
+### Lift ratios (2026-12-22)
+
+`shared/lift_ratios.py` is the one table. The dashboard panel, the session prompt's Lift Ratios section and the
+emphasis hint on the Generate form read it. Every number is from the corpus; the chunk ids and quotes are in the module.
+
+| Ratio | Typical range | Clearly low / high | Sources |
+|---|---|---|---|
+| Snatch / C&J | 0.78–0.83 | < 0.75 / > 0.85 | Everett, Takano, Roman, Chernyak, Kono, Drechsler |
+| Snatch / Back Squat | 0.60–0.65 | < 0.58 / > 0.70 | Li, Chernyak, Charniga, Everett |
+| Front Squat / C&J | 1.08–1.18 | < 1.05 / no sourced bound | Laputin & Oleshko, Everett, Guo |
+| Back Squat / C&J | 1.25–1.35 | < 1.20 / > 1.40 | Everett, Laputin & Oleshko, Ivanov, Guo, Drechsler, Roman |
+
+Outside the typical range reads as a neutral "below" / "above". Only past the second bound does the athlete see
+what the source makes of it, and only a clear Snatch / C&J miss suggests a lift emphasis. Estimated maxes are left out.
+
+**Not sourced:** `assess.MAX_ESTIMATION_RATIOS`, the multipliers that estimate a max the athlete hasn't recorded, cite
+nothing. The two squats (1.10 and 1.30 × C&J) fall inside the ranges above. `overhead_squat` (0.90 × snatch) is below
+the 97–113 % that Laputin & Oleshko report by class (chunk 6521). The clean / snatch pulls and deadlifts, `push_press`,
+`clean` (1.02), `jerk` (1.0) and `barbell_row` (0.60) have no source to check them against yet.
+
 ## 4. What is *not* hard-coded (for contrast)
 
 Exercise selection, rationale, substitutions, fault-driven accessory choice, per-set

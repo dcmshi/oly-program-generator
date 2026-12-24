@@ -10,6 +10,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from shared.llm_models import PROVIDERS, openrouter_model_id
+
 # Search for .env upward from the repo root, then fall back to oly-ingestion/
 _here = Path(__file__).parent
 for _candidate in [
@@ -44,6 +46,19 @@ DEFAULT_LLM_MODEL = "claude-sonnet-5"
 DEFAULT_LIGHT_MODEL = "claude-haiku-4-5-20251001"
 DEFAULT_GENERATION_MODEL = "claude-sonnet-5"
 DEFAULT_GENERATION_THINKING = "disabled"
+# The strong model that settles what the golden-set judges dispute (ADJUDICATOR_MODEL,
+# eval/judge_holdout + judge_adjudicate), under either provider. It graded the
+# EVAL-6 hold-out; a truth set graded by another model can't be compared with it.
+DEFAULT_ADJUDICATOR_MODEL = "claude-opus-5-5"
+
+# Embedding providers (see Settings.embedding_provider) and the model each one
+# defaults to; openai_compat has none — name the server's model.
+DEFAULT_EMBEDDING_MODELS = {"openai": "text-embedding-3-large",   # EMBED-1, 2026-09-22
+                            "openai_compat": "",
+                            "local": "Qwen/Qwen3-Embedding-0.6B"}
+EMBEDDING_PROVIDERS = tuple(DEFAULT_EMBEDDING_MODELS)
+DEFAULT_EMBEDDING_PROVIDER = "openai"
+DEFAULT_EMBEDDING_DIM = 1536      # the width of the knowledge_chunks.embedding vector(N) column
 
 # OpenRouter is the default provider since 2026-09-22 (MODEL-2 revisit), and
 # under it the roles default to the open models the dev .env had run since
@@ -94,6 +109,14 @@ DEFAULT_OPENROUTER_GENERATION_MODEL = "openai/gpt-6.1-sol"
 DEFAULT_GENERATION_REASONING_BY_MODEL = {"openai/gpt-6.1-sol": ("adaptive", "medium")}
 
 
+def _env(name: str, default: str = "") -> str:
+    """The environment variable, or `default` when it is unset *or blank* —
+    a plain getenv with a default returns "" for a `LLM_MODEL=` line, which made
+    the model id "anthropic/" (BUG-65)."""
+    value = os.getenv(name)
+    return value if value and value.strip() else default
+
+
 @dataclass
 class Settings:
     # ── Database ──────────────────────────────────────────────
@@ -115,7 +138,7 @@ class Settings:
     embedding_model: str = ""
     embedding_base_url: str = ""
     embedding_api_key: str = ""
-    embedding_dim: int = 1536
+    embedding_dim: int = DEFAULT_EMBEDDING_DIM
 
     # ── Model roles ───────────────────────────────────────────
     # Blank defaults resolve in __post_init__ (explicit arg > env > default) so a
@@ -134,6 +157,7 @@ class Settings:
     llm_max_tokens: int = 4096
     light_model: str = ""
     judge_model: str = ""        # golden-set grader (JUDGE-1); blank = light_model
+    adjudicator_model: str = ""  # settles what the judges dispute (ADJUDICATOR_MODEL, REFAC-50)
     # TEMPLATE_MODEL: program-template parsing only; blank = GPT-6.1 Sol under
     # openrouter (DEFAULT_OPENROUTER_TEMPLATE_MODEL), llm_model under anthropic. Split out
     # on 2026-09-20 because Kimi K3 handles principle extraction and OCR but
@@ -168,17 +192,8 @@ class Settings:
 
     # ── Retrieval ────────────────────────────────────────────
     vector_search_top_k: int = 5
-    max_principles_per_session: int = 10
-    max_template_references: int = 3
-
-    # ── Generation constraints ───────────────────────────────
-    max_exercises_per_session: int = 6
-    min_exercises_per_session: int = 3
-    max_sessions_per_week: int = 6
-    max_program_weeks: int = 12
 
     # ── Cost tracking ────────────────────────────────────────
-    track_token_usage: bool = True
     cost_limit_per_program: float = 1.00
 
     # ── API keys / provider ───────────────────────────────────
@@ -212,6 +227,14 @@ class Settings:
     secret_key: str = ""   # session signing key; MUST be set in production via SECRET_KEY env var
     redis_url: str = ""    # optional Redis URL for rate limiter (e.g. redis://localhost:6379)
     https_only: bool = False  # set HTTPS_ONLY=true in production to enable Secure cookie flag
+    # ALLOW_SIGNUP=false closes /setup to visitors (SEC-2): each account can queue paid
+    # generations. The first account and a logged-in admin's stay possible.
+    allow_signup: bool = True
+    # The header a reverse proxy puts the client's address in (e.g. X-Real-IP), for
+    # the rate limits (SEC-3). Set it only behind a proxy that writes it: a client could
+    # otherwise choose its own address. Blank = the socket's address.
+    trusted_proxy_header: str = ""
+    api_docs: bool = False    # API_DOCS=true serves /docs, /redoc and /openapi.json — development only
     # Blank defaults resolve in __post_init__ (explicit arg > env > default) so
     # env vars can't silently override an explicitly passed value (INF-L8).
     log_format: str = ""      # "json" for production — set via LOG_FORMAT env var (default "text")
@@ -223,15 +246,13 @@ class Settings:
 
     # ── Ingestion behavior ────────────────────────────────────
     batch_size: int = 50
-    skip_existing_sources: bool = True
     validate_chunks: bool = True
-    quarantine_invalid_chunks: bool = False
 
     def __post_init__(self):
         import logging
         _log = logging.getLogger(__name__)
 
-        env_db = os.getenv("DATABASE_URL", "")
+        env_db = _env("DATABASE_URL", "")
         self.database_url = self.database_url or env_db or "postgresql://oly:oly@localhost:5432/oly_programming"
         if not env_db and "localhost" in self.database_url:
             _log.warning(
@@ -239,34 +260,34 @@ class Settings:
                 "Set DATABASE_URL in environment for production deployments."
             )
 
-        self.openai_api_key = self.openai_api_key or os.getenv("OPENAI_API_KEY", "")
-        self.embedding_provider = (self.embedding_provider or os.getenv("EMBEDDING_PROVIDER", "openai")).strip().lower()
-        if self.embedding_provider not in ("openai", "openai_compat", "local"):
-            raise ValueError(f"EMBEDDING_PROVIDER must be openai, openai_compat or local, got {self.embedding_provider!r}")
-        _default_embedding = {"openai": "text-embedding-3-large",   # EMBED-1, 2026-09-22
-                               "local": "Qwen/Qwen3-Embedding-0.6B"}.get(self.embedding_provider, "")
-        self.embedding_model = self.embedding_model or os.getenv("EMBEDDING_MODEL", _default_embedding)
-        self.embedding_base_url = self.embedding_base_url or os.getenv("EMBEDDING_BASE_URL", "")
-        self.embedding_api_key = self.embedding_api_key or os.getenv("EMBEDDING_API_KEY", "")
+        self.openai_api_key = self.openai_api_key or _env("OPENAI_API_KEY", "")
+        self.embedding_provider = (self.embedding_provider
+                                   or _env("EMBEDDING_PROVIDER", DEFAULT_EMBEDDING_PROVIDER)).strip().lower()
+        if self.embedding_provider not in EMBEDDING_PROVIDERS:
+            raise ValueError(f"EMBEDDING_PROVIDER must be one of {EMBEDDING_PROVIDERS}, got {self.embedding_provider!r}")
+        self.embedding_model = self.embedding_model or _env(
+            "EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODELS[self.embedding_provider])
+        self.embedding_base_url = self.embedding_base_url or _env("EMBEDDING_BASE_URL", "")
+        self.embedding_api_key = self.embedding_api_key or _env("EMBEDDING_API_KEY", "")
         if self.embedding_provider == "openai_compat" and not (self.embedding_model and self.embedding_base_url):
             raise ValueError("EMBEDDING_PROVIDER=openai_compat needs EMBEDDING_MODEL and EMBEDDING_BASE_URL")
-        self.anthropic_api_key = self.anthropic_api_key or os.getenv("ANTHROPIC_API_KEY", "")
-        self.llm_provider = (self.llm_provider or os.getenv("LLM_PROVIDER", DEFAULT_LLM_PROVIDER)).strip().lower()
-        self.openrouter_api_key = self.openrouter_api_key or os.getenv("OPENROUTER_API_KEY", "")
-        self.llm_base_url = self.llm_base_url or os.getenv("LLM_BASE_URL", "")
+        self.anthropic_api_key = self.anthropic_api_key or _env("ANTHROPIC_API_KEY", "")
+        self.llm_provider = (self.llm_provider or _env("LLM_PROVIDER", DEFAULT_LLM_PROVIDER)).strip().lower()
+        self.openrouter_api_key = self.openrouter_api_key or _env("OPENROUTER_API_KEY", "")
+        self.llm_base_url = self.llm_base_url or _env("LLM_BASE_URL", "")
         self.openrouter_provider_sort = (self.openrouter_provider_sort
-                                         or os.getenv("OPENROUTER_PROVIDER_SORT", DEFAULT_OPENROUTER_PROVIDER_SORT)).strip().lower()
+                                         or _env("OPENROUTER_PROVIDER_SORT", DEFAULT_OPENROUTER_PROVIDER_SORT)).strip().lower()
         self.openrouter_provider_ignore = (self.openrouter_provider_ignore
-                                           or os.getenv("OPENROUTER_PROVIDER_IGNORE",
+                                           or _env("OPENROUTER_PROVIDER_IGNORE",
                                                         DEFAULT_OPENROUTER_PROVIDER_IGNORE)).strip()
         if self.openrouter_provider_sort not in OPENROUTER_PROVIDER_SORTS:
             raise ValueError(f"OPENROUTER_PROVIDER_SORT must be one of {OPENROUTER_PROVIDER_SORTS}, "
                              f"got {self.openrouter_provider_sort!r}")
-        self.flex_fallback = (self.flex_fallback or os.getenv("FLEX_FALLBACK", "ask")).strip().lower()
+        self.flex_fallback = (self.flex_fallback or _env("FLEX_FALLBACK", "ask")).strip().lower()
         if self.flex_fallback not in FLEX_FALLBACK_POLICIES:
             raise ValueError(f"FLEX_FALLBACK must be one of {FLEX_FALLBACK_POLICIES}, got {self.flex_fallback!r}")
-        if self.llm_provider not in ("anthropic", "openrouter"):
-            raise ValueError(f"LLM_PROVIDER must be 'anthropic' or 'openrouter', got {self.llm_provider!r}")
+        if self.llm_provider not in PROVIDERS:
+            raise ValueError(f"LLM_PROVIDER must be one of {PROVIDERS}, got {self.llm_provider!r}")
 
         if not self.openai_api_key and self.embedding_provider == "openai":
             _log.warning("OPENAI_API_KEY is not set — embeddings and vector search will fail")
@@ -276,50 +297,22 @@ class Settings:
         elif not self.anthropic_api_key:
             _log.warning("ANTHROPIC_API_KEY is not set — LLM calls will fail")
 
-        self.redis_url = self.redis_url or os.getenv("REDIS_URL", "")
+        self.redis_url = self.redis_url or _env("REDIS_URL", "")
 
-        # Model roles: explicit arg > env > default (see the field comments).
-        # The defaults depend on the provider: the open models only exist on
-        # OpenRouter, so LLM_PROVIDER=anthropic keeps the Claude defaults.
-        claude = self.llm_provider == "anthropic"
-        default_llm = DEFAULT_LLM_MODEL if claude else DEFAULT_OPENROUTER_LLM_MODEL
-        default_gen = DEFAULT_GENERATION_MODEL if claude else DEFAULT_OPENROUTER_GENERATION_MODEL
-        self.llm_model = self.llm_model or os.getenv("LLM_MODEL", default_llm)
-        self.light_model = self.light_model or os.getenv(
-            "LIGHT_MODEL", DEFAULT_LIGHT_MODEL if claude else DEFAULT_OPENROUTER_LIGHT_MODEL)
-        self.template_model = (self.template_model or os.getenv("TEMPLATE_MODEL", "")
-                               or (self.llm_model if claude else DEFAULT_OPENROUTER_TEMPLATE_MODEL))
-        self.vision_model = (self.vision_model or os.getenv("VISION_MODEL", "")
-                             or (self.llm_model if claude else DEFAULT_OPENROUTER_VISION_MODEL))
-        self.judge_model = (self.judge_model or os.getenv("JUDGE_MODEL", "")
-                            or (self.light_model if claude else DEFAULT_OPENROUTER_JUDGE_MODEL))
-        self.generation_model = self.generation_model or os.getenv("GENERATION_MODEL", default_gen)
-        self.explanation_model = self.explanation_model or os.getenv("EXPLANATION_MODEL", default_gen)
-        gen_thinking, gen_effort = DEFAULT_GENERATION_REASONING_BY_MODEL.get(
-            self.generation_model, (DEFAULT_GENERATION_THINKING, ""))
-        self.generation_thinking = (self.generation_thinking
-                                    or os.getenv("GENERATION_THINKING", gen_thinking))
-        self.generation_effort = self.generation_effort or os.getenv("GENERATION_EFFORT", gen_effort)
-        self.explanation_thinking = (self.explanation_thinking
-                                     or os.getenv("EXPLANATION_THINKING", DEFAULT_GENERATION_THINKING))
-        self.explanation_effort = self.explanation_effort or os.getenv("EXPLANATION_EFFORT", "")
-        if self.llm_provider == "openrouter":
-            from shared.llm import openrouter_model_id
-            self.llm_model = openrouter_model_id(self.llm_model)
-            self.template_model = openrouter_model_id(self.template_model)
-            self.vision_model = openrouter_model_id(self.vision_model)
-            self.light_model = openrouter_model_id(self.light_model)
-            self.judge_model = openrouter_model_id(self.judge_model)
-            self.generation_model = openrouter_model_id(self.generation_model)
-            self.explanation_model = openrouter_model_id(self.explanation_model)
+        self._resolve_model_roles()
 
-        self.https_only = self.https_only or os.getenv("HTTPS_ONLY", "").lower() in ("1", "true", "yes")
+        self.https_only = self.https_only or _env("HTTPS_ONLY", "").lower() in ("1", "true", "yes")
+
+        self.allow_signup = self.allow_signup and _env("ALLOW_SIGNUP", "").strip().lower() not in ("0", "false", "no")
+
+        self.trusted_proxy_header = (self.trusted_proxy_header or _env("TRUSTED_PROXY_HEADER", "")).strip()
+        self.api_docs = self.api_docs or _env("API_DOCS", "").strip().lower() in ("1", "true", "yes")
 
         # Explicit arg > env > default — matches every other field (INF-L8)
-        self.log_format = self.log_format or os.getenv("LOG_FORMAT", "text")
-        self.log_level  = self.log_level or os.getenv("LOG_LEVEL", "INFO")
+        self.log_format = self.log_format or _env("LOG_FORMAT", "text")
+        self.log_level  = self.log_level or _env("LOG_LEVEL", "INFO")
 
-        self.secret_key = self.secret_key or os.getenv("SECRET_KEY", "")
+        self.secret_key = self.secret_key or _env("SECRET_KEY", "")
         if self.secret_key in _PLACEHOLDER_SECRET_KEYS:
             # A copied-but-unedited .env would otherwise sign sessions with a
             # public string from the repo (INF-L9)
@@ -335,6 +328,36 @@ class Settings:
                 "SECRET_KEY is not set — sessions will be invalidated on every restart. "
                 "Set SECRET_KEY in environment for production deployments."
             )
+
+    def _resolve_model_roles(self) -> None:
+        """Model roles and their reasoning: explicit arg > env > default (see the
+        field comments). The defaults depend on the provider: the open models only
+        exist on OpenRouter, so LLM_PROVIDER=anthropic keeps the Claude defaults."""
+        claude = self.llm_provider == "anthropic"
+
+        def role(value: str, var: str, claude_default: str, openrouter_default: str) -> str:
+            model = value or _env(var, claude_default if claude else openrouter_default)
+            return model if claude else openrouter_model_id(model)
+
+        self.llm_model = role(self.llm_model, "LLM_MODEL", DEFAULT_LLM_MODEL, DEFAULT_OPENROUTER_LLM_MODEL)
+        self.light_model = role(self.light_model, "LIGHT_MODEL", DEFAULT_LIGHT_MODEL, DEFAULT_OPENROUTER_LIGHT_MODEL)
+        self.template_model = role(self.template_model, "TEMPLATE_MODEL", self.llm_model, DEFAULT_OPENROUTER_TEMPLATE_MODEL)
+        self.vision_model = role(self.vision_model, "VISION_MODEL", self.llm_model, DEFAULT_OPENROUTER_VISION_MODEL)
+        self.judge_model = role(self.judge_model, "JUDGE_MODEL", self.light_model, DEFAULT_OPENROUTER_JUDGE_MODEL)
+        self.adjudicator_model = role(self.adjudicator_model, "ADJUDICATOR_MODEL",
+                                      DEFAULT_ADJUDICATOR_MODEL, DEFAULT_ADJUDICATOR_MODEL)
+        self.generation_model = role(self.generation_model, "GENERATION_MODEL",
+                                     DEFAULT_GENERATION_MODEL, DEFAULT_OPENROUTER_GENERATION_MODEL)
+        self.explanation_model = role(self.explanation_model, "EXPLANATION_MODEL",
+                                      DEFAULT_GENERATION_MODEL, DEFAULT_OPENROUTER_GENERATION_MODEL)
+
+        gen_thinking, gen_effort = DEFAULT_GENERATION_REASONING_BY_MODEL.get(
+            self.generation_model, (DEFAULT_GENERATION_THINKING, ""))
+        self.generation_thinking = self.generation_thinking or _env("GENERATION_THINKING", gen_thinking)
+        self.generation_effort = self.generation_effort or _env("GENERATION_EFFORT", gen_effort)
+        self.explanation_thinking = (self.explanation_thinking
+                                     or _env("EXPLANATION_THINKING", DEFAULT_GENERATION_THINKING))
+        self.explanation_effort = self.explanation_effort or _env("EXPLANATION_EFFORT", "")
 
     def ensure_working_dirs(self) -> None:
         """Create the ingestion working directories.

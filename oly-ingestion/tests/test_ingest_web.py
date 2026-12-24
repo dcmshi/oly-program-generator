@@ -43,8 +43,101 @@ def _components(classify_raises=False):
     }
 
 
+def _context(**options):
+    from ingest_web import WebIngestContext
+    return WebIngestContext(**_components(), **options)
+
+
 def _stats():
     return {"articles_ingested": 0, "chunks_total": 0, "principles_total": 0}
+
+
+def test_run_records_the_settings_that_shaped_it():
+    """REFAC-24: config_snapshot held the two model ids only. A mapping of the
+    same fields (the cissik script) records the same thing."""
+    from ingest_web import WebIngestContext
+
+    comps = {**_components(), "contextualize": False, "context_model": None, "quarantine": False}
+    comps["settings"].validate_chunks = True
+    comps["classifier"].classifier = "heuristic"
+    for context in (comps, WebIngestContext(**comps)):
+        assert ingest_article(_ARTICLE, context, _stats())[1] is True
+        assert comps["structured_loader"].create_run.call_args.kwargs["config_snapshot"] == {
+            "embedding_model": "m", "llm_model": "l", "validate_chunks": True, "classifier": "heuristic",
+            "contextualize": False, "quarantine": False, "principle_audit": False}
+    snapshot = WebIngestContext(**{**comps, "contextualize": True, "context_model": "claude-haiku-4-5"}).config_snapshot()
+    assert snapshot["contextualize"] is True and snapshot["context_model"] == "claude-haiku-4-5"
+
+
+def test_is_catalyst_url_matches_the_host_only():
+    from ingest_web import is_catalyst_url
+
+    assert is_catalyst_url("https://www.catalystathletics.com/article/1/A/")
+    assert is_catalyst_url("http://catalystathletics.com/article/1/A/")
+    assert not is_catalyst_url("https://example.com/?from=catalystathletics.com")
+    assert not is_catalyst_url("https://notcatalystathletics.com/article/1/")
+
+
+def _run_loop_on_a_clock(monkeypatch, tmp_path, *, delay, ingest_s, cached=()):
+    """Drive _ingest_loop over four pages of one host through the real fetcher
+    on a fake clock; returns the times its page requests were sent."""
+    from types import SimpleNamespace
+
+    import ingest_web
+
+    clock = {"t": 1000.0}
+    sent: list[float] = []
+
+    def get(url, **kw):
+        if url.endswith("/robots.txt"):
+            return _mk_resp(status=404)
+        sent.append(clock["t"])
+        return _mk_resp(text="<p>page</p>")
+
+    def fetch(url):
+        resp, permanent = web_fetch._get_with_retry(url, cache=True)
+        return {**_ARTICLE, "url": url, "text": resp.text}, permanent
+
+    def ingest(article, ctx, stats):
+        clock["t"] += ingest_s
+        return stats, True
+
+    monkeypatch.setattr(web_fetch.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(web_fetch.time, "sleep", lambda s: clock.update(t=clock["t"] + s))
+    monkeypatch.setattr(web_fetch.SESSION, "get", get)
+    monkeypatch.setattr(ingest_web, "fetch_article", fetch)
+    monkeypatch.setattr(ingest_web, "ingest_article", ingest)
+    pending = [(f"https://a.test/article/{n}/", "cat") for n in range(4)]
+    args = SimpleNamespace(site="catalyst", delay=delay)
+    try:
+        web_fetch.configure_web_fetching(cache_dir=tmp_path / "cache")
+        for n in cached:
+            fetch(pending[n][0])
+        sent.clear()
+        web_fetch.configure_web_fetching(cache_dir=tmp_path / "cache")          # a new run, same cache
+        started = clock["t"]
+        ingest_web._ingest_loop(args, pending, _context(), _stats(), set(), tmp_path / "progress.json")
+    finally:
+        web_fetch._policy = web_fetch._WebPolicy()
+    return sent, clock["t"] - started
+
+
+def test_live_requests_keep_the_spacing_they_had_with_two_sleeps(monkeypatch, tmp_path):
+    """REFAC-25 / WEB-POLITE: one throttle, and never faster than before: a
+    request waits for the 3 s interval and for `--delay` after the previous
+    article ends, whichever is later."""
+    def gaps(name, **kw):
+        sent, _elapsed = _run_loop_on_a_clock(monkeypatch, tmp_path / name, **kw)
+        return [round(b - a, 3) for a, b in zip(sent, sent[1:], strict=False)]
+
+    assert gaps("quick", delay=1.0, ingest_s=0.5) == [3.0, 3.0, 3.0]
+    assert gaps("slow", delay=1.0, ingest_s=5.0) == [6.0, 6.0, 6.0]       # interval alone would allow 5.0
+    assert gaps("asked", delay=10.0, ingest_s=0.5) == [10.5, 10.5, 10.5]
+
+
+def test_cached_pages_are_not_delayed(monkeypatch, tmp_path):
+    sent, elapsed = _run_loop_on_a_clock(monkeypatch, tmp_path, delay=1.0, ingest_s=0.0, cached=range(4))
+    assert sent == [] and elapsed == 0
 
 
 def test_ingest_article_success_returns_true():
@@ -318,13 +411,24 @@ def test_ingest_article_passes_url_to_source():
 
 # ── ING-L2: progress flushed on success count, not loop index ────────────────
 
-def test_progress_flush_counts_successes():
-    import inspect
+def test_progress_flush_counts_successes(tmp_path, monkeypatch):
+    """The file is written after every WEB_PROGRESS_FLUSH_EVERY successes, so a
+    crash loses fewer than that; failures in between don't move the count."""
+    from types import SimpleNamespace
 
     import ingest_web
-    src = inspect.getsource(ingest_web._ingest_pending)
-    assert "successes % 10" in src, \
-        "a crash must lose at most 9 SUCCESSFUL ingests, not 9 pending items (ING-L2)"
+
+    from shared.constants import WEB_PROGRESS_FLUSH_EVERY as EVERY
+
+    results = iter(([False] + [True] * EVERY) * 2)
+    monkeypatch.setattr(ingest_web, "fetch_article", lambda url: ({**_ARTICLE, "url": url}, False))
+    monkeypatch.setattr(ingest_web, "ingest_article", lambda article, ctx, stats: (stats, next(results)))
+    saved: list[int] = []
+    monkeypatch.setattr(ingest_web, "save_progress", lambda urls, path: saved.append(len(urls)))
+    pending = [(f"http://x/article/{n}/", "cat") for n in range(2 * (EVERY + 1))]
+    ingest_web._ingest_loop(SimpleNamespace(site="catalyst", delay=0), pending, _context(), _stats(), set(),
+                            tmp_path / "progress.json")
+    assert saved == [EVERY, 2 * EVERY]
 
 
 # ── audit4-F1: CDX enumeration must retry and use https ──────────────────────
@@ -590,7 +694,6 @@ def test_main_unhandled_error_rolls_back_both_loaders_and_logs_failures(monkeypa
     monkeypatch.setattr(mod, "ingest_article", MagicMock(side_effect=RuntimeError("boom")))
     monkeypatch.setattr(mod, "save_progress", lambda *a, **k: None)
     monkeypatch.setattr(mod, "load_progress", lambda *a, **k: set())
-    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
     monkeypatch.setattr(sys, "argv", ["ingest_web.py", "--site", "urls", "--url-file", str(url_file), "--delay", "0"])
     with caplog.at_level(logging.WARNING):
         mod.main()
@@ -652,7 +755,6 @@ def test_web_path_validates_chunks():
     runs through SectionProcessor.process_prose like the book path."""
     comps = _components()
     comps["settings"].validate_chunks = True
-    comps["settings"].quarantine_invalid_chunks = False
     comps["classifier"].classify_sections.return_value = [_prose_section()]
     with patch("processors.section_processor.validate_chunk", wraps=__import__(
             "processors.chunker", fromlist=["validate_chunk"]).validate_chunk) as vc:
@@ -734,11 +836,11 @@ def test_web_path_runs_principle_audit_on_the_article_text():
         ClassifiedSection(content="If the athlete misses, reduce 5%.", content_type=ContentType.PRINCIPLE, metadata={})
     ]
     comps["principle_audit"] = True
-    with patch("principle_audit.run_audit_pass", return_value={"claims": 1}) as audit:
+    with patch("processors.principle_audit.run_audit_pass", return_value={"claims": 1}) as audit:
         ingest_article(_ARTICLE, comps, _stats())
     assert audit.call_args.args[0] == 1 and audit.call_args.args[2] == _ARTICLE["text"]
     comps["principle_audit"] = False
-    with patch("principle_audit.run_audit_pass") as audit:
+    with patch("processors.principle_audit.run_audit_pass") as audit:
         ingest_article(_ARTICLE, comps, _stats())
     audit.assert_not_called()
 
@@ -908,6 +1010,90 @@ def test_robots_5xx_keeps_the_hosts_urls_pending_not_disallowed(tmp_path):
         web_fetch._policy = web_fetch._WebPolicy()
 
 
+# ── BUG-56: one failing URL is not a failing host ───────────────
+
+def _status_get(statuses):
+    """A SESSION.get fake: no robots.txt; each URL answers its status (200 → "ok")."""
+    def get(url, timeout=None, params=None):
+        if url.endswith("/robots.txt"):
+            return _mk_resp(status=404)
+        status = statuses[url]
+        return _mk_resp(text="ok") if status == 200 else _mk_resp(status=status, raise_http=True)
+    return get
+
+
+def test_one_persistently_failing_url_does_not_take_its_host_down(tmp_path):
+    """BUG-56: a members-only 403 (or an always-500 page) exhausted its retries,
+    put the host on the down list, and every later URL on the host was skipped —
+    again on every run, since the failing URL stays pending and is retried first."""
+    import ingest_web as w
+    w.configure_web_fetching(cache_dir=tmp_path, min_interval_s=0)
+    statuses = {"https://a.test/members": 403, "https://a.test/broken": 500, "https://a.test/2": 200}
+    try:
+        with patch.object(w.SESSION, "get", side_effect=_status_get(statuses)) as get, patch("time.sleep"):
+            for _ in range(4):                                   # the same URL, however often, is one URL
+                assert w._get_with_retry("https://a.test/members") == (None, False)
+            assert w._get_with_retry("https://a.test/broken") == (None, False)
+            resp, permanent = w._get_with_retry("https://a.test/2")
+        assert resp.text == "ok" and permanent is False
+        assert "a.test" not in web_fetch._policy.down_hosts
+        assert [c.args[0] for c in get.call_args_list].count("https://a.test/members") == 12
+    finally:
+        web_fetch._policy = web_fetch._WebPolicy()
+
+
+def test_host_goes_down_after_failures_on_consecutive_distinct_urls(tmp_path):
+    import ingest_web as w
+
+    from shared.constants import WEB_HOST_DOWN_AFTER_URLS as N
+    w.configure_web_fetching(cache_dir=tmp_path, min_interval_s=0)
+    statuses = {f"https://a.test/{i}": 503 for i in range(N)} | {"https://a.test/ok": 200, "https://b.test/ok": 200}
+    try:
+        with patch.object(w.SESSION, "get", side_effect=_status_get(statuses)) as get, patch("time.sleep"):
+            for i in range(N):
+                assert "a.test" not in web_fetch._policy.down_hosts
+                assert w._get_with_retry(f"https://a.test/{i}") == (None, False)
+            assert w._get_with_retry("https://a.test/ok") == (None, False)       # no request: the host is down
+            assert w._get_with_retry("https://b.test/ok")[0].text == "ok"        # another host is unaffected
+        assert "https://a.test/ok" not in [c.args[0] for c in get.call_args_list]
+    finally:
+        web_fetch._policy = web_fetch._WebPolicy()
+
+
+def test_a_success_resets_the_hosts_failure_count(tmp_path):
+    import ingest_web as w
+
+    from shared.constants import WEB_HOST_DOWN_AFTER_URLS as N
+    w.configure_web_fetching(cache_dir=tmp_path, min_interval_s=0)
+    statuses = {f"https://a.test/{i}": 500 for i in range(2 * (N - 1))} | {"https://a.test/ok": 200}
+    try:
+        with patch.object(w.SESSION, "get", side_effect=_status_get(statuses)), patch("time.sleep"):
+            for i in range(N - 1):
+                assert w._get_with_retry(f"https://a.test/{i}") == (None, False)
+            assert w._get_with_retry("https://a.test/ok")[0].text == "ok"
+            for i in range(N - 1, 2 * (N - 1)):
+                assert w._get_with_retry(f"https://a.test/{i}") == (None, False)
+            assert w._get_with_retry("https://a.test/ok")[0].text == "ok"
+        assert "a.test" not in web_fetch._policy.down_hosts
+    finally:
+        web_fetch._policy = web_fetch._WebPolicy()
+
+
+def test_a_persistent_429_still_takes_the_host_down_at_once(tmp_path):
+    """The rate-limit behaviour is unchanged by BUG-56: a host that keeps answering
+    429 through the retries is left alone for the rest of the run."""
+    import ingest_web as w
+    w.configure_web_fetching(cache_dir=tmp_path, min_interval_s=0)
+    statuses = {"https://a.test/1": 429, "https://a.test/2": 200}
+    try:
+        with patch.object(w.SESSION, "get", side_effect=_status_get(statuses)) as get, patch("time.sleep"):
+            assert w._get_with_retry("https://a.test/1") == (None, False)
+            assert w._get_with_retry("https://a.test/2") == (None, False)
+        assert "https://a.test/2" not in [c.args[0] for c in get.call_args_list]
+    finally:
+        web_fetch._policy = web_fetch._WebPolicy()
+
+
 def _catalyst_title(title, category):
     return f"<html><head><title>{title} by Greg Everett - {category} - Catalyst Athletics | Olympic Weightlifting</title></head></html>"
 
@@ -960,3 +1146,144 @@ def test_new_only_stops_when_the_index_ignores_pagination(tmp_path):
         assert sum("/articles/?start=" in c.args[0] for c in get.call_args_list) == 2
     finally:
         web_fetch._policy = web_fetch._WebPolicy()
+
+
+# ── REFAC-7: run stops mark the run failed and never lose the progress file ──
+
+def test_run_stop_in_an_article_marks_the_run_failed_and_reraises():
+    """LLMRunStop (402, expired key, declined flex) and Ctrl-C are BaseExceptions:
+    they passed `except Exception`, leaving the run `started`. The loaders are
+    rolled back before fail_run, and the stop is re-raised to end the run."""
+    import pytest
+
+    from shared.llm import FlexUnavailable
+
+    for stop in (FlexUnavailable("standard not approved"), KeyboardInterrupt()):
+        comps = _components()
+        comps["classifier"].classify_sections.side_effect = stop
+        order = MagicMock()
+        order.attach_mock(comps["structured_loader"].conn.rollback, "rollback")
+        order.attach_mock(comps["structured_loader"].fail_run, "fail_run")
+        with pytest.raises(type(stop)):
+            ingest_article(_ARTICLE, comps, _stats())
+        assert [c[0] for c in order.mock_calls] == ["rollback", "fail_run"]
+        comps["vector_loader"].conn.rollback.assert_called_once()
+        sl = comps["structured_loader"]
+        assert sl.fail_run.call_args.args[0] == 7
+        assert sl.fail_run.call_args.kwargs["error_message"] in ("standard not approved", "KeyboardInterrupt")
+        sl.complete_run.assert_not_called()
+
+
+def test_article_error_rolls_back_before_fail_run_and_survives_a_dead_connection():
+    comps = _components(classify_raises=True)
+    comps["structured_loader"].fail_run.side_effect = RuntimeError("connection already closed")
+    _, ok = ingest_article(_ARTICLE, comps, _stats())          # the fail_run error is logged, not raised
+    assert ok is False
+    comps["structured_loader"].conn.rollback.assert_called_once()
+
+    # a run stop is still the error that leaves, even when fail_run fails too
+    import pytest
+
+    from shared.llm import FlexUnavailable
+    comps = _components()
+    comps["classifier"].classify_sections.side_effect = FlexUnavailable("no")
+    comps["structured_loader"].fail_run.side_effect = RuntimeError("connection already closed")
+    with pytest.raises(FlexUnavailable):
+        ingest_article(_ARTICLE, comps, _stats())
+
+
+def test_run_stop_mid_loop_still_writes_the_progress_file(tmp_path, monkeypatch):
+    """The loop flushes every 10 successes; a run stop after 3 paid articles
+    used to skip the final save_progress and lose all three."""
+    from types import SimpleNamespace
+
+    import ingest_web
+    import pytest
+
+    from shared.llm import FlexUnavailable
+
+    outcomes = iter([True, True, True, FlexUnavailable("standard not approved")])
+
+    def fake_ingest(article, components, run_stats):
+        outcome = next(outcomes)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return run_stats, outcome
+    monkeypatch.setattr(ingest_web, "fetch_article", lambda url: ({**_ARTICLE, "url": url}, False))
+    monkeypatch.setattr(ingest_web, "ingest_article", fake_ingest)
+    progress_file = tmp_path / "progress.json"
+    ingested: set[str] = set()
+    pending = [(f"http://x/article/{n}/", "cat") for n in range(6)]
+    with pytest.raises(FlexUnavailable):
+        ingest_web._ingest_pending(SimpleNamespace(site="catalyst", delay=0), pending, _context(), _stats(),
+                                   ingested, progress_file)
+    assert ingest_web.load_progress(progress_file) == {f"http://x/article/{n}/" for n in range(3)}
+
+    # Ctrl-C between articles: same guarantee
+    outcomes = iter([True, KeyboardInterrupt()])
+    progress_file = tmp_path / "progress2.json"
+    with pytest.raises(KeyboardInterrupt):
+        ingest_web._ingest_pending(SimpleNamespace(site="catalyst", delay=0), pending, _context(), _stats(),
+                                   set(), progress_file)
+    assert ingest_web.load_progress(progress_file) == {"http://x/article/0/"}
+
+
+# ── BUG-61: --new-only remembers what it found but didn't ingest ──
+
+def test_new_only_offers_a_failed_article_again_after_a_newer_one_succeeded(tmp_path):
+    import ingest_web as w
+    base, section = w.BASE_URL, w.CATALYST_CATEGORIES["technique"]["name"]
+
+    def url(i):
+        return f"{base}/article/{i}/A{i}/"
+
+    pages = {f"{w.CATALYST_INDEX_URL}?start=0":
+             "".join(f'<a href="/article/{i}/A{i}/">x</a>' for i in (2283, 2282, 2281, 2280, 2279)),
+             f"{w.CATALYST_INDEX_URL}?start=10": "",
+             url(2280): _catalyst_title("Pulls", section), url(2281): _catalyst_title("Jerks", section),
+             url(2282): _catalyst_title("Chat", "Interviews")}                      # 2283's page is missing: a 404
+    down = {url(2281)}
+    pending_file = tmp_path / "pending.json"
+
+    def get(u, **kw):
+        if u.endswith("/robots.txt"):
+            return _mk_resp(status=404)
+        if u in down:
+            return _mk_resp(status=503, raise_http=True)
+        return _mk_resp(text=pages[u]) if u in pages else _mk_resp(status=404, raise_http=True)
+
+    def collect(known):
+        w.configure_web_fetching(cache_dir=tmp_path / "cache", min_interval_s=0)
+        try:
+            with patch.object(w.SESSION, "get", side_effect=get), patch("time.sleep"):
+                return w.collect_new_catalyst_urls(known, {section}, pending_file=pending_file)
+        finally:
+            web_fetch._policy = web_fetch._WebPolicy()
+
+    known = {url(2279)}
+    assert collect(known) == [(url(2280), section)]                  # 2281 is down this run
+    assert w.load_progress(pending_file) == {url(2280), url(2281)}   # not the 404, not the uncrawled category
+
+    # 2280 failed to ingest and a newer article went in: both are offered again
+    down.clear()
+    known.add(url(2283))
+    assert collect(known) == [(url(2280), section), (url(2281), section)]
+    known |= {url(2280), url(2281)}
+    assert collect(known) == [] and w.load_progress(pending_file) == set()
+
+
+def test_new_only_keeps_a_pending_article_outside_this_runs_categories(tmp_path):
+    import ingest_web as w
+    article = f"{w.BASE_URL}/article/50/A/"
+    pending_file = tmp_path / "pending.json"
+    w.save_progress({article}, pending_file)
+    page = _catalyst_title("Cycle", w.CATALYST_CATEGORIES["program_design"]["name"])
+    w.configure_web_fetching(cache_dir=tmp_path / "cache", min_interval_s=0)
+    try:
+        with patch.object(w.SESSION, "get", side_effect=lambda u, **kw: _mk_resp(status=404)
+                          if u.endswith("/robots.txt") else _mk_resp(text=page if u == article else "")):
+            assert w.collect_new_catalyst_urls({f"{w.BASE_URL}/article/60/B/"}, {"Something Else"},
+                                               pending_file=pending_file) == []
+    finally:
+        web_fetch._policy = web_fetch._WebPolicy()
+    assert w.load_progress(pending_file) == {article}

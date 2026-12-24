@@ -1,0 +1,359 @@
+{% extends "base.html" %}
+{% block title %}Eval — Oly Agent{% endblock %}
+
+{% macro score(v) %}{{ '%.3f' | format(v) if v is not none else '—' }}{% endmacro %}
+{% macro pct(v) %}{{ '%.0f%%' | format(v) if v is not none else '—' }}{% endmacro %}
+{% macro usd(v) %}{{ '$%.4f' | format(v | float) if v is not none else '—' }}{% endmacro %}
+
+{% macro head(cols) %}
+<thead>
+  <tr class="text-left text-xs text-ink-muted border-b border-line">
+    {% for c in cols %}<th scope="col" class="pb-2 pr-4 font-medium {{ '' if loop.first else 'text-right' }}">{{ c }}</th>{% endfor %}
+  </tr>
+</thead>
+{% endmacro %}
+
+{% macro cell(first=false) %}<td class="py-2 pr-4 {{ 'text-ink-800' if first else 'text-right tabular-nums text-ink-700' }}">{{ caller() }}</td>{% endmacro %}
+
+{% macro run_line(run) %}
+<p class="text-xs text-ink-muted mb-3">
+  Run of {{ run.finished_at | fmt_date }}
+  {%- if run.git_sha %} at <code>{{ run.git_sha[:7] }}</code>{% endif %}
+  {%- if run.models %} · {{ run.models | join(', ') }}{% endif %}
+  {%- if run.cost_usd is not none %} · {{ usd(run.cost_usd) }}{% endif %}
+  {%- if run.notes %} · {{ run.notes }}{% endif %}
+</p>
+{% endmacro %}
+
+{% macro empty(command, what='No runs recorded yet') %}
+<p class="text-sm text-ink-muted">{{ what }}{% if command %} — run <code>{{ command }}</code>{% endif %}.</p>
+{% endmacro %}
+
+{% macro canvas(chart) %}
+{% if chart %}
+<h3 class="text-sm font-medium mt-5 mb-2">{{ chart.title }}</h3>
+<div class="relative" style="height: 180px;">
+  <canvas id="{{ chart.id }}" role="img" aria-label="{{ chart.title }}, {{ chart.labels[0] }} to {{ chart.labels[-1] }}."></canvas>
+</div>
+{% endif %}
+{% endmacro %}
+
+{% macro status(value) %}
+{%- if value == 'pass' %}<span class="text-green-700 font-medium">Pass</span>
+{%- elif value == 'fail' %}<span class="text-red-700 font-medium">Below</span>
+{%- else %}<span class="text-ink-muted">—</span>{% endif -%}
+{% endmacro %}
+
+{% set panel = 'bg-paper border border-line rounded-xl p-5 shadow-sm mb-6' %}
+
+{% block content %}
+<h1 class="text-2xl font-bold mb-1">Eval</h1>
+<p class="text-ink-muted text-sm mb-6">What the eval harnesses measured. Each one adds its run here when it finishes.</p>
+
+{% if not table_ready %}
+<div class="bg-amber-50 border border-amber-200 text-amber-800 rounded-xl p-4 text-sm mb-6">
+  Runs can't be recorded yet: the <code>eval_runs</code> table is missing. Run <code>make migrate</code>.
+</div>
+{% endif %}
+
+<section class="{{ panel }}" aria-labelledby="h-gate">
+  <h2 id="h-gate" class="font-semibold mb-1">Retrieval gate</h2>
+  {% if gate.run %}{{ run_line(gate.run) }}{% else %}{{ empty('python -m eval.run_eval') }}{% endif %}
+  {% if not gate.has_baseline %}
+  <p class="text-sm text-ink-muted mb-3">There is no <code>eval/baseline.json</code> to compare with.</p>
+  {% endif %}
+  {% if gate.other_golden %}
+  <p class="text-sm text-amber-800 mb-3">This run and the baseline used different golden sets, so part of the difference is the labels.</p>
+  {% endif %}
+  {% if gate.rows %}
+  <div class="overflow-x-auto">
+    <table class="w-full text-sm">
+      <thead>
+        <tr class="text-left text-xs text-ink-muted border-b border-line">
+          <th scope="col" class="pb-2 pr-4 font-medium">Family</th>
+          <th scope="col" class="pb-2 pr-4 font-medium text-right">Queries</th>
+          {% for m in gate.metrics %}
+          <th scope="col" class="pb-2 pr-4 font-medium text-right">{{ m }} baseline</th>
+          <th scope="col" class="pb-2 pr-4 font-medium text-right">{{ m }} now</th>
+          {% endfor %}
+          <th scope="col" class="pb-2 pr-4 font-medium text-right">Result</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-line-light">
+        {% for r in gate.rows %}
+        <tr class="{{ 'font-medium' if loop.first else '' }}">
+          {% call cell(true) %}{{ r.name | capitalize }}{% endcall %}
+          {% call cell() %}{{ r.n if r.n is not none else '—' }}{% endcall %}
+          {% for c in r.cells %}
+          {% call cell() %}{{ score(c.baseline) }}{% endcall %}
+          {% call cell() %}{{ score(c.current) }}{% if c.delta is not none %} <span class="text-xs text-ink-muted">{{ '%+.3f' | format(c.delta) }}</span>{% endif %}{% endcall %}
+          {% endfor %}
+          {% call cell() %}{{ status(r.status) }}{% endcall %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="text-xs text-ink-muted mt-3">Below means a metric fell more than {{ gate.tolerance }} under the baseline. Only the first row decides whether <code>run_eval</code> fails; the families show where a change comes from.</p>
+  {% endif %}
+  {{ canvas(gate.chart) }}
+  {% if variants %}
+  <h3 class="text-sm font-medium mt-5 mb-2">Other search settings tried</h3>
+  <div class="overflow-x-auto">
+    <table class="w-full text-sm">
+      {{ head(['Settings', 'Date'] + gate.metrics + ['Cost']) }}
+      <tbody class="divide-y divide-line-light">
+        {% for v in variants %}
+        <tr>
+          {% call cell(true) %}{{ v.what }}{% endcall %}
+          {% call cell() %}{{ v.run.finished_at | fmt_date }}{% endcall %}
+          {% for s in v.scores %}{% call cell() %}{{ score(s) }}{% endcall %}{% endfor %}
+          {% call cell() %}{{ usd(v.run.cost_usd) }}{% endcall %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+
+<section class="{{ panel }}" aria-labelledby="h-composed">
+  <h2 id="h-composed" class="font-semibold mb-1">Composed context against the raw ranking</h2>
+  {% if composed %}
+  {{ run_line(composed.run) }}
+  <div class="overflow-x-auto">
+    <table class="w-full text-sm">
+      {{ head(['Family', 'Sessions', 'nDCG raw', 'nDCG composed', 'nRecall raw', 'nRecall composed', 'Top source raw', 'Top source composed', 'Ungraded']) }}
+      <tbody class="divide-y divide-line-light">
+        {% for r in composed.rows %}
+        <tr>
+          {% call cell(true) %}{{ r.name | capitalize }}{% endcall %}
+          {% call cell() %}{{ r.sessions }}{% endcall %}
+          {% for m in ['ndcg_at_k', 'nrecall_at_k', 'max_source_share'] %}
+          {% call cell() %}{{ score(r.raw.get(m)) }}{% endcall %}
+          {% call cell() %}{{ score(r.composed.get(m)) }}{% endcall %}
+          {% endfor %}
+          {% call cell() %}{{ r.ungraded }}{% endcall %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{ canvas(composed.chart) }}
+  {% else %}{{ empty('python -m eval.run_eval --composed') }}{% endif %}
+</section>
+
+<section class="{{ panel }}" aria-labelledby="h-holdout">
+  <h2 id="h-holdout" class="font-semibold mb-1">Judge agreement on the hold-out</h2>
+  {% if holdout %}
+  {{ run_line(holdout.run) }}
+  <div class="overflow-x-auto">
+    <table class="w-full text-sm">
+      {{ head(['Grader', 'Pairs', 'Exact', 'Weighted κ', 'Relevant or not', 'Too high', 'Too low']) }}
+      <tbody class="divide-y divide-line-light">
+        {% for r in holdout.rows %}
+        <tr>
+          {% call cell(true) %}{{ r.name }}{% endcall %}
+          {% call cell() %}{{ r.n }}{% endcall %}
+          {% call cell() %}{{ score(r.exact) }}{% endcall %}
+          {% call cell() %}{{ score(r.kappa) }}{% endcall %}
+          {% call cell() %}{{ score(r.binary) }}{% endcall %}
+          {% call cell() %}{{ r.over }}{% endcall %}
+          {% call cell() %}{{ r.under }}{% endcall %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{ canvas(holdout.chart) }}
+  {% else %}{{ empty('python -m eval.judge_holdout check') }}{% endif %}
+</section>
+
+<section class="{{ panel }}" aria-labelledby="h-models">
+  <h2 id="h-models" class="font-semibold mb-3">Model baselines</h2>
+  {% if baselines %}
+  <div class="overflow-x-auto">
+    <table class="w-full text-sm">
+      {{ head(['Config', 'Date', 'Sessions', 'First try', 'Cost per session', 'Seconds per call', 'Total seconds']) }}
+      <tbody class="divide-y divide-line-light">
+        {% for r in baselines.rows %}
+        <tr>
+          {% call cell(true) %}{{ r.config }}{% endcall %}
+          {% call cell() %}{{ r.date | fmt_date }}{% endcall %}
+          {% call cell() %}{{ r.sessions }}{% endcall %}
+          {% call cell() %}{{ pct(r.first_try_pct) }}{% endcall %}
+          {% call cell() %}{{ usd(r.cost_per_session) }}{% endcall %}
+          {% call cell() %}{{ r.mean_call_s if r.mean_call_s is not none else '—' }}{% endcall %}
+          {% call cell() %}{{ r.wall_s if r.wall_s is not none else '—' }}{% endcall %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{ canvas(baselines.chart) }}
+  {% else %}{{ empty('python -m eval.model_baseline') }}{% endif %}
+</section>
+
+<section class="{{ panel }}" aria-labelledby="h-judge">
+  <h2 id="h-judge" class="font-semibold mb-3">Program judge</h2>
+  {% if judge %}
+  {% if judge.pairs %}
+  <div class="overflow-x-auto mb-5">
+    <table class="w-full text-sm">
+      {{ head(['Pair', 'Date', 'Preferred', 'Criteria won by the first', 'Tied', 'Won by the second', 'Same verdict in both orders']) }}
+      <tbody class="divide-y divide-line-light">
+        {% for p in judge.pairs %}
+        <tr>
+          {% call cell(true) %}#{{ p.a }} and #{{ p.b }}{% endcall %}
+          {% call cell() %}{{ p.date | fmt_date }}{% endcall %}
+          {% call cell() %}{{ {'a': '#%s' % p.a, 'b': '#%s' % p.b}.get(p.overall, 'Tie') }}{% endcall %}
+          {% call cell() %}{{ p.wins_a }}{% endcall %}
+          {% call cell() %}{{ p.ties }}{% endcall %}
+          {% call cell() %}{{ p.wins_b }}{% endcall %}
+          {% call cell() %}{{ pct(p.consistency * 100 if p.consistency is not none else none) }}{% endcall %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% if judge.citations %}
+  <div class="overflow-x-auto">
+    <table class="w-full text-sm">
+      {{ head(['Program', 'Date', 'Citations judged', 'Support the choice', 'Partly', 'Do not']) }}
+      <tbody class="divide-y divide-line-light">
+        {% for c in judge.citations %}
+        <tr>
+          {% call cell(true) %}#{{ c.program_id }}{% endcall %}
+          {% call cell() %}{{ c.date | fmt_date }}{% endcall %}
+          {% call cell() %}{{ c.judged }} of {{ c.pairs }}{% endcall %}
+          {% call cell() %}{{ c.supports }}{% endcall %}
+          {% call cell() %}{{ c.partial }}{% endcall %}
+          {% call cell() %}{{ c.none }}{% endcall %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {{ canvas(judge.chart) }}
+  {% else %}{{ empty('python -m eval.program_judge <program ids>') }}{% endif %}
+</section>
+
+<section class="{{ panel }}" aria-labelledby="h-dosing">
+  <h2 id="h-dosing" class="font-semibold mb-3">Dosing</h2>
+  {% if dosing %}
+  <div class="overflow-x-auto">
+    <table class="w-full text-sm">
+      {{ head(['Program', 'Sessions', 'First try', 'Flagged', 'Edits per session', 'On target as written', 'On target after dosing', 'Cost']) }}
+      <tbody class="divide-y divide-line-light">
+        {% for r in dosing.rows %}
+        <tr>
+          {% call cell(true) %}<a href="/admin/jobs/{{ r.program_id }}" class="link">#{{ r.program_id }}</a>{% endcall %}
+          {% call cell() %}{{ r.sessions }}{% endcall %}
+          {% call cell() %}{{ pct(r.first_try_pct) }}{% endcall %}
+          {% call cell() %}{{ r.flagged }}{% endcall %}
+          {% call cell() %}{{ r.dosing_edits_per_session if r.dosing_edits_per_session is not none else '—' }}{% endcall %}
+          {% call cell() %}{{ r.raw_within_tolerance }}{% endcall %}
+          {% call cell() %}{{ r.dosed_within_tolerance }}{% endcall %}
+          {% call cell() %}{{ usd(r.cost_usd) }}{% endcall %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{ canvas(dosing.chart) }}
+  {% else %}{{ empty('python -m eval.dosing_report <program ids>') }}{% endif %}
+</section>
+
+<section class="{{ panel }}" aria-labelledby="h-audit">
+  <h2 id="h-audit" class="font-semibold mb-3">Program audits</h2>
+  {% if audit %}
+  <div class="overflow-x-auto">
+    <table class="w-full text-sm">
+      {{ head(['Program', 'Created', 'Errors', 'Warnings', 'Findings by check']) }}
+      <tbody class="divide-y divide-line-light">
+        {% for r in audit.rows %}
+        <tr>
+          {% call cell(true) %}<a href="/admin/jobs/{{ r.id }}" class="link">#{{ r.id }}</a> {{ r.name }}{% endcall %}
+          {% call cell() %}{{ r.created_at | fmt_date }}{% endcall %}
+          {% call cell() %}<span class="{{ 'text-red-700 font-medium' if r.errors else '' }}">{{ r.errors }}</span>{% endcall %}
+          {% call cell() %}{{ r.warnings }}{% endcall %}
+          {% call cell() %}{% for name, n in r.checks %}{{ name | replace('_', ' ') }} {{ n }}{{ ', ' if not loop.last else '' }}{% else %}—{% endfor %}{% endcall %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{ canvas(audit.chart) }}
+  {% else %}{{ empty('', 'No program has a stored audit yet; generating one adds it') }}{% endif %}
+</section>
+
+<section class="{{ panel }}" aria-labelledby="h-labels">
+  <h2 id="h-labels" class="font-semibold mb-3">Coach preferences</h2>
+  {% if labels %}
+  <div class="overflow-x-auto">
+    <table class="w-full text-sm">
+      {{ head(['Program', 'Pairs graded', 'Won', 'Tied', 'Lost', 'Win rate']) }}
+      <tbody class="divide-y divide-line-light">
+        {% for r in labels %}
+        <tr>
+          {% call cell(true) %}#{{ r.id }} {{ r.name }}{% endcall %}
+          {% call cell() %}{{ r.pairs }}{% endcall %}
+          {% call cell() %}{{ r.wins }}{% endcall %}
+          {% call cell() %}{{ r.ties }}{% endcall %}
+          {% call cell() %}{{ r.losses }}{% endcall %}
+          {% call cell() %}{{ pct(r.win_pct) }}{% endcall %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="text-xs text-ink-muted mt-3">Win rate leaves ties out.</p>
+  {% elif not grades_without_programs %}
+  <p class="text-sm text-ink-muted">No pairs graded yet — a coach grades them on <a href="/labels" class="link">Grade programs</a>.</p>
+  {% endif %}
+  {% if grades_without_programs %}
+  <p class="text-xs text-ink-muted mt-3">Grades kept from deleted accounts, whose programs are gone: {{ grades_without_programs }}.</p>
+  {% endif %}
+</section>
+
+{% if charts %}
+<script src="{{ static_url('vendor/chart.umd.min.js') }}"></script>
+<script>
+(function () {
+  const charts = {{ charts | tojson }};
+  const colors = ['#1C2B3A', '#B45309', '#15803D', '#1D4ED8'];
+  const font = { family: "'DM Sans', sans-serif", size: 11 };
+  const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  for (const c of charts) {
+    new Chart(document.getElementById(c.id), {
+      type: 'line',
+      data: {
+        labels: c.labels,
+        datasets: c.series.map(s => ({
+          label: s.label, data: s.data, borderColor: colors[s.color], backgroundColor: colors[s.color],
+          borderWidth: s.dashed ? 1 : 2, borderDash: s.dashed ? [4, 4] : [], pointRadius: s.dashed ? 0 : 3,
+          pointHitRadius: 10, tension: 0, spanGaps: true,
+        })),
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        ...(still ? { animation: false } : {}),
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { display: c.series.length > 1, position: 'top', align: 'end', labels: { font, boxWidth: 10, boxHeight: 10, padding: 12 } },
+          tooltip: { callbacks: { label: ctx => ` ${ctx.dataset.label}: ${ctx.parsed.y}${c.unit}` } },
+        },
+        scales: {
+          y: { beginAtZero: c.zero, ...(c.y_max ? { max: c.y_max } : {}), ticks: { font, maxTicksLimit: 5, callback: v => `${v}${c.unit}` }, grid: { color: '#EAE5DD' }, border: { display: false } },
+          x: { ticks: { font, maxTicksLimit: 8, maxRotation: 0 }, grid: { display: false }, border: { display: false } },
+        },
+      },
+    });
+  }
+})();
+</script>
+{% endif %}
+{% endblock %}

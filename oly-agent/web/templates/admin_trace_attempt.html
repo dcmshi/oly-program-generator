@@ -1,0 +1,26 @@
+{# FEAT-36: one attempt's large columns, swapped into #attempt-detail-<id>. #}
+{% macro text_block(title, text) %}
+<details class="mt-1 text-xs">
+  <summary class="link cursor-pointer">{{ title }} ({{ "{:,}".format(text | length) }} characters)</summary>
+  <pre class="mt-1 p-3 bg-paper-100 border border-line rounded-lg overflow-x-auto whitespace-pre-wrap break-words">{{ text }}</pre>
+</details>
+{% endmacro %}
+<div class="text-xs">
+  {% if not attempt.retrieval_recorded %}
+  <p class="text-ink-sec">The chunks shown were not recorded.</p>
+  {% elif not attempt.chunks %}
+  <p class="text-ink-sec">No knowledge chunks were shown.</p>
+  {% else %}
+  <p class="font-medium">Chunks shown</p>
+  <ul class="mt-1 space-y-1 text-ink-sec">
+    {% for c in attempt.chunks %}
+    <li>[{{ c.label }}] {{ c.title or 'Unknown source' }} · chunk {{ c.id }}{% if c.chunk_type %} · {{ c.chunk_type | replace('_', ' ') }}{% endif %}
+      {%- if c.similarity is not none %} · similarity {{ "%.3f" | format(c.similarity | float) }}{% endif %}
+      {%- if c.population %} · for {{ c.population }} athletes{% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</div>
+{% if attempt.static %}{{ text_block('Prompt: cached prefix, the same for every session', attempt.static) }}{% endif %}
+{{ text_block('Prompt: this session' if attempt.static else 'Prompt', attempt.dynamic) }}
+{% if attempt.raw_response %}{{ text_block('Reply', attempt.raw_response) }}{% endif %}

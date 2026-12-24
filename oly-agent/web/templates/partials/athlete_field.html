@@ -1,0 +1,3 @@
+{# BUG-41: whose data this form edits; get_form_athlete_id refuses it once the session works on someone else.
+   Goes in every write form whose URL names no program, session or log. #}
+<input type="hidden" name="form_athlete_id" value="{{ request.session.get('acting_athlete_id') or request.session.get('athlete_id') }}">

@@ -21,20 +21,23 @@ ranking can move (docs/RETRIEVAL_EVAL.md).
 """
 
 import argparse
-import hashlib
 import json
 import logging
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+from cli_mode import print_mode
 from config import Settings
+from paths import LOGS_DIR
 from processors.rep_notation import normalize_fraction_notation
+
+from shared.hashing import content_hash
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-BACKUP = Path(__file__).parent / "logs" / "rep_notation_backup.jsonl"
+BACKUP = LOGS_DIR / "rep_notation_backup.jsonl"
 # a cheap prefilter: every layout the normaliser converts has a "W (P)" pair
 CANDIDATE_SQL = r"SELECT id, content, raw_content FROM knowledge_chunks WHERE raw_content ~ '\d \(\d+(\.\d+)?\)' ORDER BY id"
 
@@ -75,7 +78,7 @@ def run(apply: bool) -> int:
         loader.close()
         return 0
 
-    new_hashes = [hashlib.sha256(new_raw.encode()).hexdigest() for *_x, new_raw in changes]
+    new_hashes = [content_hash(new_raw) for *_x, new_raw in changes]
     cur.execute("SELECT content_hash, id FROM knowledge_chunks WHERE content_hash = ANY(%s)", (new_hashes,))
     clash = cur.fetchall()
     if clash:
@@ -103,7 +106,15 @@ def run(apply: bool) -> int:
     return len(changes)
 
 
-if __name__ == "__main__":
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Rewrite fraction notation in stored chunks (DOG-2r)")
     parser.add_argument("--apply", action="store_true", help="Write the rewrite (default: dry run)")
-    run(parser.parse_args().apply)
+    args = parser.parse_args(argv)
+    print_mode(args.apply, "knowledge_chunks text, hashes and embeddings", how="--apply to write")
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
+    run(args.apply)
+
+
+if __name__ == "__main__":
+    main()

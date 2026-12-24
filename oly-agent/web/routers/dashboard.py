@@ -1,6 +1,6 @@
 # web/routers/dashboard.py
 import logging
-from datetime import date
+from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse
@@ -8,7 +8,9 @@ from web.auth import get_current_athlete_id
 from web.deps import get_db
 from web.queries import dashboard as q
 from web.queries import log_session as lq
+from web.queries import max_history as mh
 from web.queries import program as pq
+from web.training_days import session_calendar
 
 from shared.timeutil import today_in_tz
 
@@ -16,9 +18,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _as_date(v) -> date:
+    return date.fromisoformat(v) if isinstance(v, str) else v
+
+
 def _current_week(start_date, duration_weeks: int, today: date | None = None) -> int:
-    if isinstance(start_date, str):
-        start_date = date.fromisoformat(start_date)
+    start_date = _as_date(start_date)
     today = today or date.today()  # caller passes the athlete's local today (W-L5)
     days_in = (today - start_date).days
     return max(1, min(duration_weeks, (days_in // 7) + 1))
@@ -36,11 +41,12 @@ async def dashboard(
     # the warnings window alike (BUG-22)
     today = today_in_tz(await q.get_athlete_timezone(conn, athlete_id))
     maxes = await pq.get_athlete_maxes(conn, athlete_id)
-    ratios = await q.get_lift_ratios(conn, athlete_id)
-    goal_progress = await q.get_goal_progress(conn, athlete_id, today)
+    ratios = await q.get_lift_ratios(conn, athlete_id, maxes)
+    goal_progress = await q.get_goal_progress(conn, athlete_id, today, maxes)
     ctx: dict = {"request": request, "program": None, "sessions": [],
                  "adherence": {}, "warnings": [], "current_week": 1,
                  "maxes": maxes, "ratios": ratios, "goal_progress": goal_progress,
+                 "sparklines": await mh.load_sparklines(conn, athlete_id),
                  "draft": None, "next_session": None}
 
     if program and program["status"] == "draft":
@@ -59,15 +65,22 @@ async def dashboard(
         sessions = await q.get_current_week_sessions(conn, program["id"], week)
         adherence = await q.get_adherence(conn, program["id"], week)
         warnings = await q.get_warnings(conn, athlete_id, today)
-        # UX-4: the next unlogged session, with its exercises, first — this
-        # week's, else the first of next week once this one is all logged
-        upcoming = next((x for x in sessions if not x["log_id"]), None)
-        if upcoming is None and week < program["duration_weeks"]:
-            upcoming = next((x for x in await q.get_current_week_sessions(conn, program["id"], week + 1)
-                             if not x["log_id"]), None)
-        next_session = await lq.get_session_with_exercises(conn, upcoming["id"]) if upcoming else None
+        # UX-4 / UX-18: the next session to train is the first unlogged one in
+        # program order, whatever the calendar says — an athlete a week behind
+        # otherwise never saw the sessions skipped
+        unlogged = await q.get_unlogged_sessions(conn, program["id"])
+        next_session = await lq.get_session_with_exercises(conn, unlogged[0]["id"]) if unlogged else None
+        ends = _as_date(program["start_date"]) + timedelta(weeks=program["duration_weeks"])
         ctx.update({
             "next_session": next_session,
+            # unlogged sessions of the weeks before the calendar's current one
+            "sessions_behind": sum(1 for s in unlogged if s["week_number"] < week),
+            # UX-19: everything logged, or the last week is past with some left
+            "block_finished": bool(adherence.get("prescribed")) and not unlogged,
+            "block_over": bool(unlogged) and today >= ends,
+            "unlogged_count": len(unlogged),
+            # UX-25: the date of a (week, day), when the athlete chose training weekdays
+            "session_day": session_calendar(program, await q.get_training_weekdays(conn, athlete_id)),
             "program": program,
             "current_week": week,
             "sessions": sessions,

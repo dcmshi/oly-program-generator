@@ -23,12 +23,11 @@ from shared.constants import RERANK_MAX_ATTEMPTS, RERANK_MAX_TOKENS, RERANK_SNIP
 from shared.excerpt import focused_excerpt
 from shared.llm import (
     create_message_with_retries,
-    estimate_cost,
     json_schema_kwargs,
     light_model_for,
     message_text,
+    response_cost,
     thinking_kwargs,
-    usage_tokens,
 )
 
 logger = logging.getLogger(__name__)
@@ -137,10 +136,7 @@ class ListwiseReranker:
                     self.client, spend_role="rerank", max_attempts=RERANK_MAX_ATTEMPTS, **self._request(query, head)
                 )
                 order = parse_ranking(message_text(resp), len(head))
-                tok = usage_tokens(getattr(resp, "usage", None))
-                cost = estimate_cost(tok["input"], tok["output"], self.model,
-                                     cache_read_tokens=tok["cache_read"],
-                                     cache_creation_tokens=tok["cache_creation"])
+                cost, _ = response_cost(resp, self.model)
                 with self._lock:
                     self._cache[key] = order
                     self.calls += 1

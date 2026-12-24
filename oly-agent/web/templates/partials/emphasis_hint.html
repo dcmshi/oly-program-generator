@@ -1,0 +1,20 @@
+{# FEAT-29: what the lift ratios suggest for the coach form's Lift emphasis.
+   The ranges are the dashboard's own. "Use this" only fills the field in; its
+   input event also ticks "Apply these constraints" (UX-37). #}
+<div class="bg-paper border border-line rounded-lg px-3 py-2 mb-3 text-xs text-ink-sec">
+  {% if not ratios %}
+  <p>No lift ratios yet: record your snatch, clean &amp; jerk and squat maxes to see what they suggest.</p>
+  {% elif suggestion %}
+  {% set r = suggestion.ratio %}
+  <p><span class="font-medium">{{ r.label }} is {{ r.value }}</span>, {{ 'below' if r.status == 'low' else 'above' }}
+    the typical {{ '%.2f' | format(r.target_low) }}–{{ '%.2f' | format(r.target_high) }}. {{ r.message }}.</p>
+  <p class="mt-1">Consider a lift emphasis of {{ suggestion.emphasis | option_label }}.
+    <button type="button" class="link font-medium" data-emphasis="{{ suggestion.emphasis }}"
+            onclick="const f = document.querySelector('[name=coach_lift_emphasis]'); f.value = this.dataset.emphasis; f.dispatchEvent(new Event('input', {bubbles: true})); this.nextElementSibling.textContent = 'Filled in below.';">Use this</button>
+    <span role="status"></span></p>
+  {% else %}
+  <p>Your lift ratios don't point to one lift:
+    {% for r in ratios %}{{ r.label }} {{ r.value }} (typical {{ '%.2f' | format(r.target_low) }}–{{ '%.2f' | format(r.target_high) }}){{ '; ' if not loop.last else '.' }}{% endfor %}</p>
+  {% endif %}
+  {% if ratios %}<p class="mt-1 text-ink-faint">{% if suggestion %}Sources: {{ suggestion.ratio.sources }}.{% else %}The sources for each range are on the dashboard.{% endif %}</p>{% endif %}
+</div>

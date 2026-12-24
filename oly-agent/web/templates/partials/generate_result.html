@@ -1,53 +1,89 @@
-{% if job.status == "running" %}
+{% set regen, progress, stats = job.get('regen'), job.get('progress'), job.get('stats') %}
+{% set program_id, reason, error = job.get('program_id'), job.get('reason'), job.get('error') %}
+{% if regen %}
+{# BUG-48: the athlete's in-flight job is one session's regenerate, not a program #}
+<div id="gen-status" data-announce
+     {% if job.status == "running" %}
+     hx-get="/generate/status/{{ job_id }}" hx-trigger="every 3s" hx-swap="outerHTML"
+     {% endif %}
+     class="bg-blue-50 border border-blue-200 rounded-xl p-4 text-sm text-blue-800">
+  {% if job.status == "running" %}Regenerating{% elif job.status == "done" %}✓ Regenerated{% else %}Could not regenerate{% endif %}
+  week {{ regen.week }} day {{ regen.day }} of
+  <a href="/program/{{ regen.program_id }}" class="underline">program #{{ regen.program_id }}</a>{% if job.get('no_worker') %}. The background worker isn't running, so this is waiting in the queue. It starts by itself once whoever runs the app starts the worker.{% elif job.status == "running" %}…{% elif job.status == "done" %}.{% else %}: {{ error or "it failed" }}. The session was not changed.{% endif %}
+</div>
+
+{% elif job.status == "running" %}
+{# UX-54: the sentence is announced, not the count, which changes on every poll #}
 <div id="gen-status"
      hx-get="/generate/status/{{ job_id }}"
      hx-trigger="every 3s"
      hx-swap="outerHTML"
-     class="flex items-center gap-3 bg-blue-50 border border-blue-200 rounded-xl p-4 text-sm text-blue-800">
-  <svg class="animate-spin h-4 w-4 text-blue-600" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+     class="flex flex-wrap items-center gap-x-3 gap-y-1 bg-blue-50 border border-blue-200 rounded-xl p-4 text-sm text-blue-800">
+  <svg class="animate-spin h-4 w-4 text-blue-600" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" aria-hidden="true">
     <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
     <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
   </svg>
-  {% if job.continued %}
+  <span data-announce>
+  {% if job.get('no_worker') %}
+  The background worker isn't running, so this is waiting in the queue. It starts by itself once whoever runs the app starts the worker.
+  {% elif job.get('continued') %}
   The time limit was reached with sessions still to generate — continuing
-  {% if job.program_id %}<a href="/program/{{ job.program_id }}" class="underline">program #{{ job.program_id }}</a>{% endif %}
-  where it stopped. Job {{ job_id }}.
+  {% if program_id %}<a href="/program/{{ program_id }}" class="underline">program #{{ program_id }}</a>{% endif %}
+  where it stopped.
   {% else %}
-  Generating… this takes a few minutes. Job {{ job_id }}.
+  Generating… this takes a few minutes.
   {% endif %}
-  {% if job.progress and job.progress.planned %}
-  <span class="ml-auto whitespace-nowrap font-medium">{{ job.progress.saved }} of {{ job.progress.planned }} sessions
-    · ${{ '%.2f' | format(job.progress.spent | float) }}</span>
+  </span>
+  {% if progress and progress.planned %}
+  <span class="ml-auto whitespace-nowrap font-medium">{{ progress.saved }} of {{ progress.planned }} sessions
+    · ${{ '%.2f' | format(progress.spent | float) }}</span>
   {% endif %}
+  <span class="w-full text-xs text-blue-800">You can leave this page. The run carries on, and the menu bar shows how far it is.</span>
 </div>
 
 {% elif job.status == "done" %}
 <div id="gen-status" class="bg-green-50 border border-green-200 rounded-xl p-4 text-sm">
-  <p class="font-semibold text-green-800 mb-1">✓ Program generated{% if job.duration_seconds %} in {{ job.duration_seconds }}s{% endif %}</p>
-  {% if job.program_id %}
-  <a href="/program/{{ job.program_id }}"
-     class="text-blue-600 hover:underline">View program #{{ job.program_id }} →</a>
+  <p data-announce class="font-semibold text-green-800 mb-1">✓ {{ 'Program generated' if program_id else 'Test run finished' }}{% if job.get('duration_seconds') %} in {{ job.duration_seconds }}s{% endif %}{% if stats and stats.cost %} · ${{ '%.2f' | format(stats.cost) }}{% endif %}</p>
+  {% if program_id %}
+  <a href="/program/{{ program_id }}" class="btn-primary mt-2">Review &amp; activate →</a>
   {% else %}
-  <p class="text-green-700">Dry run complete — no program saved.</p>
+  <p class="text-green-700">Test run complete — a plan can be made from your profile. Nothing was saved.</p>
   {% endif %}
 </div>
 
 {% elif job.status == "stopped" %}
 <div id="gen-status" class="bg-amber-50 border border-amber-200 rounded-xl p-4 text-sm">
-  <p class="font-semibold text-amber-800 mb-1">Stopped before the end: {{ job.reason }}</p>
-  <p class="text-amber-800">The sessions generated so far are saved as a draft. Open it to resume generation
+  <p data-announce class="font-semibold text-amber-800 mb-1">Stopped before the end: {{ reason }}</p>
+  <p class="text-amber-800">The sessions generated so far are saved as a draft{% if stats and stats.cost %} (${{ '%.2f' | format(stats.cost) }} spent){% endif %}. Open it to resume generation
     before activating it.</p>
-  <a href="/program/{{ job.program_id }}" class="text-blue-600 hover:underline">Open program #{{ job.program_id }} →</a>
+  <a href="/program/{{ program_id }}" class="link">Open program #{{ program_id }} →</a>
 </div>
 
 {% else %}
+{# UX-50: what happened, in a sentence, for the causes the job can name #}
+{% set cause = ((error or '') ~ ' ' ~ (reason or '')) | lower %}
 <div id="gen-status" class="bg-red-50 border border-red-200 rounded-xl p-4 text-sm">
   <p class="font-semibold text-red-800 mb-1">✗ Generation failed</p>
-  <pre class="text-xs text-red-700 whitespace-pre-wrap mt-2">{{ job.error }}</pre>
-  {% if job.program_id %}
-  <p class="text-red-800 mt-2">It left a partial draft{% if job.reason %} ({{ job.reason }}){% endif %}:
-    <a href="/program/{{ job.program_id }}" class="text-blue-600 hover:underline">open program #{{ job.program_id }}</a>
+  <p data-announce class="text-red-800">
+    {%- if 'job not found' in cause %}This run is no longer in the queue. It ended a while ago, or the server was restarted.
+    {%- elif 'credit' in cause or '402' in cause %}The AI provider account is out of credit. Add credit, then try again.
+    {%- elif 'api key' in cause or '401' in cause %}The AI provider refused this app's key. Whoever runs the app needs to renew it.
+    {%- elif 'flex' in cause %}The AI provider had no capacity at the low-cost rate. Try again later.
+    {%- elif 'cost limit' in cause %}The run reached its cost limit.
+    {%- elif 'time limit' in cause or 'timeout' in cause or 'timed out' in cause %}The run took longer than one run is allowed.
+    {%- elif 'redis' in cause %}The job queue can't be reached. Whoever runs the app needs to check that it is running.
+    {%- else %}The run stopped on an unexpected error. Try again; if it keeps failing, whoever runs the app can find the cause in the server log.
+    {%- endif %}</p>
+  {% if program_id %}
+  <p class="text-red-800 mt-2">It left a partial draft{% if reason %} ({{ reason }}){% endif %}:
+    <a href="/program/{{ program_id }}" class="link">open program #{{ program_id }}</a>
     to resume it.</p>
+  {% endif %}
+  {% if error %}
+  <details class="mt-2">
+    <summary class="cursor-pointer text-xs text-red-800">Details</summary>
+    <pre class="text-xs text-red-700 whitespace-pre-wrap mt-1">{{ error }}</pre>
+  </details>
   {% endif %}
 </div>
 {% endif %}

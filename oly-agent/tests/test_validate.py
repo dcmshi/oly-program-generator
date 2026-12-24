@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from models import WeekTarget
+from tests.factories import exercise
 from validate import validate_session
 
 # ── Fixtures ───────────────────────────────────────────────────
@@ -38,16 +39,7 @@ PRINCIPLES = []
 
 
 def _ex(name, sets, reps, pct, ref="snatch", order=1):
-    return {
-        "exercise_name": name,
-        "exercise_order": order,
-        "sets": sets,
-        "reps": reps,
-        "intensity_pct": pct,
-        "intensity_reference": ref,
-        "rest_seconds": 120,
-        "rpe_target": 7.5,
-    }
+    return exercise(name, sets, reps, pct, ref, exercise_order=order, rest_seconds=120, rpe_target=7.5)
 
 
 def run(label, passed, failed=None):
@@ -665,104 +657,6 @@ def test_weekly_budget_within_tolerance_no_warning():
     assert not any("budget" in w.lower() for w in result.warnings), result.warnings
 
 
-# ── Runner ────────────────────────────────────────────────────
-
-TESTS = [
-    ("Constraints: missing exercise_order → error (audit2-M1)", test_missing_exercise_order_is_error),
-    ("Constraints: null exercise_order → error (audit2-M1)", test_null_exercise_order_is_error),
-    ("Constraints: non-numeric pct → error, no crash (audit2-L3)", test_non_numeric_pct_returns_error_not_crash),
-    ("Volume: warmup reps excluded (audit2-L2)", test_warmup_reps_excluded_from_volume_accounting),
-    ("Volume: 61-65% working sets still count (audit3-M1)", test_light_working_sets_61_to_65_still_count),
-    ("Weekly budget: overshoot warns (AGT-L3)", test_weekly_budget_overshoot_warns),
-    ("Weekly budget: within tolerance silent", test_weekly_budget_within_tolerance_no_warning),
-    ("Constraints: null sets → error (AGT-M4)", test_null_sets_is_error),
-    ("Constraints: zero reps → error (AGT-M4)", test_zero_reps_is_error),
-    ("Constraints: >120% → error even for non-comp (AGT-M4)", test_non_comp_intensity_above_120_is_error),
-    ("Constraints: supramax ≤120% stays allowed", test_supramax_under_120_still_allowed),
-    ("Constraints: duplicate exercise_order → error (AGT-M4)", test_duplicate_exercise_order_is_error),
-    ("Prilepin: within range → no errors/warnings", test_prilepin_within_range),
-    ("Prilepin: above range_high → warning", test_prilepin_warning_above_range),
-    ("Prilepin: above hard cap → error", test_prilepin_error_above_hard_cap),
-    ("Prilepin: non-comp lift not counted", test_prilepin_non_comp_lift_not_counted),
-    ("Prilepin: session_comp_reps accumulated", test_prilepin_session_comp_reps_accumulated),
-    ("Intensity: above ceiling → error", test_intensity_above_ceiling_error),
-    ("Intensity: at ceiling → ok", test_intensity_at_ceiling_ok),
-    ("Intensity: below floor comp lift → warning", test_intensity_below_floor_comp_lift_warning),
-    ("Intensity: below floor non-comp → no warning", test_intensity_below_floor_non_comp_lift_no_warning),
-    ("Intensity: no pct → skipped", test_no_intensity_pct_skipped),
-    ("Intensity: supramaximal pull allowed above ceiling (A-L4)", test_supramaximal_pull_allowed_above_ceiling),
-    ("Intensity: absurd non-comp intensity errors (AGT-M4 supersedes A-L4)", test_non_comp_lift_absurd_intensity_errors),
-    ("Reps/set: >2 at ≥90% → error", test_reps_above_90_limit_error),
-    ("Reps/set: 2 at ≥90% → ok", test_reps_at_90_limit_ok),
-    ("Reps/set: >4 at ≥80% → warning", test_reps_above_80_limit_warning),
-    ("Reps/set: 4 at ≥80% → ok", test_reps_at_80_limit_ok),
-    ("Avoid list: blocks exercise → error", test_avoid_list_blocks_exercise),
-    ("Avoid list: case insensitive", test_avoid_list_case_insensitive),
-    ("Avoid list: empty → no errors", test_avoid_list_empty_no_errors),
-    ("Principle: max_exercises_per_session not enforced", test_principle_max_exercises_key_is_not_enforced),
-    ("Principle: comp not first → warning", test_principle_comp_lift_first_warning),
-    ("Principle: comp first → ok", test_principle_comp_lift_first_ok),
-    ("Principle: text recommendation → skipped", test_principle_text_recommendation_skipped),
-    ("Duration: over limit → warning", test_duration_warning_when_too_long),
-    ("Duration: within limit → ok", test_duration_no_warning_within_limit),
-    ("Integration: clean session → valid", test_valid_session_no_errors),
-    ("Integration: warmup sets → valid", test_valid_session_with_warmup_sets),
-    ("Empty session: no exercises → error", test_empty_session_is_invalid),
-    # Check 7: RPE vs intensity
-    ("RPE: too low at ≥90% → warning", test_rpe_too_low_above_90_warning),
-    ("RPE: ok at ≥90% → no warning", test_rpe_ok_at_90_pct),
-    ("RPE: too low at 80–90% → warning", test_rpe_too_low_80_to_90_warning),
-    ("RPE: None → skipped", test_rpe_none_skipped),
-    # Check 8: fault-correction coverage
-    ("Fault coverage: missing → warning", test_fault_coverage_warning_when_no_fault_exercise),
-    ("Fault coverage: prescribed → ok", test_fault_coverage_ok_when_fault_exercise_prescribed),
-    ("Fault coverage: no faults → skipped", test_fault_coverage_skipped_when_no_faults),
-    ("Fault coverage: names=None → skipped", test_fault_coverage_skipped_when_fault_names_none),
-    # Check 9: strength limiter coverage
-    ("Limiter: not addressed → warning", test_strength_limiter_not_addressed_warning),
-    ("Limiter: addressed → ok", test_strength_limiter_addressed_no_warning),
-    ("Limiter: pull_limited by deadlift → ok", test_pull_limiter_addressed_by_deadlift),
-    ("Limiter: multiple, each checked", test_multiple_limiters_each_checked),
-    ("Limiter: none declared → ok", test_no_strength_limiters_no_warning),
-    ("Limiter: unknown key → skipped gracefully", test_unknown_limiter_skipped_gracefully),
-    # T3: deload / dataclass / comp-lift-null-pct
-    ("Deload: 50% snatch → no Prilepin error (zone is None)", test_deload_week_sub55_no_prilepin_error),
-    ("WeekTarget dataclass: converted via asdict", test_week_target_dataclass_converted),
-    ("Comp lift + null pct: skipped in Prilepin (line 99)", test_comp_lift_null_pct_skipped_in_prilepin),
-]
-
-
-def main():
-    failures = []
-    results = []
-    for name, fn in TESTS:
-        try:
-            fn()
-            ok, msg = True, ""
-            results.append((name, ok, msg))
-            if not ok:
-                failures.append(name)
-        except Exception as e:
-            results.append((name, False, str(e)))
-            failures.append(name)
-
-    print(f"\n{'='*50}")
-    print("VALIDATE — Test Results")
-    print(f"{'='*50}")
-    for name, ok, msg in results:
-        status = "✓" if ok else "✗"
-        print(f"  {status} {name}" + (f"\n      {msg}" if not ok else ""))
-
-    total = len(TESTS)
-    passed = total - len(failures)
-    print(f"\n{passed}/{total} passed")
-    if failures:
-        print("\nFailed:")
-        for f in failures:
-            print(f"  - {f}")
-        sys.exit(1)
-
-
 # ── DOG-1: pulls / squats that borrow a comp-lift max are not comp lifts ──────
 
 def test_pull_referencing_clean_max_is_not_a_competition_lift():
@@ -779,6 +673,44 @@ def test_pull_referencing_clean_max_is_not_a_competition_lift():
     assert not is_competition_lift("Clean Pull", "clean_pull")       # own max — never was
     assert not is_competition_lift("Back Squat", "back_squat")
     assert is_competition_lift(None, "snatch")                       # no name → decided by the reference
+
+
+def test_a_jerk_off_the_jerk_max_is_a_competition_lift():
+    """BUG-31: `jerk` was missing from COMP_LIFT_REFS, so these rows escaped
+    the ceiling, per-set, Prilepin, volume and warm-up rules."""
+    from shared.exercise_mapping import is_competition_lift, is_warmup_set
+    for name in ("Jerk", "Split Jerk", "Power Jerk", "Push Jerk", "Pause Jerk (in dip)", "Jerk from Behind Neck"):
+        assert is_competition_lift(name, "jerk"), name
+    # supramaximal partials and presses keep their own loads
+    for name in ("Jerk Dip", "Jerk Recovery", "Push Press"):
+        assert not is_competition_lift(name, "jerk"), name
+        assert not is_competition_lift(name, "clean_and_jerk"), name
+    assert is_warmup_set("jerk", 55) and not is_warmup_set("jerk", 75)
+
+    result = validate_session([_ex("Split Jerk", 3, 3, 95, ref="jerk")], WEEK_TARGET, [], ATHLETE)
+    assert any("exceeds week ceiling" in e for e in result.errors), result.errors
+    assert any("max 2 reps" in e for e in result.errors), result.errors
+    assert result.session_comp_reps == {"90-100": 9}
+
+
+def test_jerk_warmups_after_working_cleans_are_in_order():
+    rows = [_ex("Clean", 3, 2, 75, ref="clean", order=1), _ex("Jerk", 2, 2, 55, ref="jerk", order=2),
+            _ex("Jerk", 3, 2, 75, ref="jerk", order=3)]
+    assert not any("warm-up set ordered" in w for w in validate_session(rows, WEEK_TARGET, [], ATHLETE).warnings)
+    rows[1]["exercise_order"], rows[2]["exercise_order"] = 3, 2
+    assert any("after the jerk family's" in w for w in validate_session(rows, WEEK_TARGET, [], ATHLETE).warnings)
+
+
+def test_non_lift_markers_match_words_not_substrings():
+    """BUG-70: "row" matched "Narrow", "squat" matched "Squat Clean"."""
+    from shared.exercise_mapping import is_competition_lift
+    for name, ref in (("Narrow Grip Snatch", "snatch"), ("Squat Snatch", "snatch"),
+                      ("Squat Clean", "clean"), ("Squat Jerk", "jerk")):
+        assert is_competition_lift(name, ref), name
+    for name, ref in (("Clean Grip Row", "clean"), ("Snatch Grip Rows", "snatch"), ("Snatch-Grip RDL", "snatch"),
+                      ("Snatch Pulls", "snatch"), ("Overhead Squat Snatch Grip", "snatch"),
+                      ("Pressing Snatch Balance", "snatch"), ("Squat Clean Pull", "clean")):
+        assert not is_competition_lift(name, ref), name
 
 
 def test_pull_at_90_pct_of_clean_takes_triples_and_sits_above_ceiling():
@@ -817,10 +749,6 @@ def test_comp_lift_first_principle_sees_through_a_borrowed_max():
     exercises = [_ex("Snatch Pull", 3, 3, 80, ref="snatch", order=1), _ex("Snatch", 3, 2, 75, order=2)]
     result = validate_session(exercises, WEEK_TARGET, [principle], ATHLETE)
     assert any("competition lifts first" in w for w in result.warnings), result.warnings
-
-
-if __name__ == "__main__":
-    main()
 
 
 def test_accessory_repeated_beyond_weekly_cap_is_a_warning_not_an_error():

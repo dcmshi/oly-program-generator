@@ -1,0 +1,43 @@
+# Optional commit hooks (UTIL-16). Every hook runs something already in the repo,
+# so nothing is downloaded from a hook repository and no version is pinned here:
+# the ruff version is the Makefile's. The same checks run in CI, and by hand with
+# `make lint check` or `python tasks.py lint check`.
+#
+# To use them: have `pre-commit` installed, then `pre-commit install`.
+repos:
+  - repo: local
+    hooks:
+      - id: ruff
+        name: ruff (the Makefile's pinned version)
+        entry: python tasks.py lint
+        language: system
+        types_or: [python, pyi]
+        pass_filenames: false
+
+      - id: sys-path
+        name: no repo-root sys.path insert
+        entry: python tools/check_repo.py sys-path
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      - id: llm-client
+        name: LLM clients are built only in shared/llm*.py
+        entry: python tools/check_repo.py llm-client
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      - id: makefile-test-lists
+        name: every test file is in a Makefile list
+        entry: python tools/check_repo.py makefile
+        language: system
+        files: ^(Makefile|oly-(agent|ingestion)/tests/(test_\w+|conftest)\.py)$
+        pass_filenames: false
+
+      - id: tailwind-css
+        name: tailwind.css matches the templates
+        entry: python tools/check_repo.py tailwind
+        language: system
+        files: ^oly-agent/web/(templates/.*\.html|tailwind/(input\.css|tailwind\.config\.js)|static/tailwind\.css|.*\.py)$
+        pass_filenames: false

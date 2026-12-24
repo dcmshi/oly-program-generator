@@ -148,8 +148,8 @@ def test_open_models_via_openrouter_get_thinking_and_pricing():
     assert thinking_kwargs("moonshotai/kimi-k3", "disabled") == {"thinking": {"type": "disabled"}}
     assert thinking_kwargs("z-ai/glm-5.3-flash") == {}                  # model default
     assert sampling_kwargs("z-ai/glm-5.3-flash", 0.3) == {"temperature": 0.3}
-    assert pricing_for("z-ai/glm-5.3-flash") == (0.09, 0.30)
-    assert pricing_for("deepseek/deepseek-v4.1-flash") == (0.15, 0.60)
+    assert pricing_for("z-ai/glm-5.3-flash") == (0.042, 0.184)
+    assert pricing_for("deepseek/deepseek-v4.1-flash") == (0.03, 0.30)
 
 
 def test_gpt_sol_caps_reasoning_drops_temperature_and_asks_for_flex():
@@ -373,6 +373,158 @@ def test_error_in_a_200_body_is_retried_and_flex_falls_back_to_standard():
             assert "upstream exploded" in str(e)
 
 
+class _FakeClock:
+    """time.monotonic / time.sleep for the deadline tests: a sleep moves the
+    clock and nothing waits."""
+
+    def __init__(self, start: float = 1000.0):
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def _rate_limited(retry_after: str | None = None):
+    import anthropic
+    import httpx
+    response = httpx.Response(429, headers={"retry-after": retry_after} if retry_after else None,
+                              request=httpx.Request("POST", "https://openrouter.ai/api/v1/messages"))
+    return anthropic.RateLimitError("rate limited", response=response, body=None)
+
+
+def test_a_429_storm_stops_at_the_deadline_and_each_resend_gets_the_time_left():
+    """BUG-29: the 429 path spends no attempt, so `max_attempts=1` did not bound
+    it (20 waits of >= 15 s), and every re-send reused the first timeout. Under
+    a deadline each send is timed to what is left and the wait that would reach
+    the deadline raises instead of sleeping."""
+    from unittest.mock import MagicMock, patch
+
+    from shared.constants import RATE_LIMIT_RETRY_S
+    from shared.llm import LLMDeadlineExceeded, LLMRunStop, create_message_with_retries
+
+    assert issubclass(LLMDeadlineExceeded, Exception) and not issubclass(LLMDeadlineExceeded, LLMRunStop)
+    clock = _FakeClock()
+    deadline = clock.now + 40
+    client = MagicMock()
+    client.messages.create.side_effect = lambda **_: (_ for _ in ()).throw(_rate_limited())
+    with patch("time.sleep", clock.sleep), patch("time.monotonic", clock.monotonic):
+        try:
+            create_message_with_retries(client, model="moonshotai/kimi-k3", max_tokens=10, messages=[],
+                                        max_attempts=1, timeout=40.0, deadline=deadline)
+            raise AssertionError("expected LLMDeadlineExceeded")
+        except LLMDeadlineExceeded as e:
+            assert isinstance(e.__cause__, type(_rate_limited()))
+    assert clock.now <= deadline and clock.sleeps == [RATE_LIMIT_RETRY_S] * 2
+    assert [c.kwargs["timeout"] for c in client.messages.create.call_args_list] == [40.0, 25.0, 10.0]
+    assert all("deadline" not in c.kwargs for c in client.messages.create.call_args_list)
+
+    # a Retry-After longer than the time left: no sleep at all, one request
+    clock = _FakeClock()
+    client = MagicMock()
+    client.messages.create.side_effect = lambda **_: (_ for _ in ()).throw(_rate_limited("120"))
+    with patch("time.sleep", clock.sleep), patch("time.monotonic", clock.monotonic):
+        try:
+            create_message_with_retries(client, model="moonshotai/kimi-k3", max_tokens=10, messages=[],
+                                        deadline=clock.now + 40)
+            raise AssertionError("expected LLMDeadlineExceeded")
+        except LLMDeadlineExceeded:
+            pass
+    assert clock.sleeps == [] and client.messages.create.call_count == 1
+    assert client.messages.create.call_args.kwargs["timeout"] == 40.0   # no timeout given: the client's 300 s, cut
+
+    # past the deadline nothing is sent
+    client = MagicMock()
+    with patch("time.sleep", clock.sleep), patch("time.monotonic", clock.monotonic):
+        try:
+            create_message_with_retries(client, model="moonshotai/kimi-k3", max_tokens=10, messages=[],
+                                        deadline=clock.now - 1)
+            raise AssertionError("expected LLMDeadlineExceeded")
+        except LLMDeadlineExceeded:
+            pass
+    client.messages.create.assert_not_called()
+
+
+def test_a_flex_outage_stops_at_the_deadline_without_deciding_the_fallback():
+    """BUG-29: the free flex retries (2 x 30 s) ignored the deadline. Near it
+    the call raises LLMDeadlineExceeded — not FlexUnavailable: the run's flex
+    decision is left alone and nothing goes out at standard processing."""
+    from unittest.mock import patch
+
+    import shared.llm as llm
+    from shared.constants import FLEX_UNAVAILABLE_RETRY_S
+    from shared.llm import LLMDeadlineExceeded, create_message_with_retries
+
+    _reset_flex_decision()
+    clock = _FakeClock()
+    deadline = clock.now + FLEX_UNAVAILABLE_RETRY_S + 15
+    client = _flex_client("fail")
+    client.messages.create.side_effect = [_FLEX_DOWN] * 10
+    with patch("time.sleep", clock.sleep), patch("time.monotonic", clock.monotonic), \
+         patch("shared.llm._stdin_is_interactive", return_value=False):
+        try:
+            create_message_with_retries(client, model="openai/gpt-6.1-sol", max_tokens=10, messages=[],
+                                        max_attempts=1, deadline=deadline)
+            raise AssertionError("expected LLMDeadlineExceeded")
+        except LLMDeadlineExceeded:
+            pass
+    assert clock.now <= deadline and clock.sleeps == [FLEX_UNAVAILABLE_RETRY_S]
+    calls = client.messages.create.call_args_list
+    assert [c.kwargs["extra_body"].get("service_tier") for c in calls] == ["flex", "flex"]
+    assert [c.kwargs["timeout"] for c in calls] == [FLEX_UNAVAILABLE_RETRY_S + 15, 15.0]
+    assert llm._flex_decision["choice"] is None
+    _reset_flex_decision()
+
+
+def test_a_far_deadline_leaves_the_request_alone_and_a_shorter_own_timeout_wins():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from shared.constants import LLM_REQUEST_TIMEOUT_S
+    from shared.llm import create_message_with_retries
+
+    ok = SimpleNamespace(type="message", content=[], stop_reason="end_turn")
+    clock = _FakeClock()
+    client = MagicMock()
+    client.messages.create.return_value = ok
+    with patch("time.sleep", clock.sleep), patch("time.monotonic", clock.monotonic):
+        far = clock.now + LLM_REQUEST_TIMEOUT_S + 60
+        assert create_message_with_retries(client, model="moonshotai/kimi-k3", max_tokens=10, messages=[],
+                                           deadline=far) is ok
+        assert "timeout" not in client.messages.create.call_args.kwargs
+        assert create_message_with_retries(client, model="moonshotai/kimi-k3", max_tokens=10, messages=[],
+                                           timeout=20.0, deadline=clock.now + 40) is ok
+        assert client.messages.create.call_args.kwargs["timeout"] == 20.0
+    assert clock.sleeps == []
+
+
+def test_without_a_deadline_the_retry_waits_are_what_they_were():
+    """No deadline (ingestion, evals): the full 429 budget and then the
+    attempt backoff, uncapped, no timeout added, the clock never read."""
+    from unittest.mock import MagicMock, patch
+
+    import anthropic
+
+    from shared.constants import RATE_LIMIT_MAX_WAITS, RATE_LIMIT_RETRY_S
+    from shared.llm import create_message_with_retries
+
+    client = MagicMock()
+    client.messages.create.side_effect = lambda **_: (_ for _ in ()).throw(_rate_limited())
+    with patch("time.sleep") as slept, patch("time.monotonic", side_effect=AssertionError("clock read")):
+        try:
+            create_message_with_retries(client, model="moonshotai/kimi-k3", max_tokens=10, messages=[])
+            raise AssertionError("expected RateLimitError")
+        except anthropic.RateLimitError:
+            pass
+    assert [c.args[0] for c in slept.call_args_list] == [RATE_LIMIT_RETRY_S] * RATE_LIMIT_MAX_WAITS + [2.0, 4.0]
+    assert client.messages.create.call_count == RATE_LIMIT_MAX_WAITS + 3
+    assert all("timeout" not in c.kwargs for c in client.messages.create.call_args_list)
+
+
 def test_openai_models_get_the_all_required_schema_dialect_and_nulls_stripped():
     """OpenAI's strict structured outputs 400 on an optional property; the retry
     wrapper sends every key required (optional ones nullable) and strips the
@@ -437,6 +589,10 @@ def test_thinking_kwargs_per_model_family():
         "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}          # reasoning mandatory
     assert thinking_kwargs("mistralai/mistral-medium-3.1", "disabled") == {}           # no reasoning param
     assert thinking_kwargs("mistralai/ministral-8b-2512", "adaptive", "high") == {}
+    for mistral in ("mistralai/mistral-5-flash", "mistralai/mistral-large-4-0"):       # these list `reasoning` (MODEL-12)
+        assert thinking_kwargs(mistral, "adaptive", "low") == {
+            "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}
+    assert thinking_kwargs("mistralai/mistral-large-2512", "adaptive", "low") == {}
     assert thinking_kwargs("claude-sonnet-5-5", "adaptive", "medium") == {
         "thinking": {"type": "adaptive"}, "output_config": {"effort": "medium"}}
     for bad in (("claude-sonnet-5", "budget", ""), ("claude-sonnet-5", "", "ultra"),
@@ -477,7 +633,7 @@ def test_current_claude_and_openrouter_ids_have_prices_and_family_rules():
         ("claude-opus-5", (5.0, 25.0)),
         ("claude-fable-5-2", (8.0, 40.0)), ("claude-fable-5-1", (10.0, 50.0)),
         ("openai/gpt-6.2-sol", (2.00, 10.00)), ("openai/gpt-6.1-terra", (0.50, 2.50)),
-        ("moonshotai/kimi-k3", (0.19, 15.90)), ("moonshotai/kimi-k3.1-pro", (0.25, 8.10)),
+        ("moonshotai/kimi-k3", (0.3064, 10.656)), ("moonshotai/kimi-k3.1-pro", (0.30, 8.00)),
     ):
         assert pricing_for(model) == price, model
     # Sol 6.2's entry is its standard rate (no flex endpoint): a standard-tier call
@@ -719,9 +875,10 @@ def test_extract_window_sends_the_schema_and_accepts_the_wrapper():
     assert len(PrincipleExtractor._parse_response(bare, "Book")) == 1
 
 
-def test_extract_batch_windows_per_key_and_tolerates_a_failed_window():
+def test_extract_batch_windows_per_key_and_reports_a_failed_window():
     """One request per window across all sections; results are grouped back by
-    key and de-duplicated by principle_name; a failed window contributes nothing."""
+    key and de-duplicated by principle_name. A failed window makes its text a
+    failure the caller can see (BUG-54) — it used to read as "no principles"."""
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -747,16 +904,257 @@ def test_extract_batch_windows_per_key_and_tolerates_a_failed_window():
             "s1-w0": _msg([principle]),
             "s1-w1": _msg([principle, {**principle, "principle_name": "Other"}]),
             "s2-w0": BatchRequestFailed("s2-w0", "errored"),
+            "s3-w0": _msg([principle]),
+            # s3-w1 never came back; s4's reply is not JSON
+            "s4-w0": SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(type="text", text="not json")]),
+            "s5-w0": _msg([]),
         }
 
+    items = [("s1", long_text, "Book"), ("s2", "short", "Book"), ("s3", long_text, "Book"),
+             ("s4", "short", "Book"), ("s5", "short", "Book")]
+    failures: dict[str, str] = {}
     with patch("processors.principle_extractor.run_message_batch", side_effect=fake_batch):
-        out = ex.extract_batch([("s1", long_text, "Book"), ("s2", "short", "Book")])
+        out = ex.extract_batch(items, failures)
+        # a caller that passes no failures dict must not read [] as "no rules"
+        import pytest
+        from processors.principle_extractor import PrincipleExtractionError
+        with pytest.raises(PrincipleExtractionError, match="s2-w0"):
+            ex.extract_batch(items)
+
+    assert set(failures) == {"s2", "s3", "s4"}
+    assert "s2-w0" in failures["s2"] and "no result" in failures["s3"]
+    assert out["s3"] == [] and out["s4"] == []
+    assert out["s5"] == [] and "s5" not in failures          # an empty reply is a result, not a failure
+    captured = {k: v for k, v in captured.items() if k.startswith(("s1", "s2"))}
 
     assert set(captured) == {"s1-w0", "s1-w1", "s2-w0"}
     assert captured["s1-w0"]["model"] == "claude-sonnet-5"
     assert captured["s1-w0"]["thinking"] == {"type": "disabled"}
     assert [p.principle_name for p in out["s1"]] == ["Deload every 4th week", "Other"]
     assert out["s2"] == []
+
+
+def test_account_error_in_a_200_body_stops_the_run_whatever_the_code_type():
+    """BUG-35: the code can be the string "402"; a non-numeric code is an ordinary retryable error."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import pytest
+
+    from shared.llm import LLMAccountError, LLMErrorResponse, create_message_with_retries
+
+    for code, expected, calls in (("402", LLMAccountError, 1), (401, LLMAccountError, 1),
+                                  ("server_error", LLMErrorResponse, 2), (None, LLMErrorResponse, 2)):
+        client = MagicMock(spec=["messages"])
+        client.messages.create.return_value = SimpleNamespace(type="error", content=None,
+                                                              error={"code": code, "message": "no"})
+        with pytest.raises(expected):
+            create_message_with_retries(client, model="m", max_tokens=1, messages=[], max_attempts=2, base_delay=0)
+        assert client.messages.create.call_count == calls, code
+
+
+def test_effort_is_kept_for_an_open_model_at_its_default_thinking():
+    """BUG-37: mode "" dropped a configured effort on every non-Claude model."""
+    from shared.llm import thinking_kwargs
+
+    for model in ("moonshotai/kimi-k3", "z-ai/glm-5.3-flash", "openai/gpt-6.1-sol"):
+        assert thinking_kwargs(model, "", "high") == {"output_config": {"effort": "high"}}
+        assert thinking_kwargs(model) == {}
+
+
+def test_all_required_schema_handles_properties_named_like_keywords():
+    """BUG-67: a property called `properties` / `required` was read as a schema keyword."""
+    from shared.llm import all_required_schema
+
+    schema = {"type": "object", "additionalProperties": False, "required": ["required"], "properties": {
+        "properties": {"type": "object", "additionalProperties": False, "properties": {"kg": {"type": "number"}}},
+        "required": {"type": "boolean"}}}
+    out = all_required_schema(schema)
+    assert out["required"] == ["properties", "required"]
+    assert set(out["properties"]) == {"properties", "required"}
+    assert out["properties"]["required"] == {"type": "boolean"}
+    nested = out["properties"]["properties"]["anyOf"][0]
+    assert nested["required"] == ["kg"] and nested["properties"]["kg"]["anyOf"][0] == {"type": "number"}
+
+
+def test_enum_casing_in_a_structured_reply_is_restored():
+    """MODEL-17: enum casing isn't guaranteed; the parsers compare exactly."""
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from shared.llm import create_message_with_retries, json_schema_kwargs, restore_enum_case
+
+    phase = {"type": "string", "enum": ["accumulation", "general_prep"]}
+    row = {"type": "object", "additionalProperties": False, "required": ["phase"], "properties": {
+        "phase": phase, "name": {"type": "string"}, "alt": {"anyOf": [phase, {"type": "null"}]}}}
+    schema = {"type": "object", "additionalProperties": False, "required": ["rows"],
+              "properties": {"rows": {"type": "array", "items": row}}}
+
+    def send(text, model):
+        client = MagicMock(spec=["messages"])
+        client.messages.create.return_value = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text=text)], stop_reason="end_turn")
+        return create_message_with_retries(client, model=model, max_tokens=1, messages=[],
+                                           **json_schema_kwargs(schema)).content[0].text
+
+    reply = json.dumps({"rows": [{"phase": "Accumulation", "name": "Accumulation", "alt": "GENERAL_PREP"}]})
+    for model in ("claude-sonnet-5", "openai/gpt-6.1-sol"):
+        assert json.loads(send(reply, model)) == {
+            "rows": [{"phase": "accumulation", "name": "Accumulation", "alt": "general_prep"}]}
+    conforming = '{"rows":[{"phase":"accumulation"}]}'
+    assert send(conforming, "claude-sonnet-5") == conforming          # untouched, spacing included
+    assert send('{"rows": [', "claude-sonnet-5") == '{"rows": ['      # truncated: left for the parser
+    assert restore_enum_case("peaking", phase) == "peaking"           # not in the enum: left for the parser
+
+
+def test_batch_replies_get_the_enum_spelling_too():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from shared.llm import json_schema_kwargs, run_message_batch
+
+    schema = {"type": "object", "additionalProperties": False, "required": ["t"],
+              "properties": {"t": {"type": "string", "enum": ["prose"]}}}
+    message = SimpleNamespace(content=[SimpleNamespace(type="text", text='{"t": "Prose"}')], stop_reason="end_turn")
+    client = MagicMock()
+    client.messages.batches.create.return_value = SimpleNamespace(id="b", processing_status="ended")
+    client.messages.batches.results.return_value = [
+        SimpleNamespace(custom_id="a", result=SimpleNamespace(type="succeeded", message=message))]
+    out = run_message_batch(client, {"a": {"model": "claude-sonnet-5", "max_tokens": 5, **json_schema_kwargs(schema)}})
+    assert out["a"].content[0].text == '{"t": "prose"}'
+
+
+def test_cache_reads_are_priced_per_model():
+    """MODEL-7."""
+    import pytest
+
+    from shared.llm import estimate_cost
+
+    for model, usd in (("claude-sonnet-5", 0.20), ("claude-sonnet-5-5", 0.10), ("anthropic/claude-opus-5.5", 0.20),
+                       ("claude-opus-5", 0.50), ("claude-fable-5", 1.00), ("claude-fable-5-1", 0.25),
+                       ("claude-fable-5-2", 0.20), ("openai/gpt-6.1-sol", 0.05), ("openai/gpt-6.2-sol", 0.10),
+                       ("deepseek/deepseek-v4.1-flash", 0.0285), (None, 0.30)):
+        assert estimate_cost(0, 0, model, cache_read_tokens=1_000_000) == pytest.approx(usd), model
+
+
+def test_opus_and_sonnet_5_6_follow_the_5_5_rules():
+    """Both fell back to the plain 5 row: Opus 5.6 at Opus 5's price, and both
+    were sent `thinking: disabled`, which they reject."""
+    import pytest
+
+    from shared.llm import estimate_cost, pricing_for, sampling_kwargs, thinking_kwargs
+
+    for model, price in (("claude-opus-5-6", (4.0, 20.0)), ("anthropic/claude-opus-5.6", (4.0, 20.0)),
+                         ("claude-sonnet-5-6", (2.0, 10.0)), ("anthropic/claude-sonnet-5.6", (2.0, 10.0))):
+        assert pricing_for(model) == price, model
+        assert estimate_cost(0, 0, model, cache_read_tokens=1_000_000) == pytest.approx(price[0] * 0.05)
+        assert thinking_kwargs(model, "disabled") == {
+            "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}
+        assert sampling_kwargs(model, 0.3) == {}
+
+
+def test_long_prompt_and_one_hour_cache_rates():
+    """MODEL-7: a tier applies to one request's whole prompt, cached part included,
+    never to a total over many calls."""
+    import pytest
+
+    from shared.llm import estimate_cost, pricing_for
+
+    haiku = "claude-haiku-5-5"
+    assert pricing_for(haiku, 99_999) == (0.10, 0.50) and pricing_for(haiku, 100_000) == (0.50, 2.50)
+    assert pricing_for("claude-sonnet-5", 900_000) == (2.0, 10.0)
+    assert estimate_cost(200_000, 0, haiku) == pytest.approx(0.02)                       # a total
+    assert estimate_cost(200_000, 0, haiku, one_call=True) == pytest.approx(0.10)
+    assert estimate_cost(10_000, 0, haiku, cache_read_tokens=90_000, one_call=True) == pytest.approx(0.005 + 0.0045)
+    assert estimate_cost(0, 0, "claude-sonnet-5", cache_creation_tokens=1_000_000,
+                         cache_creation_1h_tokens=400_000) == pytest.approx(0.6 * 2.5 + 0.4 * 4.0)
+
+
+def test_every_caps_row_is_reached_by_its_own_prefix_and_views_match():
+    """REFAC-11: one table; the public price dicts are views of it."""
+    from shared.llm import CACHE_READ_MULTIPLIER_BY_MODEL, MODEL_CAPS, MODEL_PRICING_PER_MTOK, caps_for
+
+    for key, caps in MODEL_CAPS.items():
+        assert caps_for(key) is caps, key
+        assert MODEL_PRICING_PER_MTOK.get(key) == caps.price
+    assert set(CACHE_READ_MULTIPLIER_BY_MODEL) <= set(MODEL_PRICING_PER_MTOK)
+    assert caps_for("openai/gpt-7-new").flex and not caps_for("openai/gpt-7-new").sampling      # family rows
+    assert caps_for("~openai/gpt-sol-latest") == caps_for("openai/gpt-sol-latest")
+    assert caps_for("newvendor/model").reasoning == "send" and caps_for("claude-new").reasoning == "unsupported"
+
+
+def test_schema_from_model_keeps_fields_named_like_dropped_keywords():
+    """BUG-78: a property called `title` or `default` was dropped with the keywords."""
+    from pydantic import BaseModel, ConfigDict
+
+    from shared.llm import schema_from_model
+
+    class Inner(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        default: int
+
+    class Outer(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        title: str
+        properties: list[Inner]
+        note: str = "x"
+
+    assert schema_from_model(Outer) == {
+        "type": "object", "additionalProperties": False, "required": ["title", "properties"],
+        "properties": {
+            "title": {"type": "string"}, "note": {"type": "string"},
+            "properties": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False, "required": ["default"],
+                "properties": {"default": {"type": "integer"}}}}}}
+
+
+# ── shared/retry.py (UTIL-14) ────────────────────────────────────────────────
+
+def test_parse_retry_after_reads_seconds_and_dates():
+    from datetime import UTC, datetime, timedelta
+    from email.utils import format_datetime
+    from unittest.mock import MagicMock
+
+    import httpx
+
+    from shared.retry import parse_retry_after
+
+    assert parse_retry_after(httpx.Headers({"Retry-After": "12"})) == 12.0
+    assert parse_retry_after({"Retry-After": "1.5"}) == parse_retry_after({"retry-after": "1.5"}) == 1.5
+    later = format_datetime(datetime.now(UTC) + timedelta(seconds=90), usegmt=True)
+    assert 80 < parse_retry_after({"Retry-After": later}) <= 90
+    past = format_datetime(datetime.now(UTC) - timedelta(hours=1), usegmt=True)
+    for headers in (None, {}, MagicMock(), {"Retry-After": "soon"}, {"Retry-After": "0"}, {"Retry-After": "-3"},
+                    {"Retry-After": "nan"}, {"Retry-After": "inf"}, {"Retry-After": past}):
+        assert parse_retry_after(headers) is None, headers
+
+
+def test_backoff_delay_doubles_and_never_undercuts_the_server():
+    from shared.retry import backoff_delay
+
+    assert [backoff_delay(n) for n in (1, 2, 3)] == [2.0, 4.0, 8.0]
+    assert [backoff_delay(n, base=1.0) for n in (1, 2)] == [1.0, 2.0]
+    assert backoff_delay(6, cap=30.0) == 30.0
+    assert backoff_delay(1, 45.0, cap=30.0) == 45.0 and backoff_delay(3, 1.0) == 8.0
+
+
+def test_a_rate_limit_waits_for_the_servers_retry_after():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    import anthropic
+    import httpx
+
+    from shared.llm import create_message_with_retries
+
+    reply = httpx.Response(429, headers={"Retry-After": "40"}, request=httpx.Request("POST", "https://x"))
+    ok = SimpleNamespace(content=[], stop_reason="end_turn")
+    client = MagicMock(spec=["messages"])
+    client.messages.create.side_effect = [anthropic.RateLimitError("slow", response=reply, body=None), ok]
+    with patch("time.sleep") as sleep:
+        assert create_message_with_retries(client, model="m", max_tokens=1, messages=[], max_attempts=1) is ok
+    sleep.assert_called_once_with(40.0)
 
 
 def test_is_refusal_needs_a_decline_about_copying():

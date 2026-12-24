@@ -1,0 +1,26 @@
+{# Entries that belong to no prescribed row, and the form that adds one. A log
+   whose program was deleted has no session, so it posts to the log itself. #}
+<section id="extra-exercises" tabindex="-1"{% if focus == 'extra-exercises' %} autofocus{% endif %} aria-label="Extra exercises"
+         class="scroll-mb-40 bg-paper border border-line rounded-xl p-4 shadow-sm">
+  {% if view.extras %}
+  <h3 class="font-semibold mb-2">{{ 'Extra exercises' if view.rows else 'Logged exercises' }}</h3>
+  <div class="space-y-2 mb-2">
+    {% for tle in view.extras %}{% include "partials/exercise_log_entry.html" %}{% endfor %}
+  </div>
+  {% endif %}
+  <details{% if not view.rows and not view.extras %} open{% endif %}>
+    <summary class="cursor-pointer py-1 text-sm font-medium text-ink-700">+ Add an exercise that isn't prescribed</summary>
+    <form {% if session_id %}hx-post="/log/session/{{ session_id }}/exercise" hx-target="#extra-exercises"{% else %}hx-post="/log/{{ log_id }}/exercise" hx-target="#exercise-log-area"{% endif %}
+          hx-swap="outerHTML"
+          class="grid grid-cols-2 sm:grid-cols-3 gap-3 mt-2">
+      <div class="col-span-2 sm:col-span-3">
+        <label for="extra-name" class="field-label">Exercise name</label>
+        <input type="text" name="exercise_name" id="extra-name" required maxlength="200" class="field w-full">
+      </div>
+      {% with f = view.blank, pid = 'extra' %}{% include "partials/log_fields.html" %}{% endwith %}
+      <div class="col-span-2 sm:col-span-3">
+        <button type="submit" class="btn-primary btn-sm">Save exercise</button>
+      </div>
+    </form>
+  </details>
+</section>

@@ -97,7 +97,6 @@ class ProgramPlan:
     session_templates: list[SessionTemplate]
 
     active_principles: list[dict]       # programming_principles rows
-    supporting_chunks: list[dict]       # knowledge_chunks that informed the plan
 
     # Cold-start constraints (populated by plan.py when no prior history)
     intensity_ceiling_override: float | None = None
@@ -107,13 +106,11 @@ class ProgramPlan:
 @dataclass
 class RetrievalContext:
     """All knowledge gathered before generation. Output of RETRIEVE step."""
-    fault_exercises: dict[str, list[dict]]      # movement family ("snatch"/"clean") -> matching exercises from DB
+    fault_exercises: dict[str, list[dict]]      # movement family (FAULT_EXERCISE_FAMILIES) -> matching exercises from DB
     template_references: list[dict]             # the athlete's similar completed programs, template-shaped (FIX-5)
-    programming_rationale: list[dict]           # knowledge_chunks (periodization/rationale)
     fault_correction_chunks: list[dict]         # knowledge_chunks (fault_correction)
     available_substitutions: dict[str, list]    # exercise_name -> substitute exercises
     active_principles: list[dict]               # programming_principles constraints
-    prilepin_targets: dict[str, dict]           # zone_key -> Prilepin data
     available_exercises: list[dict]             # exercises rows the LLM can select from
     available_complexes: list[dict] = field(default_factory=list)  # exercise_complexes rows offered (PLAN-3a)
     population_chunks: list[dict] = field(default_factory=list)    # female / youth / masters chunks (RAGX-8)
@@ -126,16 +123,16 @@ class GenerationResult:
     raw_response: str
     input_tokens: int
     output_tokens: int
-    status: str                         # success / parse_error / validation_error / failed
+    status: str                         # success / flagged (kept with errors) / parse_error / validation_error / failed
     error_message: str | None
     attempt_number: int
     # Prompt-cache tokens across all attempts (billed at 0.1x / 1.25x the input
     # rate); `input_tokens` alone excludes the cached prefix.
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
-    # What OpenRouter billed across all attempts, or None when any attempt
-    # carried no bill (first-party API) — then estimate_cost prices the tokens.
-    billed_cost_usd: float | None = None
+    # USD across all attempts, each priced as its generation_log row is (the
+    # bill when there is one, else tokens at the tier that served it — BUG-75).
+    cost_usd: float = 0.0
 
 
 @dataclass
@@ -160,7 +157,7 @@ class ProgramOutcome:
     sessions_completed: int
     adherence_pct: float
 
-    avg_rpe_deviation: float            # positive = harder than intended
+    avg_rpe_deviation: float | None     # positive = harder than intended; None = no RPE logged
     avg_make_rate: float | None         # across competition lifts (0.0-1.0); None = none logged
     make_rate_by_lift: dict[str, float] = field(default_factory=dict)  # per intensity_reference
     phase_verdict: dict = field(default_factory=dict)  # phase progression explanation

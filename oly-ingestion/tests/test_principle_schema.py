@@ -144,3 +144,52 @@ def test_windows_never_emit_a_tail_the_previous_window_contains():
         if len(windows) > 1:                                          # the last one isn't inside the one before
             assert (len(windows) - 2) * step + _PRINCIPLE_WINDOW < n
     assert [len(w) for w in PrincipleExtractor._windows("a" * 15_001)] == [8_000, 7_501]
+
+
+def test_a_failed_window_raises_instead_of_reading_as_no_principles():
+    """BUG-54: `_extract_window` caught every Exception — retries exhausted, a
+    timeout, unparseable JSON — and returned [], so the section counted as done
+    and the checkpoint moved past it. It raises; `extract` lets it through."""
+    import pytest
+    extractor = PrincipleExtractor(MagicMock(llm_model="moonshotai/kimi-k3", llm_max_tokens=100))
+    extractor._client = MagicMock()
+    with patch("processors.principle_extractor.create_message_growing", side_effect=TimeoutError("read timed out")):
+        with pytest.raises(TimeoutError):
+            extractor._extract_window("text", "Book")
+        with pytest.raises(TimeoutError):
+            extractor.extract("text", "Book", 1)
+    bad = MagicMock()
+    bad.content = [MagicMock(text="not json at all")]
+    with patch("processors.principle_extractor.create_message_growing", return_value=bad), \
+            pytest.raises(ValueError):
+        extractor._extract_window("text", "Book")
+
+
+def test_enum_values_are_read_in_any_case():
+    """MODEL-17: structured outputs don't guarantee enum casing. "Peaking" fell
+    back to periodization, and a condition the matcher compares exactly
+    ("Accumulation") never matched."""
+    cond = {"phase": ["Accumulation", "REALIZATION"], "athlete_level": ["Advanced"], "movement_family": "Snatch",
+            "week_of_block": {"op": "GTE", "values": [3]}}
+    assert sanitize_condition(cond) == {"phase": ["accumulation", "realization"], "athlete_level": ["advanced"],
+                                        "movement_family": "snatch", "week_of_block": {"gte": 3}}
+    assert sanitize_condition({"phase": "Taper"}) == {"phase": "Taper"}          # not a member: left as it came
+
+    item = {"principle_name": "Taper", "category": "Peaking", "rule_type": "Hard_Constraint", "condition": {},
+            "recommendation": {}, "rationale": "r", "priority": 8}
+    message = MagicMock()
+    message.content = [MagicMock(text=json.dumps({"principles": [item, {**item, "category": "bogus"}]}))]
+    first, second = PrincipleExtractor._parse_response(message, "Book")
+    assert (first.category, first.rule_type) == ("peaking", "hard_constraint")
+    assert second.category == "periodization"
+
+
+def test_overlapping_windows_validates_and_covers_the_text():
+    import pytest
+    from processors.windows import overlapping_windows
+
+    assert overlapping_windows("", 10, 2) == [""] and overlapping_windows("a" * 10, 10, 2) == ["a" * 10]
+    assert overlapping_windows("abcdefghijk", 10, 2) == ["abcdefghij", "ijk"]
+    for overlap in (-1, 10):
+        with pytest.raises(ValueError):
+            overlapping_windows("abc", 10, overlap)

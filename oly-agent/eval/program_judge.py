@@ -43,26 +43,22 @@ import argparse
 import itertools
 import json
 import logging
-import sys
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Literal
 
 _HERE = Path(__file__).resolve().parent
-_AGENT = _HERE.parent
-for p in (str(_AGENT),):     # shared/ is installed (CLEAN-5)
-    if p not in sys.path:
-        sys.path.insert(0, p)
 
-from coach_rubric import COACH_RUBRIC  # noqa: E402
-from demographics import age_band, age_from_dob  # noqa: E402
-from explain import _exercise_label  # noqa: E402
-from pydantic import BaseModel, ConfigDict, Field, ValidationError  # noqa: E402
-from weight_resolver import cited_context_labels  # noqa: E402
+from coach_rubric import COACH_RUBRIC
+from demographics import age_band, age_from_dob
+from eval import runs
+from explain import _exercise_label
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from weight_resolver import cited_context_labels
 
-from shared import spend  # noqa: E402
-from shared.constants import (  # noqa: E402
+from shared import spend
+from shared.constants import (
     CITATION_JUDGE_BATCH,
     CITATION_JUDGE_MAX_TOKENS,
     EVAL_ATHLETE_ID,
@@ -70,9 +66,9 @@ from shared.constants import (  # noqa: E402
     PROGRAM_JUDGE_RATIONALE_MAX_CHARS,
     SNIPPET_MAX_CHARS,
 )
-from shared.excerpt import focused_excerpt  # noqa: E402
-from shared.exercise_mapping import is_warmup_set  # noqa: E402
-from shared.llm import (  # noqa: E402
+from shared.excerpt import focused_excerpt
+from shared.exercise_mapping import is_warmup_set
+from shared.llm import (
     create_message_with_retries,
     json_schema_kwargs,
     message_text,
@@ -315,6 +311,8 @@ def judge_pair(client, model: str, a: ProgramView, b: ProgramView, checkpoint=No
             except Exception as e:      # API error or refusal; LLMRunStop is a BaseException and propagates
                 logger.warning(f"program judge: call failed for {ck} (attempt {attempt}): {e}")
         if name not in orders:
+            if checkpoint is not None:
+                checkpoint.failed(ck)          # the other order is kept for --resume
             return None
         if checkpoint is not None:
             checkpoint.put(ck, orders[name])
@@ -423,6 +421,11 @@ def judge_citations(client, model: str, view: ProgramView, checkpoint=None) -> d
         if checkpoint is not None and ck in checkpoint:
             judged.update({int(k): v for k, v in checkpoint.get(ck).items()})
             continue
+        earlier: dict[int, dict] = {}
+        if checkpoint is not None:             # BUG-81: the pairs an earlier leg did pay for
+            earlier = {int(k): v for k, v in checkpoint.partial(ck, {}).items()}
+            judged.update(earlier)
+            batch = [(i, p) for i, p in batch if i not in earlier]
         ids = {i for i, _ in batch}
         got: dict[int, dict] = {}
         for attempt in (1, 2):
@@ -439,8 +442,9 @@ def judge_citations(client, model: str, view: ProgramView, checkpoint=None) -> d
             except Exception as e:      # API error or refusal; LLMRunStop propagates
                 logger.warning(f"program judge: citation call failed for {ck} (attempt {attempt}): {e}")
         judged.update(got)
-        if got and checkpoint is not None:
-            checkpoint.put(ck, {str(k): v for k, v in got.items()})
+        if checkpoint is not None:
+            save = checkpoint.put if set(got) == ids else checkpoint.failed      # failed: --resume asks for the rest
+            save(ck, {str(k): v for k, v in {**earlier, **got}.items()})
     details = [{**{k: p[k] for k in ("week", "day", "exercise", "label", "chunk_id", "population")},
                 **judged.get(i, {"support": None, "reason": "not judged"})} for i, p in enumerate(pairs)]
     by_population = summarize_citations([p for p in pairs if p["population"]],
@@ -519,6 +523,7 @@ def main(argv: list[str] | None = None) -> int:
     checkpoint = Checkpoint(out, resume=args.resume, signature={
         "model": model, "programs": sorted(args.programs), "prompt_version": JUDGE_PROMPT_VERSION})
     client = create_llm_client(settings)
+    started = runs.now()
     pair_results, citation_results = [], []
     with spend.track() as ledger:
         for a, b in pairs:
@@ -535,11 +540,18 @@ def main(argv: list[str] | None = None) -> int:
         "pairs": pair_results, "citations": citation_results,
     }
     out.write_text(json.dumps(report, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
-    checkpoint.finish()
+    finished = checkpoint.finish()
+    if finished:
+        runs.record_run(
+            runs.PROGRAM_JUDGE,
+            {"model": model, "programs": args.programs, "prompt_version": JUDGE_PROMPT_VERSION, "resumed": args.resume},
+            {"pairs": [{k: v for k, v in p.items() if k != "orders"} for p in pair_results],
+             "citations": [{k: v for k, v in c.items() if k != "details"} for c in citation_results]},
+            ledger.totals()["usd"], models=[model], started_at=started)
     print(_summary_table(pair_results, citation_results))
     print(ledger.summary())
     print(f"Report: {out}")
-    return 0
+    return 0 if finished else 1
 
 
 if __name__ == "__main__":

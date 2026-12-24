@@ -76,6 +76,12 @@ def test_source_files_map_is_explicit():
     bompa = SOURCE_FILES[("Periodization of Strength Training for Sports", None)]
     assert match_source_files(bompa, files) == [files[0]]
     assert match_source_files("", files) == []
+    # two Huebner 2022 papers are on disk; the master-weightlifters one must not pick up the other (BUG-82)
+    huebner = SOURCE_FILES[("How Do Master Weightlifters Train? A Transnational Study of Weightlifting Training "
+                            "Practices and Concurrent Training", None)]
+    papers = [Path("Huebner 2022 - How do master weightlifters train (IJERPH).txt"),
+              Path("Huebner 2022 - Health challenges and acute sports injuries (BMJ Open Sport Exerc Med).txt")]
+    assert match_source_files(huebner, papers) == [papers[0]]
     # the never-obtained *A System of…* book has no entry (fuzzy matching paired it with *Program of…*)
     assert not any("A System of" in title for title, _a in SOURCE_FILES)
 
@@ -124,7 +130,7 @@ def test_load_source_texts_reads_each_file_once_and_can_skip_files():
     files = [Path("Tudor Bompa, Carlo Buzzichelli - Periodization.epub"), Path("Other - Book.pdf")]
     cur = MagicMock()
     cur.fetchall.side_effect = [[(802, "chunk text")], _SOURCE_ROWS]
-    with patch("principle_audit.file_text", return_value="file text") as ft:
+    with patch("processors.principle_audit.file_text", return_value="file text") as ft:
         texts = load_source_texts(cur, files)
     ft.assert_called_once_with(files[0])                 # 802 and 902 share the file
     assert "chunk text" in texts[802] and "file text" in texts[802] and "file text" in texts[902]
@@ -132,7 +138,7 @@ def test_load_source_texts_reads_each_file_once_and_can_skip_files():
 
     cur = MagicMock()
     cur.fetchall.side_effect = [[(802, "chunk text")]]   # only the chunk query runs
-    with patch("principle_audit.file_text") as ft:
+    with patch("processors.principle_audit.file_text") as ft:
         assert load_source_texts(cur, None, [802]) == {802: "chunk text"}
     ft.assert_not_called()
     assert cur.execute.call_count == 1
@@ -145,7 +151,7 @@ def test_load_source_texts_keeps_going_when_a_file_cannot_be_read(caplog):
 
     cur = MagicMock()
     cur.fetchall.side_effect = [[], _SOURCE_ROWS]
-    with patch("principle_audit.file_text", side_effect=OSError("locked")):
+    with patch("processors.principle_audit.file_text", side_effect=OSError("locked")):
         texts = load_source_texts(cur, [Path("Tudor Bompa - x.epub")])
     assert texts[802].strip() == ""
     assert "Could not read" in caplog.text
@@ -192,8 +198,8 @@ def test_audit_source_skips_sources_scan_when_document_text_is_given():
         conn = MagicMock()
         conn.cursor.return_value = cur
         with patch("psycopg2.connect", return_value=conn), \
-             patch("principle_audit.source_files", return_value=[Path("x.pdf")]) as sf, \
-             patch("principle_audit.file_text") as ft:
+             patch("processors.principle_audit.source_files", return_value=[Path("x.pdf")]) as sf, \
+             patch("processors.principle_audit.file_text") as ft:
             audit_source(1, SimpleNamespace(database_url="db"), document_text, apply=False)
         return sf.call_count, ft.call_count
 
@@ -246,7 +252,7 @@ def test_pick_windows_resolves_books_by_title_and_takes_one_article_per_host():
                       "web:catalystathletics:12", "web:strongerbyscience:13"]
     by = {w["label"]: w for w in windows}
     assert by["book:820"]["title"] == roman[0] and by["book:820"]["source_id"] == 820
-    assert by["book:820"]["text"].count("%") >= 150 and len(by["book:820"]["text"]) == pmc._PRINCIPLE_WINDOW
+    assert by["book:820"]["text"].count("%") >= 150 and len(by["book:820"]["text"]) == pmc.PRINCIPLE_WINDOW_CHARS
     read = [c.args[0].name for c in ft.call_args_list]
     assert "A.S. Medvedev - A Program of Multi-Year Training.pdf" not in read      # the scan is skipped
     assert "A.S. Medvedev - A Program of Multi-Year Training (OCR text).txt" in read
@@ -361,3 +367,50 @@ def test_add_web_texts_caches_none_only_for_a_permanent_failure(tmp_path):
     with patch.object(pa, "fetch_web_article", return_value=("late text", True)) as f:
         assert pa.add_web_texts(cur, {}, {1, 2, 3, 4}, cache_path) == 3
     assert sorted(c.args[0] for c in f.call_args_list) == ["http://a/boom", "http://a/timeout"]
+
+
+# ── BUG-59: forms the audit did not recognise ─────────────────────────
+
+def test_volume_increase_is_supported_as_a_percentage_over_one():
+    """ "increase volume by 20%" → volume_modifier 1.2 was judged against
+    {1.2, 120, -20}, found unsupported and stripped at the end of every ingest."""
+    _, unsup = audit_principle({"volume_modifier": 1.2}, {}, text_numbers("Increase volume by 20% in week two."))
+    assert not unsup
+    _, unsup = audit_principle({"volume_modifier": 1.2}, {}, text_numbers("Volume rises to 120% of the base week."))
+    assert not unsup
+    _, unsup = audit_principle({"volume_modifier": 1.2}, {}, text_numbers("Increase volume by 30% in week two."))
+    assert [c.key for c in unsup] == ["volume_modifier"]             # still an invented number
+
+
+def test_fraction_words_support_a_modifier():
+    for text, value in [("Cut the volume by a quarter before the meet.", 0.75),
+                        ("Volume falls to three-quarters of the peak week.", 0.75),
+                        ("Reduce the number of lifts by one third.", 0.67),
+                        ("Do two-thirds of the usual volume.", 0.67),
+                        ("Do two thirds of the usual volume.", 0.66),
+                        ("Halve the volume: do half the lifts.", 0.5),
+                        ("Double the volume of pulls.", 2.0),
+                        ("Raise the volume by a quarter.", 1.25)]:
+        _, unsup = audit_principle({"volume_modifier": value}, {}, text_numbers(text))
+        assert not unsup, (text, value)
+    # an ordinal is not a fraction, and a fraction word does not support any number
+    assert 0.33 not in text_numbers("In the third week the load drops.")
+    _, unsup = audit_principle({"volume_modifier": 0.6}, {}, text_numbers("Cut the volume by a quarter."))
+    assert unsup
+
+
+def test_text_numbers_reads_a_leading_dot_decimal():
+    assert 0.5 in text_numbers("a make rate under .5 means the load is too high")
+    assert 0.75 in text_numbers("(.75 of the best result)")
+    nums = text_numbers("see section 1.2.5 and version v.5")
+    assert 0.5 not in nums                                          # not a decimal: part of a longer token
+
+
+def test_text_numbers_reads_a_decimal_comma_but_not_a_thousands_separator():
+    """The Russian translations print 0,7 and 2,5 kg."""
+    assert {0.7, 2.5, 92.5} <= text_numbers("an intensity coefficient of 0,7; add 2,5 kg; lifts at 92,5%")
+    _, unsup = audit_principle({}, {"recent_make_rate": {"lt": 0.7}}, text_numbers("a success rate of 0,7"))
+    assert not unsup
+    nums = text_numbers("1,000 lifts a month and 12,500 kg a week")
+    assert {1000, 12500} <= nums and 1.0 not in nums and 12.5 not in nums and 12.50 not in nums
+    assert not {1.2, 2.3} & text_numbers("weeks 1,2,3 are loading weeks")        # a list, not decimals

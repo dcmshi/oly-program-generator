@@ -8,10 +8,17 @@ by 40-60% while maintaining intensity above 90%" into queryable rules.
 """
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from shared.constants import PRINCIPLE_EMPTY_RETRIES, PRINCIPLE_EMPTY_RETRY_MIN_CHARS
+from processors.windows import overlapping_windows
+from shared.constants import (
+    PRINCIPLE_EMPTY_RETRIES,
+    PRINCIPLE_EMPTY_RETRY_MIN_CHARS,
+    PRINCIPLE_WINDOW_CHARS,
+    PRINCIPLE_WINDOW_OVERLAP_CHARS,
+)
 from shared.llm import (
     BatchRequestFailed,
     create_llm_client,
@@ -34,8 +41,8 @@ logger = logging.getLogger(__name__)
 
 # Large sections are scanned in overlapping windows so principles past the first
 # window aren't silently dropped (I-M8). EPUB chapters routinely reach 50k+ chars.
-_PRINCIPLE_WINDOW = 8000
-_PRINCIPLE_OVERLAP = 500
+_PRINCIPLE_WINDOW = PRINCIPLE_WINDOW_CHARS
+_PRINCIPLE_OVERLAP = PRINCIPLE_WINDOW_OVERLAP_CHARS
 
 
 @dataclass
@@ -194,6 +201,25 @@ PRINCIPLE_SCHEMA: dict = {
 assert set(PRINCIPLE_SCHEMA["properties"]["principles"]["items"]["properties"]["condition"]["properties"]) == CONDITION_KEYS
 
 
+# The condition keys whose values are enum members (or lists of them).
+_CONDITION_ENUMS: dict[str, tuple[str, ...]] = {
+    "phase": TRAINING_PHASES, "athlete_level": ATHLETE_LEVELS, "movement_family": MOVEMENT_FAMILIES,
+}
+
+
+def canonical_enum(value, allowed: tuple[str, ...]):
+    """`value` in the enum's own spelling when it differs only in case or outer
+    whitespace, a list element by element; anything else unchanged. Structured
+    outputs don't guarantee enum casing (MODEL-17), and the principle matcher
+    and the DB enums compare exactly."""
+    if isinstance(value, list):
+        return [canonical_enum(v, allowed) for v in value]
+    if isinstance(value, str):
+        folded = value.strip().casefold()
+        return next((a for a in allowed if a.casefold() == folded), value)
+    return value
+
+
 def normalize_comparisons(condition: dict) -> dict:
     """`{"op": "lte", "values": [2]}` → `{"lte": 2}`, `{"op": "between",
     "values": [3, 5]}` → `{"between": [3, 5]}` — the form principle_matcher
@@ -202,7 +228,7 @@ def normalize_comparisons(condition: dict) -> dict:
     out = {}
     for key, value in condition.items():
         if key in _COMPARISON_KEYS and isinstance(value, dict) and "op" in value:
-            op, values = value.get("op"), value.get("values")
+            op, values = canonical_enum(value.get("op"), COMPARISON_OPS), value.get("values")
             if not isinstance(values, list) or op not in COMPARISON_OPS:
                 logger.warning(f"Dropping malformed comparison {key}={value!r}")
                 continue
@@ -221,42 +247,41 @@ def normalize_comparisons(condition: dict) -> dict:
 
 
 def sanitize_condition(condition) -> dict:
-    """Keep only schema condition keys and normalise comparisons; None /
-    non-dict → {} (unconditional)."""
+    """Keep only schema condition keys, put enum values in their canonical
+    casing and normalise comparisons; None / non-dict → {} (unconditional)."""
     if not isinstance(condition, dict):
         return {}
     dropped = sorted(set(condition) - CONDITION_KEYS)
     if dropped:
         logger.warning(f"Dropping unknown principle condition key(s): {dropped}")
-    return normalize_comparisons({k: v for k, v in condition.items() if k in CONDITION_KEYS})
+    return normalize_comparisons({k: canonical_enum(v, _CONDITION_ENUMS.get(k, ()))
+                                  for k, v in condition.items() if k in CONDITION_KEYS})
+
+
+class PrincipleExtractionError(RuntimeError):
+    """A principle window's batch request failed or its reply did not parse,
+    and the caller gave `extract_batch` nowhere to report it (BUG-54)."""
 
 
 class PrincipleExtractor:
-    def __init__(self, settings):
+    def __init__(self, settings, *, get_client: Callable[[], Any] | None = None):
+        """`get_client` returns the LLM client; an ingest passes the one its other
+        stages use (REFAC-17). Without it one is built when first needed."""
         self.settings = settings
-        self._client = None  # lazy-initialized when first needed
+        self._build_client = get_client
+        self._client = None
 
-    def _get_client(self):
-        """Lazy-init the LLM client (the provider's key must be in .env)."""
+    @property
+    def client(self):
+        """The LLM client, built on first use (the provider's key must be in .env)."""
         if self._client is None:
-            self._client = create_llm_client(self.settings)
+            self._client = self._build_client() if self._build_client else create_llm_client(self.settings)
         return self._client
 
     @staticmethod
     def _windows(text: str) -> list[str]:
-        """Split text into overlapping windows so nothing past the first window
-        is silently dropped (I-M8). Stops at the first window that reaches the
-        end: one more would sit inside it and pay a call for a few characters
-        (BUG-21 — 15,001 chars gave windows of 8,000 / 7,501 / 1)."""
-        if len(text) <= _PRINCIPLE_WINDOW:
-            return [text]
-        step = _PRINCIPLE_WINDOW - _PRINCIPLE_OVERLAP
-        windows = []
-        for i in range(0, len(text), step):
-            windows.append(text[i:i + _PRINCIPLE_WINDOW])
-            if i + _PRINCIPLE_WINDOW >= len(text):
-                break
-        return windows
+        """The section's extraction windows (processors.windows)."""
+        return overlapping_windows(text, _PRINCIPLE_WINDOW, _PRINCIPLE_OVERLAP)
 
     def extract(self, text: str, source_title: str, source_id: int) -> list[ExtractedPrinciple]:
         """Extract structured principles from prose text using LLM.
@@ -264,6 +289,11 @@ class PrincipleExtractor:
         Large sections are scanned window-by-window and de-duplicated by
         principle_name, rather than truncating to the first 8k chars. The LLM
         client is initialized lazily — no API key required until called.
+
+        A window whose call or parse fails raises (BUG-54): the caller records
+        the section as failed and a resume extracts it again. Returning what
+        the other windows gave let the checkpoint move past the section and
+        its rules were lost for good.
         """
         windows = self._windows(text)
         if len(windows) > 1:
@@ -281,13 +311,19 @@ class PrincipleExtractor:
                     principles.append(p)
         return principles
 
-    def extract_batch(self, items: list[tuple[str, str, str]]) -> dict[str, list[ExtractedPrinciple]]:
+    def extract_batch(self, items: list[tuple[str, str, str]],
+                      failures: dict[str, str] | None = None) -> dict[str, list[ExtractedPrinciple]]:
         """`extract()` for many texts through the Message Batches API (COST-1).
 
         `items` is `[(key, text, source_title), …]`; returns `{key: principles}`
-        with the same windowing and per-text de-duplication as `extract()`. A
-        window whose request failed is logged and contributes nothing, exactly
-        as a failed synchronous call would.
+        with the same windowing and per-text de-duplication as `extract()`.
+
+        A text with a window whose request failed, never came back or did not
+        parse is a failed text (BUG-54): it gets `[]` and its error goes into
+        `failures[key]`, so the caller can keep the other texts' (paid) results
+        and retry only this one. Without a `failures` dict the first such text
+        raises `PrincipleExtractionError` — a caller that doesn't look at the
+        failures must not take `[]` for "no rules in this text".
         """
         requests: dict[str, dict] = {}
         windows_by_key: dict[str, list[str]] = {}
@@ -296,7 +332,7 @@ class PrincipleExtractor:
             # custom_id may only hold [A-Za-z0-9_-]; keys are section indexes
             windows_by_key[key] = [f"{key}-w{n}" for n in range(len(windows))]
             for custom_id, window in zip(windows_by_key[key], windows, strict=True):
-                requests[custom_id] = self._request_params(window, source_title)
+                requests[custom_id] = self.request_params(window, source_title)
         if not requests:
             return {key: [] for key, _t, _s in items}
 
@@ -304,33 +340,41 @@ class PrincipleExtractor:
             f"Principle extraction: submitting {len(requests)} window(s) for "
             f"{len(items)} section(s) as one batch"
         )
-        responses = run_message_batch(self._get_client(), requests, label="Principle extraction",
+        responses = run_message_batch(self.client, requests, label="Principle extraction",
                                        spend_role="principles")
 
         out: dict[str, list[ExtractedPrinciple]] = {}
         for key, _text, source_title in items:
             principles: list[ExtractedPrinciple] = []
             seen: set[str] = set()
+            error = ""
             for custom_id in windows_by_key[key]:
                 message = responses.get(custom_id)
-                if not isinstance(message, BatchRequestFailed) and message is not None:
-                    try:
-                        parsed = self._parse_response(message, source_title)
-                    except Exception as e:
-                        logger.warning(f"Principle extraction failed for '{source_title}': {e}")
-                        parsed = []
-                else:
-                    logger.warning(f"Principle extraction failed for '{source_title}': {message}")
-                    parsed = []
+                if isinstance(message, BatchRequestFailed) or message is None:
+                    error = f"window {custom_id}: {message if message is not None else 'no result in the batch'}"
+                    break
+                try:
+                    parsed = self.parse_response(message, source_title)
+                except Exception as e:
+                    error = f"window {custom_id}: {type(e).__name__}: {e}"
+                    break
                 for p in parsed:
                     if p.principle_name not in seen:
                         seen.add(p.principle_name)
                         principles.append(p)
+            if error:
+                logger.warning(f"Principle extraction failed for '{source_title}' ({error})")
+                if failures is None:
+                    raise PrincipleExtractionError(f"Principle extraction failed for '{source_title}' ({error})")
+                failures[key] = error
+                principles = []
             out[key] = principles
         return out
 
-    def _request_params(self, text: str, source_title: str) -> dict:
-        """messages.create kwargs for one window (shared by the sync and batch paths)."""
+    def request_params(self, text: str, source_title: str) -> dict:
+        """messages.create kwargs for one window — the one request builder of the
+        sync and batch paths and of `principle_model_compare` (REFAC-29);
+        `parse_response` reads the reply."""
         return dict(
             model=self.settings.llm_model,
             max_tokens=self.settings.llm_max_tokens,
@@ -343,31 +387,33 @@ class PrincipleExtractor:
 
         An empty list for a window of real size is re-asked up to
         PRINCIPLE_EMPTY_RETRIES times: some models return `{"principles": []}`
-        at random for text that yields rules on the next call.
+        at random for text that yields rules on the next call. A reply that is
+        still empty is a result ("no rules here"); a call or parse that fails
+        — retries exhausted, timeout, refusal, bad JSON — raises (BUG-54).
         """
-        try:
-            client = self._get_client()
-            retries = PRINCIPLE_EMPTY_RETRIES if len(text) >= PRINCIPLE_EMPTY_RETRY_MIN_CHARS else 0
-            for attempt in range(retries + 1):
+        client = self.client
+        retries = PRINCIPLE_EMPTY_RETRIES if len(text) >= PRINCIPLE_EMPTY_RETRY_MIN_CHARS else 0
+        for attempt in range(retries + 1):
+            try:
                 message = create_message_growing(
                     client,
                     spend_role="principles",
                     label=f"Principle extraction '{source_title}'",
-                    **self._request_params(text, source_title),
+                    **self.request_params(text, source_title),
                 )
-                principles = self._parse_response(message, source_title)
-                if principles:
-                    return principles
-                if attempt < retries:
-                    logger.info(f"Principle extraction: empty reply for a {len(text):,}-char window of "
-                                f"'{source_title}' — re-asking ({attempt + 1}/{retries})")
-            return []
-        except Exception as e:
-            logger.warning(f"Principle extraction failed for '{source_title}': {e}")
-            return []
+                principles = self.parse_response(message, source_title)
+            except Exception as e:
+                logger.warning(f"Principle extraction failed for '{source_title}': {e}")
+                raise
+            if principles:
+                return principles
+            if attempt < retries:
+                logger.info(f"Principle extraction: empty reply for a {len(text):,}-char window of "
+                            f"'{source_title}' — re-asking ({attempt + 1}/{retries})")
+        return []
 
     @staticmethod
-    def _parse_response(message, source_title: str) -> list[ExtractedPrinciple]:
+    def parse_response(message, source_title: str) -> list[ExtractedPrinciple]:
         """Principles from one reply; raises on unparseable JSON.
 
         Accepts the schema's `{"principles": [...]}` and, for replies produced
@@ -386,7 +432,8 @@ class PrincipleExtractor:
                     # on Bompa, 2026-09-20); the DB enum would reject the row.
                     for field, allowed, fallback in (("category", PRINCIPLE_CATEGORIES, "periodization"),
                                                      ("rule_type", RULE_TYPES, RULE_TYPES[0])):
-                        if item.get(field) not in allowed:
+                        item[field] = canonical_enum(item.get(field), allowed)
+                        if item[field] not in allowed:
                             logger.warning(f"Principle {item.get('principle_name')!r}: {field}={item.get(field)!r} "
                                            f"is not in the enum — using {fallback!r}")
                             item[field] = fallback
@@ -395,3 +442,7 @@ class PrincipleExtractor:
                 logger.warning(f"Skipping malformed principle: {e}")
 
         return principles
+
+    # Old private names (REFAC-29); only tests still use them
+    _request_params = request_params
+    _parse_response = parse_response

@@ -17,6 +17,16 @@ async def get_athlete_timezone(conn, athlete_id: int) -> str:
     return (row["timezone"] if row else None) or "UTC"
 
 
+async def get_training_weekdays(conn, athlete_id: int) -> list[int]:
+    """The weekdays the athlete trains on (UX-25; Monday = 0), [] when none are chosen."""
+    from web.async_db import async_fetch_one
+    from web.training_days import training_weekdays
+    row = await async_fetch_one(
+        conn, "SELECT exercise_preferences -> 'prefs' -> 'training_weekdays' AS days FROM athletes WHERE id = $1",
+        athlete_id)
+    return training_weekdays(row["days"] if row else None)
+
+
 async def get_active_program(conn, athlete_id: int) -> dict | None:
     from web.async_db import async_fetch_one
     return await async_fetch_one(
@@ -34,6 +44,42 @@ async def get_active_program(conn, athlete_id: int) -> dict | None:
         LIMIT 1
         """,
         athlete_id,
+    )
+
+
+async def get_program_to_replace(conn, athlete_id: int, program_id: int) -> dict | None:
+    """{"name", "unlogged"} of the active program that activating `program_id`
+    would supersede, for the confirm (UX-29); None when there is none."""
+    from web.async_db import async_fetch_one
+    return await async_fetch_one(
+        conn,
+        """
+        SELECT gp.name,
+               (SELECT COUNT(*) FROM program_sessions ps
+                 WHERE ps.program_id = gp.id
+                   AND NOT EXISTS (SELECT 1 FROM training_logs tl WHERE tl.session_id = ps.id)) AS unlogged
+        FROM generated_programs gp
+        WHERE gp.athlete_id = $1 AND gp.status = 'active' AND gp.id <> $2
+        ORDER BY gp.created_at DESC
+        LIMIT 1
+        """,
+        athlete_id, program_id,
+    )
+
+
+async def get_unlogged_sessions(conn, program_id: int) -> list[dict]:
+    """The program's sessions with no training log, in program order (UX-18)."""
+    from web.async_db import async_fetch_all
+    return await async_fetch_all(
+        conn,
+        """
+        SELECT ps.id, ps.week_number, ps.day_number
+        FROM program_sessions ps
+        WHERE ps.program_id = $1
+          AND NOT EXISTS (SELECT 1 FROM training_logs tl WHERE tl.session_id = ps.id)
+        ORDER BY ps.week_number, ps.day_number
+        """,
+        program_id,
     )
 
 
@@ -70,105 +116,87 @@ async def get_current_week_sessions(conn, program_id: int, week_number: int) -> 
 
 async def get_adherence(conn, program_id: int, week_number: int) -> dict:
     from web.async_db import async_fetch_one
-    prescribed = await async_fetch_one(
-        conn,
-        "SELECT COUNT(*) AS cnt FROM program_sessions WHERE program_id = $1 AND week_number <= $2",
-        program_id, week_number,
-    )
-    logged = await async_fetch_one(
+    # a session has at most one log (migration 0007), so the join doesn't multiply rows
+    row = await async_fetch_one(
         conn,
         """
-        SELECT COUNT(*) AS cnt FROM training_logs tl
-        JOIN program_sessions ps ON ps.id = tl.session_id
+        SELECT COUNT(*) AS prescribed, COUNT(tl.id) AS logged
+        FROM program_sessions ps
+        LEFT JOIN training_logs tl ON tl.session_id = ps.id
         WHERE ps.program_id = $1 AND ps.week_number <= $2
         """,
         program_id, week_number,
-    )
-    p = (prescribed or {}).get("cnt", 0)
-    n_logged = (logged or {}).get("cnt", 0)
+    ) or {}
+    p = row.get("prescribed", 0)
+    n_logged = row.get("logged", 0)
     # Clamped like the goal-progress and lift-ratio gauges: logging more sessions
     # than prescribed otherwise rendered a bar wider than its own track.
     pct = min(100, round(n_logged / p * 100)) if p else 0
     return {"prescribed": p, "logged": n_logged, "pct": pct}
 
 
-async def get_lift_ratios(conn, athlete_id: int) -> list[dict]:
-    """Compute key lift ratios vs. expected ranges. Returns [] if insufficient maxes."""
+def _recorded(maxes: list[dict]) -> dict[str, float]:
+    """{exercise: kg} of the recorded rows of `queries.program.get_athlete_maxes`;
+    its estimates never count as a max here."""
+    return {m["exercise_name"]: float(m["weight_kg"]) for m in maxes if not m.get("is_estimated")}
+
+
+async def get_lift_ratios(conn, athlete_id: int, maxes: list[dict] | None = None) -> list[dict]:
+    """The recorded lifts against `shared.lift_ratios`' sourced ranges, [] if
+    insufficient maxes. `maxes`: `get_athlete_maxes`' rows when the caller has
+    them (PERF-13)."""
     from web.async_db import async_fetch_one
 
-    row = await async_fetch_one(
-        conn,
-        """
-        SELECT
-            MAX(CASE WHEN e.name = 'Snatch'       THEN am.weight_kg END) AS snatch,
-            MAX(CASE WHEN e.name = 'Clean & Jerk' THEN am.weight_kg END) AS cj,
-            MAX(CASE WHEN e.name = 'Back Squat'   THEN am.weight_kg END) AS back_squat,
-            MAX(CASE WHEN e.name = 'Front Squat'  THEN am.weight_kg END) AS front_squat,
-            MAX(CASE WHEN e.name = 'Clean'        THEN am.weight_kg END) AS clean
-        FROM athlete_maxes am
-        JOIN exercises e ON e.id = am.exercise_id
-        WHERE am.athlete_id = $1 AND am.max_type = 'current'
-          AND e.name IN ('Snatch', 'Clean & Jerk', 'Back Squat', 'Front Squat', 'Clean')
-        """,
-        athlete_id,
-    )
+    from shared.lift_ratios import evaluate_ratios
+
+    if maxes is not None:
+        kg = _recorded(maxes)
+        row = {"snatch": kg.get("Snatch"), "cj": kg.get("Clean & Jerk"), "back_squat": kg.get("Back Squat"),
+               "front_squat": kg.get("Front Squat")}
+    else:
+        row = await async_fetch_one(
+            conn,
+            """
+            SELECT
+                MAX(CASE WHEN e.name = 'Snatch'       THEN am.weight_kg END) AS snatch,
+                MAX(CASE WHEN e.name = 'Clean & Jerk' THEN am.weight_kg END) AS cj,
+                MAX(CASE WHEN e.name = 'Back Squat'   THEN am.weight_kg END) AS back_squat,
+                MAX(CASE WHEN e.name = 'Front Squat'  THEN am.weight_kg END) AS front_squat
+            FROM athlete_maxes am
+            JOIN exercises e ON e.id = am.exercise_id
+            WHERE am.athlete_id = $1 AND am.max_type = 'current'
+              AND e.name IN ('Snatch', 'Clean & Jerk', 'Back Squat', 'Front Squat')
+            """,
+            athlete_id,
+        )
     if not row:
         return []
 
-    snatch      = _f(row["snatch"])
-    cj          = _f(row["cj"])
-    back_squat  = _f(row["back_squat"])
-    front_squat = _f(row["front_squat"])
-    clean       = _f(row["clean"]) or cj  # fall back to C&J if clean not recorded separately
-
-    from shared.constants import LIFT_RATIO_NEAR_TOLERANCE
-
-    # bar_min/max define the visual scale; target_low/high are the expected range
-    _CHECKS = [
-        ("Snatch / C&J",        snatch,      cj,         0.80, 0.83, 0.60, 1.00,
-         "Snatch is lagging — technique or snatch-specific strength may be limiting",
-         "C&J may be holding back total — check jerk technique or clean strength"),
-        ("Back Squat / Snatch", back_squat,  snatch,     1.35, 1.55, 1.00, 2.50,
-         "Squat strength may be limiting the snatch",
-         "Strength is not converting to the snatch — technique is likely the limiter"),
-        ("Front Squat / Clean", front_squat, clean,      1.10, 1.20, 0.80, 1.60,
-         "Front squat strength may be limiting the clean",
-         "Clean is technique-limited relative to front squat strength"),
-        ("Back Squat / C&J",   back_squat,  cj,         1.20, 1.30, 0.90, 1.80,
-         "Squat strength may be limiting the clean & jerk",
-         "Strength is not converting to the C&J — check jerk or clean technique"),
-    ]
-
-    def _pct(v, lo, hi):
-        return max(0, min(100, round((v - lo) / (hi - lo) * 100)))
+    kg_by_ref = {"snatch": _f(row["snatch"]), "clean_and_jerk": _f(row["cj"]),
+                 "back_squat": _f(row["back_squat"]), "front_squat": _f(row["front_squat"])}
 
     results = []
-    for label, num, den, t_lo, t_hi, b_lo, b_hi, low_msg, high_msg in _CHECKS:
-        if num is None or den is None or den == 0:
-            continue
-        value = round(num / den, 2)
-        if value < t_lo * (1 - LIFT_RATIO_NEAR_TOLERANCE):
-            status, message = "low", low_msg
-        elif value < t_lo:
-            status, message = "near_low", "Just below the expected range"
-        elif value > t_hi * (1 + LIFT_RATIO_NEAR_TOLERANCE):
-            status, message = "high", high_msg
-        elif value > t_hi:
-            status, message = "near_high", "Just above the expected range"
-        else:
-            status, message = "ok", "Within the expected range"
+    for r in evaluate_ratios(kg_by_ref):
+        low, high = r.ratio.low, r.ratio.high
+        # the gauge spans three range-widths either side of the range
+        start, span = low - 3 * (high - low), 7 * (high - low)
+
+        def _pct(v, start=start, span=span):
+            return max(0, min(100, round((v - start) / span * 100)))
         results.append({
-            "label":            label,
-            "value":            value,
-            "target_low":       t_lo,
-            "target_high":      t_hi,
-            "status":           status,
-            "message":          message,
-            "numerator_kg":     num,
-            "denominator_kg":   den,
-            "value_pct":        _pct(value, b_lo, b_hi),
-            "target_low_pct":   _pct(t_lo,  b_lo, b_hi),
-            "target_width_pct": _pct(t_hi,  b_lo, b_hi) - _pct(t_lo, b_lo, b_hi),
+            "key":              r.ratio.key,
+            "label":            r.ratio.label,
+            "value":            r.value,
+            "target_low":       low,
+            "target_high":      high,
+            "status":           r.verdict,
+            "message":          r.message,
+            "sources":          r.ratio.range_authors,
+            "numerator_kg":     kg_by_ref[r.ratio.numerator],
+            "denominator_kg":   kg_by_ref[r.ratio.denominator],
+            "value_pct":        _pct(r.value),
+            "target_low_pct":   _pct(low),
+            "target_width_pct": _pct(high) - _pct(low),
         })
     return results
 
@@ -182,9 +210,11 @@ async def _athlete_today(conn, athlete_id: int, today: date | None) -> date:
     return today_in_tz(await get_athlete_timezone(conn, athlete_id))
 
 
-async def get_goal_progress(conn, athlete_id: int, today: date | None = None) -> dict | None:
+async def get_goal_progress(conn, athlete_id: int, today: date | None = None,
+                            maxes: list[dict] | None = None) -> dict | None:
     """Return goal + current maxes merged into a single progress dict, or None.
-    `days_to_comp` counts from the athlete's local `today`."""
+    `days_to_comp` counts from the athlete's local `today`; `maxes` as in
+    `get_lift_ratios`."""
     from web.async_db import async_fetch_one
 
     goal = await async_fetch_one(
@@ -202,22 +232,26 @@ async def get_goal_progress(conn, athlete_id: int, today: date | None = None) ->
     if not goal:
         return None
 
-    maxes = await async_fetch_one(
-        conn,
-        """
-        SELECT
-            MAX(CASE WHEN e.name = 'Snatch'       THEN am.weight_kg END) AS snatch,
-            MAX(CASE WHEN e.name = 'Clean & Jerk' THEN am.weight_kg END) AS cj
-        FROM athlete_maxes am
-        JOIN exercises e ON e.id = am.exercise_id
-        WHERE am.athlete_id = $1 AND am.max_type = 'current'
-          AND e.name IN ('Snatch', 'Clean & Jerk')
-        """,
-        athlete_id,
-    )
+    if maxes is not None:
+        kg = _recorded(maxes)
+        row = {"snatch": kg.get("Snatch"), "cj": kg.get("Clean & Jerk")}
+    else:
+        row = await async_fetch_one(
+            conn,
+            """
+            SELECT
+                MAX(CASE WHEN e.name = 'Snatch'       THEN am.weight_kg END) AS snatch,
+                MAX(CASE WHEN e.name = 'Clean & Jerk' THEN am.weight_kg END) AS cj
+            FROM athlete_maxes am
+            JOIN exercises e ON e.id = am.exercise_id
+            WHERE am.athlete_id = $1 AND am.max_type = 'current'
+              AND e.name IN ('Snatch', 'Clean & Jerk')
+            """,
+            athlete_id,
+        )
 
-    snatch_cur = _f(maxes["snatch"]) if maxes else None
-    cj_cur     = _f(maxes["cj"])     if maxes else None
+    snatch_cur = _f(row["snatch"]) if row else None
+    cj_cur     = _f(row["cj"])     if row else None
     snatch_tgt = _f(goal["target_snatch_kg"])
     cj_tgt     = _f(goal["target_cj_kg"])
 

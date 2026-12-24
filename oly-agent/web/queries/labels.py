@@ -48,15 +48,21 @@ async def get_label(conn, account_id: int, a: int, b: int) -> dict | None:
 
 async def save_label(conn, account_id: int, a: int, b: int, preferred: str, criteria: dict[str, str],
                      note: str | None, shown_a_left: bool) -> None:
+    """`compared` is what the grade still says once an account's deletion has
+    taken the programs (migration 0034). No names: they can hold the athlete's."""
     await async_fetch_one(
         conn,
         """
         INSERT INTO coach_labels (coach_account_id, program_a_id, program_b_id, preferred, criteria, note,
-                                  shown_a_left)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+                                  shown_a_left, compared)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE((
+            SELECT jsonb_object_agg(CASE WHEN p.id = $2 THEN 'a' ELSE 'b' END,
+                                    jsonb_build_object('phase', p.phase, 'duration_weeks', p.duration_weeks,
+                                                       'model', p.generation_params->>'model'))
+            FROM generated_programs p WHERE p.id IN ($2, $3)), '{}'::jsonb))
         ON CONFLICT (coach_account_id, program_a_id, program_b_id)
         DO UPDATE SET preferred = EXCLUDED.preferred, criteria = EXCLUDED.criteria, note = EXCLUDED.note,
-                      shown_a_left = EXCLUDED.shown_a_left, updated_at = now()
+                      shown_a_left = EXCLUDED.shown_a_left, compared = EXCLUDED.compared, updated_at = now()
         RETURNING id
         """,
         account_id, a, b, preferred, criteria, note, shown_a_left,
@@ -64,6 +70,7 @@ async def save_label(conn, account_id: int, a: int, b: int, preferred: str, crit
 
 
 async def recent_labels(conn, account_id: int, athlete_id: int, limit: int = 20) -> list[dict]:
+    """Each links to its two programs, so a grade that lost one is left out."""
     return await async_fetch_all(
         conn,
         """

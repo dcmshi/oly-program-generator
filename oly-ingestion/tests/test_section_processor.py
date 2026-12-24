@@ -24,7 +24,7 @@ _BODY = ("Accumulation weeks keep the snatch between 70 and 80 percent because t
 
 
 def _processor(**settings_kw):
-    settings = MagicMock(validate_chunks=False, quarantine_invalid_chunks=False)
+    settings = MagicMock(validate_chunks=False)
     for k, v in settings_kw.items():
         setattr(settings, k, v)
     vl = MagicMock(last_skipped_count=0)
@@ -123,16 +123,17 @@ def test_structured_handler_decides_between_structured_and_prose():
     assert declined["chunks_loaded"] >= 1
 
 
-def test_invalid_chunks_quarantined_only_when_configured():
+def test_validation_reports_issues_and_drops_nothing(caplog):
+    """BUG-68: no check ever returned the "error" severity that dropped a chunk;
+    validation warns and every chunk is loaded."""
     from unittest.mock import patch
 
-    bad = MagicMock(is_valid=False, severity="error", issues=["x"], chunk_index=0)
-    for quarantine, expect_loaded in ((True, 0), (False, 1)):
-        proc, stats = _processor(validate_chunks=True, quarantine_invalid_chunks=quarantine), new_section_stats()
-        with patch("processors.section_processor.validate_chunk", return_value=bad):
-            proc.process(_section(ContentType.PROSE), _target(), stats)
-        assert (stats["prose_chunks_valid"] > 0) == bool(expect_loaded), quarantine
-        assert (stats["prose_chunks_quarantined"] > 0) == quarantine
+    bad = MagicMock(is_valid=False, severity="warning", issues=["too short"], chunk_index=0)
+    proc, stats = _processor(validate_chunks=True), new_section_stats()
+    with patch("processors.section_processor.validate_chunk", return_value=bad), caplog.at_level("WARNING"):
+        proc.process(_section(ContentType.PROSE), _target(), stats)
+    assert stats["prose_chunks"] == stats["prose_chunks_valid"] == stats["chunks_loaded"] >= 1
+    assert "too short" in caplog.text
 
 
 def test_rollback_resets_both_connections():

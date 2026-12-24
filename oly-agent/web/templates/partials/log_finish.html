@@ -1,0 +1,56 @@
+{# "Finish session" (UX-17): the session-level fields, asked after training. The
+   same form edits them later. Outside #exercise-log-area, so logging an exercise
+   never clears what is typed here. #}
+<section id="finish-session" tabindex="-1"{% if focus == 'finish-session' %} autofocus{% endif %} aria-labelledby="finish-heading"
+         class="scroll-mb-40 bg-paper border border-line rounded-xl p-4 shadow-sm">
+  {% set finished = log and log.overall_rpe %}
+  <h2 id="finish-heading" class="font-semibold mb-3">{{ 'Session details' if finished else 'Finish session' }}</h2>
+  <form hx-post="/log/{{ session.id }}" hx-target="#finish-session" hx-swap="outerHTML" class="space-y-3">
+    <input type="hidden" name="finish" value="1">
+    <input type="hidden" name="unit" value="{{ view.unit }}">
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+      <div>
+        <label for="overall_rpe" class="field-label">Overall session RPE</label>
+        <input type="number" name="overall_rpe" id="overall_rpe" inputmode="decimal" min="1" max="10" step="0.5" placeholder="7.5"
+               value="{{ log.overall_rpe or '' if log else '' }}" class="field w-full">
+      </div>
+      <div>
+        <label for="log_date" class="field-label">Date</label>
+        <input type="date" name="log_date" id="log_date" max="{{ today }}" value="{{ log.log_date if log else today }}" class="field w-full">
+      </div>
+    </div>
+    <details class="border border-line-light rounded-lg">
+      <summary class="cursor-pointer px-3 py-2 text-xs text-ink-muted hover:text-ink-sec">Optional: duration, bodyweight, wellness, notes</summary>
+      <div class="px-3 pb-3 pt-2 grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label for="duration" class="field-label">Duration (min)</label>
+          <input type="number" name="duration" id="duration" inputmode="numeric" min="1" placeholder="{{ session.estimated_duration_minutes or '' }}"
+                 value="{{ log.session_duration_minutes or '' if log else '' }}" class="field w-full">
+        </div>
+        <div>
+          <label for="bodyweight" class="field-label">Bodyweight ({{ view.unit }})</label>
+          <input type="number" name="bodyweight" id="bodyweight" inputmode="decimal" step="any" value="{{ bodyweight }}" class="field w-full">
+        </div>
+        <div>
+          <label for="sleep_quality" class="field-label">Sleep quality (1–5)</label>
+          <input type="number" name="sleep_quality" id="sleep_quality" inputmode="numeric" min="1" max="5"
+                 value="{{ log.sleep_quality or '' if log else '' }}" class="field w-full">
+        </div>
+        <div>
+          <label for="stress_level" class="field-label">Stress level (1–5)</label>
+          <input type="number" name="stress_level" id="stress_level" inputmode="numeric" min="1" max="5"
+                 value="{{ log.stress_level or '' if log else '' }}" class="field w-full">
+        </div>
+        <div class="sm:col-span-2">
+          <label for="notes" class="field-label">Notes</label>
+          <textarea name="notes" id="notes" rows="2" placeholder="How did it feel?"
+                    class="field w-full resize-none">{{ log.athlete_notes or '' if log else '' }}</textarea>
+        </div>
+      </div>
+    </details>
+    <div class="flex flex-wrap items-center gap-2">
+      <button type="submit" class="btn-primary">{{ 'Save changes' if finished else 'Finish session' }}</button>
+      <a href="/" class="btn-secondary">Back to dashboard</a>
+    </div>
+  </form>
+</section>

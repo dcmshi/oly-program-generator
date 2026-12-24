@@ -95,31 +95,30 @@ def test_apply_rejects_a_past_meet_date():
 
 def test_plan_forced_phase_skips_the_decision_tree_and_the_meet_date():
     from plan import plan
-    from tests.test_plan import _FakeSettings
     ctx = _ctx(previous_program={"id": 1, "phase": "accumulation", "outcome_summary": {}}, weeks_to_competition=20)
     with patch("plan.fetch_all", return_value=[]):
-        p = plan(ctx, None, _FakeSettings(), duration_weeks=5, phase="intensification")
-        default = plan(ctx, None, _FakeSettings(), phase="realization")
+        p = plan(ctx, None, duration_weeks=5, phase="intensification")
+        default = plan(ctx, None, phase="realization")
     assert p.phase == "intensification" and p.duration_weeks == 5 and len(p.weekly_targets) == 5
     assert default.phase == "realization" and default.duration_weeks >= 1
 
 
 def test_intensity_cap_validates_its_range():
-    for bad in (59, 101):
-        with pytest.raises(CoachConstraintError):
+    for bad in (59, 60, 64, 101):                 # 60 was allowed before BUG-28
+        with pytest.raises(CoachConstraintError, match="between 65% and 100%"):
             CoachConstraints(intensity_cap=bad)
+    assert CoachConstraints(intensity_cap=65).intensity_cap == 65
     assert CoachConstraints.from_json({"intensity_cap": 85}).to_json() == {"intensity_cap": 85}
     assert not CoachConstraints(intensity_cap=85).is_empty()
 
 
 def test_plan_intensity_cap_clamps_every_week_ceiling_and_floor():
     from plan import plan
-    from tests.test_plan import _FakeSettings
     ctx = _ctx(previous_program={"id": 1, "phase": "intensification", "outcome_summary": {}})
     with patch("plan.fetch_all", return_value=[]):
-        free = plan(ctx, None, _FakeSettings(), phase="realization")
-        capped = plan(ctx, None, _FakeSettings(), phase="realization", intensity_cap=85)
-        block = plan(ctx, None, _FakeSettings(), block={"phase": "realization", "weeks": 3}, intensity_cap=85)
+        free = plan(ctx, None, phase="realization")
+        capped = plan(ctx, None, phase="realization", intensity_cap=85)
+        block = plan(ctx, None, block={"phase": "realization", "weeks": 3}, intensity_cap=85)
     assert max(w.intensity_ceiling for w in free.weekly_targets) > 85      # the phase runs above the cap
     for p in (capped, block):
         assert all(w.intensity_ceiling <= 85 and w.intensity_floor <= w.intensity_ceiling for w in p.weekly_targets)
@@ -135,16 +134,15 @@ def test_max_test_is_skipped_under_a_cap_below_100():
 
     import orchestrator
     from plan import plan
-    from tests.test_plan import _FakeSettings
     ctx = _ctx(previous_program={"id": 1, "phase": "intensification", "outcome_summary": {}})
     ctx.athlete["exercise_preferences"]["prefs"]["max_test"] = "always"
     with patch("plan.fetch_all", return_value=[]):
-        p = plan(ctx, None, _FakeSettings(), phase="realization")
+        p = plan(ctx, None, phase="realization")
     for cap, expected in ((90, 0), (100, 1), (None, 1)):
         c = dataclasses.replace(ctx, coach_constraints={"intensity_cap": cap} if cap else None)
         sessions: list[dict] = []
-        with patch.object(orchestrator, "_build_max_test_session", return_value=[]), \
-             patch.object(orchestrator, "_save_session", return_value=7):
+        with patch.object(orchestrator, "build_max_test_session", return_value=[]), \
+             patch.object(orchestrator, "save_session", return_value=7):
             orchestrator._add_max_test_session(None, 1, c, p, {}, sessions)
         assert len(sessions) == expected, cap
 
@@ -245,9 +243,33 @@ def test_form_intensity_cap_blank_is_none_and_bad_values_are_errors():
     assert parse_coach_form(_untouched_form(coach_intensity_cap=""), _profile(), TODAY) == (None, [])
     assert parse_coach_form(_untouched_form(coach_intensity_cap="85%"), _profile(), TODAY) == (
         {"intensity_cap": 85}, [])
-    for bad in ("50", "eighty", "85.5"):
+    for bad in ("50", "60", "eighty", "85.5"):
         coach, errors = parse_coach_form(_untouched_form(coach_intensity_cap=bad), _profile(), TODAY)
-        assert coach is None and len(errors) == 1
+        assert coach is None and errors == ["Intensity cap must be a whole percentage between 65 and 100."]
+
+
+def test_lowest_intensity_cap_still_counts_working_sets():
+    """BUG-28: a cap of 60 % clamped every ceiling and floor to the warm-up
+    band's edge, where a set counts for nothing (`pct > WARMUP_VOLUME_EXCLUSION_PCT`)
+    — every week a −100 % weekly_volume error and a repair round that could never
+    pass. The lowest cap the range allows must leave a working set at the cap counted."""
+    from plan import plan
+    from program_audit import comp_reps
+    from volume import session_comp_reps
+
+    from shared.constants import INTENSITY_CAP_RANGE, WARMUP_VOLUME_EXCLUSION_PCT
+    from shared.exercise_mapping import is_warmup_set
+    lowest = INTENSITY_CAP_RANGE[0]
+    assert lowest > WARMUP_VOLUME_EXCLUSION_PCT
+    ctx = _ctx()
+    with patch("plan.fetch_all", return_value=[]):
+        capped = plan(ctx, None, phase="accumulation", intensity_cap=lowest)
+    assert max(w.intensity_ceiling for w in capped.weekly_targets) == lowest
+    working = [{"exercise_name": "Snatch", "sets": 5, "reps": 3, "intensity_pct": float(lowest),
+                "intensity_reference": "snatch"}]
+    assert comp_reps(working) == 15                                  # the audit's weekly volume
+    assert sum(session_comp_reps(working).values()) == 15      # the validator's session volume
+    assert not is_warmup_set("snatch", lowest)
 
 
 def test_prompt_section_states_the_cap_as_a_percentage():

@@ -10,6 +10,7 @@ answered by a fake that routes on the SQL text.
 """
 
 import json
+import re
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -26,16 +27,17 @@ from shared.constants import ADVANCE_MIN_ADHERENCE_PCT
 
 def _fake_db(**answers):
     """fetch_one / fetch_all replacements keyed by a distinctive SQL fragment."""
+    program = {**(answers.get("program_row", {"maxes_snapshot": {}}) or {}),
+               **(answers.get("phase_row", {"phase": "accumulation"}) or {})}
     routes = {
         "FROM program_sessions WHERE program_id": ("one", {"cnt": answers.get("prescribed", 16)}),
         "COUNT(DISTINCT tl.session_id)": ("one", {"cnt": answers.get("completed", 12)}),
         "tle.rpe - se.rpe_target": ("all", answers.get("rpe_rows", [])),
         "tle.make_rate, se.intensity_reference": ("all", answers.get("make_rows", [])),
         "AS weekly_reps": ("all", answers.get("weekly_rows", [])),
-        "maxes_snapshot, created_at": ("one", answers.get("program_row", {"maxes_snapshot": {}})),
+        "SELECT phase, maxes_snapshot FROM generated_programs": ("one", program or None),
         "FROM athlete_maxes": ("all", answers.get("max_rows", [])),
         "tl.athlete_notes": ("all", answers.get("notes_rows", [])),
-        "SELECT phase FROM generated_programs": ("one", answers.get("phase_row", {"phase": "accumulation"})),
     }
 
     def route(kind):
@@ -76,10 +78,10 @@ def test_compute_outcome_aggregates_every_signal():
     assert out.phase_verdict["prev_phase"] == "accumulation"
 
 
-def test_compute_outcome_with_no_logs_is_all_zero_and_stable():
+def test_compute_outcome_with_no_logs_is_empty_and_stable():
     with _fake_db(prescribed=0, completed=0, program_row=None, phase_row=None):
         out = compute_outcome(7, 1, MagicMock())
-    assert out.adherence_pct == 0.0 and out.avg_rpe_deviation == 0.0 and out.avg_make_rate is None
+    assert out.adherence_pct == 0.0 and out.avg_rpe_deviation is None and out.avg_make_rate is None
     assert out.make_rate_by_lift == {} and out.maxes_delta == {} and out.athlete_feedback is None
     assert out.rpe_trend == out.make_rate_trend == "stable"
     assert out.phase_verdict["prev_phase"] is None and out.phase_verdict["next_phase"] == "accumulation"
@@ -133,7 +135,7 @@ def test_save_outcome_writes_a_validated_summary_and_commits():
     with patch.object(feedback, "execute") as execute:
         save_outcome(outcome, conn)
     sql, params = execute.call_args.args[1], execute.call_args.args[2]
-    assert "SET outcome_summary" in sql and "status = 'completed'" in sql and params[1] == 7
+    assert "SET outcome_summary" in sql and "status = 'completed'" in sql and params[-1] == 7
     summary = json.loads(params[0])
     assert summary["adherence_pct"] == 75.0 and summary["maxes_delta"] == {"Snatch": 2.5}
     assert summary["phase_verdict"]["next_phase"] == "intensification"
@@ -177,6 +179,34 @@ def test_no_make_rate_logged_is_neutral_not_zero():
     assert not low["advanced"] and "Make rate" not in low["reason"] and "Adherence" in low["reason"]
 
 
+def test_no_rpe_logged_is_unknown_not_on_target():
+    """"✓ As prescribed" stores no RPE, so a block can end without one: the
+    average is null (0.0 reads as exactly on target) and the check is skipped."""
+    makes = [{"make_rate": 0.8, "intensity_reference": "snatch"}]
+    with _fake_db(prescribed=16, completed=16, rpe_rows=[], make_rows=makes):
+        out = compute_outcome(7, 1, MagicMock())
+    assert out.avg_rpe_deviation is None and out.avg_make_rate == 0.8
+    v = out.phase_verdict
+    assert v["advanced"] and v["next_phase"] == "intensification" and v["adjustments"] == []
+    rpe = next(c for c in v["checks"] if c["metric"] == "RPE deviation")
+    assert rpe["skipped"] and rpe["passed"] and rpe["value"] is None and rpe["display"] == "not logged"
+
+    with patch.object(feedback, "execute") as execute:
+        save_outcome(out, MagicMock())
+    stored = json.loads(execute.call_args.args[2][0])
+    assert stored["avg_rpe_deviation"] is None and stored["phase_verdict"]["checks"][2]["skipped"] is True
+    _assert_verdict_matches_plan("accumulation", stored, v)
+
+    # one logged RPE is a reading again, zero included
+    with _fake_db(prescribed=16, completed=16, rpe_rows=[{"deviation": 0.0}], make_rows=makes):
+        on_target = compute_outcome(7, 1, MagicMock())
+    check = on_target.phase_verdict["checks"][2]
+    assert on_target.avg_rpe_deviation == 0.0 and not check["skipped"] and check["display"] == "+0.00"
+
+    low = _compute_phase_verdict("accumulation", ADVANCE_MIN_ADHERENCE_PCT - 10, 0.5, None)
+    assert "RPE" not in low["reason"] and not any("RPE" in a for a in low["adjustments"])
+
+
 def test_phase_verdict_statuses_and_reasons():
     adv = _compute_phase_verdict("accumulation", 90.0, 0.9, 0.2)
     assert adv["advanced"] and adv["next_phase"] == "intensification" and "advanced" in adv["reason"]
@@ -206,3 +236,56 @@ def test_compute_trend():
     assert _compute_trend([0.0, 0.0, 2.0, 2.0], invert=True) == "descending"
     assert _compute_trend([0.8, 0.8, 0.7, 0.7], threshold=0.07) == "descending"   # make-rate scale
     assert _compute_trend([0.8, 0.8, 0.79, 0.79], threshold=0.07) == "stable"
+
+
+# ── TEST-18 / BUG-74: the verdict and the next plan agree ────────────────────
+
+def _assert_verdict_matches_plan(prev_phase, summary, verdict):
+    """`plan` on the stored summary goes to the verdict's phase, and moves the
+    targets exactly when (and in the direction) the verdict says it will."""
+    from plan import _advance_phase, _apply_outcome_adjustments
+    from schemas import OutcomeSummary
+
+    where = (prev_phase, summary)
+    next_phase, _ = _advance_phase(prev_phase, OutcomeSummary.model_validate(summary), None)
+    assert verdict["next_phase"] == next_phase, where
+
+    target = {"week_number": 1, "volume_modifier": 1.0, "intensity_floor": 60.0, "intensity_ceiling": 80.0,
+              "is_deload": False}
+    got = _apply_outcome_adjustments([target], {"outcome_summary": summary})[0]
+    volume = sum(float(re.search(r"([+-]\d+)%", a).group(1)) for a in verdict["adjustments"] if a.startswith("Volume"))
+    ceiling = sum(float(re.search(r"([+-][\d.]+)%", a).group(1)) for a in verdict["adjustments"]
+                  if a.startswith("Intensity ceiling"))
+    # volume labels are whole percents, one rounding per label
+    assert abs((got["volume_modifier"] - 1.0) * 100 - volume) <= 1.5, where
+    assert abs((got["intensity_ceiling"] - 80.0) - ceiling) < 0.051, where
+
+
+def test_phase_verdict_mirrors_plan_over_a_grid():
+    for prev in (None, "general_prep", "accumulation", "intensification", "realization"):
+        for adherence in (0.0, 40.0, 69.9, 70.0, 70.1, 89.9, 90.0, 100.0):
+            for make in (None, 0.0, 0.5, 0.74, 0.75, 0.76, 0.84, 0.85, 1.0):
+                for rpe in (None, -1.0, 0.0, 1.0, 1.01, 1.5, 1.51, 3.0):
+                    summary = {"adherence_pct": adherence, "avg_make_rate": make, "avg_rpe_deviation": rpe}
+                    _assert_verdict_matches_plan(prev, summary, _compute_phase_verdict(prev, adherence, make, rpe))
+
+
+def test_stored_outcome_gives_plan_the_same_answer_at_the_threshold_edges():
+    """BUG-74: the verdict read the raw values, plan the rounded stored ones."""
+    for prescribed, completed, makes, deviations, advanced in (
+        (2500, 1749, [0.9], [0.2], True),                    # 69.96 % adherence → 70.0
+        (2500, 1748, [0.9], [0.2], False),                   # 69.92 % → 69.9
+        (10, 10, [0.746, 0.746], [0.2], True),               # make rate → 0.75
+        (10, 10, [0.744, 0.744], [0.2], False),
+        (10, 10, [0.9], [1.504, 1.504], True),               # RPE deviation → 1.50, not above it
+        (10, 10, [0.9], [1.506, 1.506], False),
+    ):
+        with _fake_db(prescribed=prescribed, completed=completed,
+                      make_rows=[{"make_rate": m, "intensity_reference": "snatch"} for m in makes],
+                      rpe_rows=[{"deviation": d} for d in deviations]):
+            out = compute_outcome(7, 1, MagicMock())
+        with patch.object(feedback, "execute") as execute:
+            save_outcome(out, MagicMock())
+        stored = json.loads(execute.call_args.args[2][0])
+        assert out.phase_verdict["advanced"] is advanced, stored
+        _assert_verdict_matches_plan("accumulation", stored, out.phase_verdict)

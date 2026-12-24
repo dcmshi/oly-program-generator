@@ -1,10 +1,9 @@
 # oly-agent/tests/test_exercise_aliases.py
 """CLEAN-1: the import vocabulary lives in shared/exercise_aliases.py and every
 name it maps to is a catalogue row. The catalogue check needs the database
-(INTEGRATION_TESTS=1) — DOG-2g mines accessories at runtime, so the migrations
+(INTEGRATION_DB=1) — DOG-2g mines accessories at runtime, so the migrations
 alone don't list the catalogue."""
 
-import os
 import sys
 from pathlib import Path
 
@@ -56,7 +55,12 @@ def test_vocabularies_moved_out_of_constants():
     assert not hasattr(c, "COMP_LIFT_AVOID_NAMES") and not hasattr(c, "NOVICE_LEVELS")
 
 
-@pytest.mark.skipif(os.environ.get("INTEGRATION_TESTS") != "1", reason="needs the database (INTEGRATION_TESTS=1)")
+# Catalogue rows that come from `mine_accessories.py`, not a migration, so a
+# freshly migrated database (CI) doesn't have them.
+_MINED_TARGETS = {"Deadlift"}
+
+
+@pytest.mark.live_db
 def test_every_alias_target_is_a_catalogue_row():
     """Renaming a catalogue row used to unmap imports silently (NULL exercise_id)."""
     from shared.config import Settings
@@ -65,7 +69,9 @@ def test_every_alias_target_is_a_catalogue_row():
     conn = get_connection(Settings().database_url)
     try:
         names = {r["name"].lower() for r in fetch_all(conn, "SELECT name FROM exercises")}
+        corpus = fetch_all(conn, "SELECT 1 FROM knowledge_chunks LIMIT 1")
     finally:
         conn.close()
-    missing = sorted(t for t in all_alias_targets() if t.lower() not in names)
+    expected = all_alias_targets() if corpus else all_alias_targets() - _MINED_TARGETS
+    missing = sorted(t for t in expected if t.lower() not in names)
     assert not missing, f"alias targets with no exercises row: {missing}"

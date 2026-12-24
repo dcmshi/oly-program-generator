@@ -1,0 +1,82 @@
+{# FEAT-18: one row per linked athlete, those needing attention first (web/roster.py) #}
+{% set trend_label = {"ascending": "↑ rising", "stable": "→ steady", "descending": "↓ falling"} %}
+<div class="overflow-x-auto">
+<table class="w-full text-sm">
+  <thead>
+    <tr class="text-left text-xs text-ink-muted border-b border-line">
+      <th scope="col" class="py-2 pr-3 font-medium">Athlete</th>
+      <th scope="col" class="hidden sm:table-cell py-2 pr-3 font-medium">Program</th>
+      <th scope="col" class="hidden sm:table-cell py-2 pr-3 font-medium">Last 14 days</th>
+      <th scope="col" class="hidden md:table-cell py-2 pr-3 font-medium">Last log</th>
+      <th scope="col" class="hidden md:table-cell py-2 pr-3 font-medium">Make rate</th>
+      <th scope="col" class="hidden md:table-cell py-2 pr-3 font-medium">RPE vs target</th>
+      <th scope="col" class="hidden lg:table-cell py-2 pr-3 font-medium">Next meet</th>
+      <th scope="col" class="py-2"><span class="sr-only">Actions</span></th>
+    </tr>
+  </thead>
+  <tbody class="divide-y divide-line">
+    {% for a in athletes %}
+    <tr class="align-top">
+      <th scope="row" class="py-3 pr-3 text-left font-normal">
+        <span class="font-medium text-ink">{{ a.name }}</span>
+        {% if acting_id == a.id %}<span class="text-xs text-amber-800">· coaching now</span>{% endif %}
+        <span class="block text-xs text-ink-muted">{{ a.level | capitalize }} · {{ a.sessions_per_week }}/week ·
+          {{ "has their own login" if a.has_login else "no login (added by you)" }}</span>
+        {% if a.program %}<span class="block sm:hidden text-xs text-ink-muted">Week {{ a.week }} of {{ a.program.duration_weeks }}{% if a.adherence %} · {{ a.adherence.pct }}% logged in 14 days{% endif %}</span>{% endif %}
+        {% if a.flags %}
+        <ul class="mt-1 space-y-0.5 text-xs font-medium text-amber-800">
+          {% for flag in a.flags %}<li>{{ flag }}</li>{% endfor %}
+        </ul>
+        {% endif %}
+      </th>
+      <td class="hidden sm:table-cell py-3 pr-3">
+        {% if a.program %}{{ a.program.name }}
+        <span class="block text-xs text-ink-muted">Week {{ a.week }} of {{ a.program.duration_weeks }}</span>
+        {% else %}<span class="text-ink-faint">none active</span>{% endif %}
+      </td>
+      <td class="hidden sm:table-cell py-3 pr-3 whitespace-nowrap">
+        {% if a.adherence %}{{ a.adherence.pct }}%
+        <span class="block text-xs text-ink-muted">{{ a.adherence.logged }}/{{ a.adherence.prescribed }} sessions</span>
+        {% elif a.program %}<span class="text-ink-faint">none due</span>
+        {% else %}<span class="text-ink-faint">—</span>{% endif %}
+      </td>
+      <td class="hidden md:table-cell py-3 pr-3 whitespace-nowrap">
+        {% if a.last_log %}{{ a.last_log | fmt_date }}{% else %}<span class="text-ink-faint">never</span>{% endif %}
+      </td>
+      <td class="hidden md:table-cell py-3 pr-3 whitespace-nowrap">
+        {% if a.make_rate %}{{ (a.make_rate.avg * 100) | round | int }}%
+        {% if a.make_rate.trend %}<span class="block text-xs text-ink-muted">{{ trend_label[a.make_rate.trend] }}</span>{% endif %}
+        {% else %}<span class="text-ink-faint">{{ 'not logged' if a.program else '—' }}</span>{% endif %}
+      </td>
+      <td class="hidden md:table-cell py-3 pr-3 whitespace-nowrap">
+        {% if a.rpe %}{{ '%+.1f' | format(a.rpe.avg) }}
+        {% if a.rpe.trend %}<span class="block text-xs text-ink-muted">{{ trend_label[a.rpe.trend] }}</span>{% endif %}
+        {% else %}<span class="text-ink-faint">{{ 'not logged' if a.program else '—' }}</span>{% endif %}
+      </td>
+      <td class="hidden lg:table-cell py-3 pr-3">
+        {% if a.meet %}{{ a.meet.date | fmt_date }}
+        <span class="block text-xs text-ink-muted">{% if a.meet.name %}{{ a.meet.name }} · {% endif %}{% if a.meet.days == 0 %}today{% elif a.meet.weeks %}{{ a.meet.weeks }} week{{ 's' if a.meet.weeks != 1 }} out{% else %}{{ a.meet.days }} day{{ 's' if a.meet.days != 1 }} out{% endif %}</span>
+        {% else %}<span class="text-ink-faint">—</span>{% endif %}
+      </td>
+      <td class="py-3">
+        <div class="flex flex-wrap items-center justify-end gap-2">
+          {% if acting_id != a.id %}
+          <form method="post" action="/coach/switch">
+            <input type="hidden" name="athlete_id" value="{{ a.id }}">
+            <button type="submit" class="btn-primary btn-sm">Coach {{ a.name.split(' ')[0] }}</button>
+          </form>
+          {% endif %}
+          {# the name goes through an auto-escaped data attribute, never into inline JS #}
+          <form method="post" action="/coach/remove" onsubmit="return confirm(this.dataset.confirm)"
+                data-confirm="{{ ('Delete ' ~ a.name ~ ' and all their programs and logs? This cannot be undone.') if (a.origin == 'created' and not a.has_login) else ('Remove ' ~ a.name ~ ' from your list? Their account and data stay.') }}">
+            <input type="hidden" name="athlete_id" value="{{ a.id }}">
+            <button type="submit" class="btn-danger btn-sm">{{ "Delete" if (a.origin == 'created' and not a.has_login) else "Remove" }}</button>
+          </form>
+        </div>
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</div>
+<p class="text-xs text-ink-muted">Last 14 days: of the sessions that fell due, how many were logged. Make rate (competition lifts) and RPE cover the active program so far; the trend is over the latest entries.</p>

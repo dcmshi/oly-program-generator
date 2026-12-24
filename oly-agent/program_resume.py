@@ -3,20 +3,19 @@
 Resuming a stopped generation (RESUME-1), split out of orchestrator.py
 (REFAC-1): the plan snapshot stored in `generation_params.resume`, reading it
 back, and reopening the draft (keep the saved sessions, delete the empty ones,
-total the spend so far). The orchestrator re-exports these under their old
-underscored names.
+total the spend so far).
 """
 
 import dataclasses
 import json
 import logging
 from dataclasses import asdict
-from decimal import Decimal
 
 from max_test import MAX_TEST_LABEL
 from models import ProgramPlan, SessionTemplate, WeekTarget
+from program_audit import attach_complex_definitions, load_final_attempts
 
-from shared.db import execute, fetch_all
+from shared.db import execute, fetch_all, plain_row
 
 logger = logging.getLogger(__name__)
 
@@ -80,8 +79,10 @@ def load_resume(conn, program_id: int, athlete_id: int) -> dict:
 
 def load_saved_sessions(conn, program_id: int) -> tuple[dict, dict | None, list[int]]:
     """(saved sessions by (week, day), the max-test session or None, ids of the
-    sessions stored empty). Read-only; shared by the resume and FEAT-1's
-    single-session regenerate."""
+    sessions stored empty). Read-only; shared by the resume, FEAT-1's
+    single-session regenerate and the audit repair. A saved complex carries its
+    definition as `complex`, as a freshly generated one does, so the replay
+    counts its components (BUG-27)."""
     sessions = fetch_all(conn, "SELECT id, week_number, day_number, session_label, focus_area FROM program_sessions "
                                "WHERE program_id = %s ORDER BY week_number, day_number, id", (program_id,))
     exercises = fetch_all(conn, """
@@ -90,8 +91,8 @@ def load_saved_sessions(conn, program_id: int) -> tuple[dict, dict | None, list[
     by_session: dict[int, list[dict]] = {}
     for ex in exercises:
         by_session.setdefault(ex["session_id"], []).append(
-            {k: (float(v) if isinstance(v, Decimal) else v)     # numeric columns arrive as Decimal
-             for k, v in ex.items() if k not in ("id", "session_id", "created_at")})
+            plain_row({k: v for k, v in ex.items() if k not in ("id", "session_id", "created_at")}))
+    attach_complex_definitions(conn, [ex for exs in by_session.values() for ex in exs], fetch=fetch_all)
     saved: dict[tuple[int, int], dict] = {}
     max_test, empty = None, []
     for s in sessions:
@@ -109,8 +110,13 @@ def load_saved_sessions(conn, program_id: int) -> tuple[dict, dict | None, list[
 def reopen_draft(conn, program_id: int) -> tuple[dict, dict | None, float]:
     """(saved sessions by (week, day), the max-test session or None, spend so
     far). Sessions stored empty (generation failed) are deleted so they are
-    generated again; a training log on one is detached first (DOG-2j)."""
+    generated again; a training log on one is detached first (DOG-2j). A saved
+    session whose final attempt was flagged carries `flagged` (BUG-80)."""
     saved, max_test, empty = load_saved_sessions(conn, program_id)
+    for attempt in load_final_attempts(conn, program_id, fetch=fetch_all):
+        slot = (attempt["week_number"], attempt["day_number"])
+        if attempt["outcome"] == "flagged" and slot in saved:
+            saved[slot]["flagged"] = True       # the replay lists it for review again (BUG-80)
     if empty:
         # Every empty session is regenerated, so every one must go: a kept row
         # would collide with the regenerated one on UNIQUE(program_id, week,

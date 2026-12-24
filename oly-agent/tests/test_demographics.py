@@ -47,7 +47,7 @@ def _ctx(**demo):
 
 def _plan():
     return ProgramPlan(phase="accumulation", duration_weeks=4, sessions_per_week=4, deload_week=4,
-                       weekly_targets=[], session_templates=[], active_principles=[], supporting_chunks=[])
+                       weekly_targets=[], session_templates=[], active_principles=[])
 
 
 _TMPL = SessionTemplate(1, "Snatch + Squat", "snatch", ["squat"], 0.30)
@@ -108,14 +108,13 @@ def test_assess_populates_demographics_on_context():
 
 def _prompt(ctx):
     retrieval = RetrievalContext(
-        fault_exercises={}, template_references=[], programming_rationale=[],
+        fault_exercises={}, template_references=[],
         fault_correction_chunks=[], available_substitutions={}, active_principles=[],
-        prilepin_targets={}, available_exercises=[],
+        available_exercises=[],
     )
     return build_session_prompt(
-        ctx, _WEEK, _TMPL, retrieval, week_number=1, duration_weeks=4,
-        already_prescribed=[], session_rep_target=6, cumulative_comp_reps=0,
-        phase="accumulation", context_chunks=[],
+        ctx, _plan(), _WEEK, _TMPL, retrieval,
+        already_prescribed=[], session_rep_target=6, cumulative_comp_reps=0, context_chunks=[],
     )
 
 

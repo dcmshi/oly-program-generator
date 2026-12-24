@@ -33,11 +33,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from shared.constants import GOLDEN_GRADE_BATCH_V2, JUDGE_V2_MAX_TOKENS
 from shared.llm import (
-    billed_cost,
     create_message_with_retries,
-    estimate_cost,
     json_schema_kwargs,
     message_text,
+    response_cost,
     schema_from_model,
     thinking_kwargs,
 )
@@ -163,13 +162,8 @@ class JudgeCost:
         self.calls = 0
 
     def add(self, response, model: str) -> None:
-        usage = getattr(response, "usage", None)
         self.calls += 1
-        if usage is None:
-            return
-        billed = billed_cost(usage)
-        self.usd += billed if billed is not None else estimate_cost(
-            getattr(usage, "input_tokens", 0) or 0, getattr(usage, "output_tokens", 0) or 0, model)
+        self.usd += response_cost(response, model)[0]
 
 
 def grade_candidates_v2(client, model: str, query: str, candidates: list[dict],

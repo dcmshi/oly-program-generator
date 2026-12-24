@@ -25,6 +25,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from complexes import counts_as_competition_lift
+from exercise_rows import kg_for
 from phase_progression import compute_load_deltas
 
 from shared.constants import (
@@ -32,7 +34,7 @@ from shared.constants import (
     MIDBLOCK_ADAPT_MIN_INTENSITY_PCT,
     MIDBLOCK_ADAPT_MIN_LOGGED_SESSIONS,
 )
-from shared.exercise_mapping import is_competition_lift, is_warmup_set
+from shared.exercise_mapping import is_warmup_set
 from shared.formulas import round_kg
 
 
@@ -61,18 +63,12 @@ class Adaptation:
     volume_delta: float                  # fraction of sets, ≤ 0
     labels: list[str] = field(default_factory=list)
     logged_sessions: int = 0
-    avg_rpe_deviation: float = 0.0
-    avg_make_rate: float | None = None
+    avg_rpe_deviation: float | None = None    # None: no RPE logged
+    avg_make_rate: float | None = None        # None: no make rate logged
 
 
 def _f(v) -> float | None:
     return float(v) if v is not None else None
-
-
-def _kg(maxes: dict[str, float], ref: str | None, pct: float | None) -> float | None:
-    if not ref or pct is None or ref not in maxes:
-        return None
-    return round_kg(maxes[ref] * pct / 100)
 
 
 def _changed(a: float | None, b: float | None) -> bool:
@@ -91,7 +87,7 @@ def redose_for_maxes(rows: list[dict], maxes: dict[str, float]) -> list[RowChang
     for r in rows:
         pct = _f(r.get("intensity_pct"))
         old_kg = _f(r.get("absolute_weight_kg"))
-        new_kg = _kg(maxes, r.get("intensity_reference"), pct)
+        new_kg = kg_for(maxes, r.get("intensity_reference"), pct)
         if new_kg is None or not (old_kg is None or _changed(old_kg, new_kg)):
             continue
         out.append(RowChange(
@@ -108,12 +104,13 @@ def adaptation_from_logs(rpe_deviations: list[float], make_rates: list[float],
 
     ``rpe_deviations`` are logged RPE − target per exercise; ``make_rates`` the
     competition-lift make rates (0–1) — both only from logs after the last
-    adaptation. Adherence is not judged mid-block (it is the next block's
-    business), so it is passed as met.
+    adaptation. Either can be empty: that signal is then unknown (None), not
+    "on target", and the other alone decides. Adherence is not judged mid-block
+    (it is the next block's business), so it is passed as met.
     """
     if logged_sessions < MIDBLOCK_ADAPT_MIN_LOGGED_SESSIONS:
         return None
-    avg_rpe = sum(rpe_deviations) / len(rpe_deviations) if rpe_deviations else 0.0
+    avg_rpe = sum(rpe_deviations) / len(rpe_deviations) if rpe_deviations else None
     avg_make = sum(make_rates) / len(make_rates) if make_rates else None
     vol, intensity, labels = compute_load_deltas(ADVANCE_MIN_ADHERENCE_PCT, avg_make, avg_rpe)
     vol, intensity = min(vol, 0.0), min(intensity, 0.0)
@@ -121,7 +118,8 @@ def adaptation_from_logs(rpe_deviations: list[float], make_rates: list[float],
     if vol == 0.0 and intensity == 0.0:
         return None
     return Adaptation(intensity_delta=intensity, volume_delta=vol, labels=labels,
-                      logged_sessions=logged_sessions, avg_rpe_deviation=round(avg_rpe, 2),
+                      logged_sessions=logged_sessions,
+                      avg_rpe_deviation=round(avg_rpe, 2) if avg_rpe is not None else None,
                       avg_make_rate=round(avg_make, 2) if avg_make is not None else None)
 
 
@@ -138,7 +136,9 @@ def apply_adaptation(rows: list[dict], maxes: dict[str, float],
     for r in rows:
         ref = r.get("intensity_reference")
         pct = _f(r.get("intensity_pct"))
-        if not is_competition_lift(r.get("exercise_name"), ref) or pct is None:
+        # A complex is judged by its components (`complex` attached by the
+        # caller), never by its name — "Snatch + Overhead Squat" (BUG-27).
+        if not counts_as_competition_lift(r) or pct is None:
             continue
         if is_warmup_set(ref, pct):
             continue
@@ -148,7 +148,7 @@ def apply_adaptation(rows: list[dict], maxes: dict[str, float],
         sets = int(r["sets"])
         new_sets = max(1, round(sets * (1 + adaptation.volume_delta))) if adaptation.volume_delta < 0 else sets
         old_kg = _f(r.get("absolute_weight_kg"))
-        new_kg = _kg(maxes, ref, new_pct)
+        new_kg = kg_for(maxes, ref, new_pct)
         if new_kg is None and old_kg is not None and pct:
             new_kg = round_kg(old_kg * new_pct / pct)
         if new_pct == pct and new_sets == sets and not _changed(old_kg, new_kg):

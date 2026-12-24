@@ -4,7 +4,7 @@ Tests for phase_profiles.py — build_weekly_targets().
 
 No DB or API keys needed.
 
-Run: python tests/test_phase_profiles.py
+Run: PYTHONUTF8=1 uv run pytest tests/test_phase_profiles.py
 """
 
 import sys
@@ -225,70 +225,6 @@ def test_get_session_templates_all_have_required_keys():
                     failures.append(f"{n}-day template missing key '{key}'")
     if failures:
         raise AssertionError("; ".join(failures))
-
-
-# ── Runner ────────────────────────────────────────────────────
-
-TESTS = [
-    ("Default duration produces correct week count", test_default_duration_week_count),
-    ("Week numbers are sequential from 1", test_week_numbers_sequential),
-    ("Deload week is flagged is_deload=True (last week)", test_deload_week_flagged),
-    ("Intensification has no deload week", test_intensification_no_deload),
-    ("Extended no-deload phase stays deload-free (A-L7)", test_extended_no_deload_phase_stays_deload_free),
-    ("intensity_ceiling never exceeds 100%", test_intensity_ceiling_never_exceeds_100),
-    ("intensity_floor always < intensity_ceiling", test_floor_always_below_ceiling),
-    ("Beginner intensity lower than intermediate", test_level_beginner_lower_intensity),
-    ("Elite intensity >= intermediate (up to cap)", test_level_elite_higher_intensity),
-    ("volume_modifier is always positive", test_volume_modifier_positive),
-    ("Extended duration adds correct number of weeks", test_extended_duration_adds_weeks),
-    ("Extended duration: deload is still last", test_extended_duration_deload_last),
-    ("Shortened duration: correct week count", test_shortened_duration_correct_count),
-    ("Shortened duration: deload still last", test_shortened_duration_deload_last),
-    ("reps_per_set_range is always [low, high]", test_reps_per_set_range_is_pair),
-    ("Realization peak intensity >= 90%", test_realization_high_intensity),
-    # T9: get_session_templates
-    ("get_session_templates: exact match 3", test_get_session_templates_exact_3),
-    ("get_session_templates: exact match 4", test_get_session_templates_exact_4),
-    ("get_session_templates: exact match 5", test_get_session_templates_exact_5),
-    ("get_session_templates: fallback to 2 when sessions=1", test_get_session_templates_fallback_below_minimum),
-    ("get_session_templates: fallback to 6 when sessions=7", test_get_session_templates_fallback_above_maximum),
-    ("get_session_templates: all templates have required keys", test_get_session_templates_all_have_required_keys),
-]
-
-
-def main():
-    failures = []
-    results = []
-    for name, fn in TESTS:
-        try:
-            fn()
-            ok, msg = True, ""
-            results.append((name, ok, msg))
-            if not ok:
-                failures.append(name)
-        except Exception as e:
-            results.append((name, False, str(e)))
-            failures.append(name)
-
-    print(f"\n{'='*50}")
-    print("PHASE PROFILES — Test Results")
-    print(f"{'='*50}")
-    for name, ok, msg in results:
-        status = "✓" if ok else "✗"
-        print(f"  {status} {name}" + (f"\n      {msg}" if not ok else ""))
-
-    total = len(TESTS)
-    passed = total - len(failures)
-    print(f"\n{passed}/{total} passed")
-    if failures:
-        print("\nFailed:")
-        for f in failures:
-            print(f"  - {f}")
-        sys.exit(1)
-
-
-if __name__ == "__main__":
-    main()
 
 
 def test_session_layouts_cover_2_to_6_days_and_shares_sum_to_one():

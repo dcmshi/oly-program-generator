@@ -4,7 +4,7 @@ Tests for web query/job helpers touched by the web LOW batch:
   - W-L4: get_job_status reads ownership from the job's embedded args
   - W-L6: _representative_reps_per_set (prescribed volume basis)
   - W-L7: _parse_log_date clamping
-  - W-INFO: prefillExercise uses data-* attributes, not JS-string interpolation
+  - W-INFO: exercise names reach scripts as data-* attributes, not JS strings
 
 Run: PYTHONUTF8=1 uv run pytest tests/test_web_queries.py
 """
@@ -294,15 +294,20 @@ def test_create_exercise_log_defaults_blank_sets_and_weight():
     assert params[3] == 2, "sets default should follow the reps entries"
 
 
+_STORED_ENTRY = {"exercise_name": "Plank", "prescribed_weight_kg": None, "session_exercise_id": None, "weight_kg": 0,
+                 "make_rate": None, "reps_per_set": None, "video_url": None, "sets": None}
+
+
 def test_update_exercise_log_defaults_blank_sets_and_weight():
     from web.queries import log_session as lsq
     captured = {}
 
     async def fake_execute(conn, sql, *params):
-        captured["sql"], captured["params"] = sql, params
+        if "UPDATE" in sql:
+            captured["sql"], captured["params"] = sql, params
 
     async def fake_fetch_one(conn, sql, *params):
-        return {"prescribed_weight_kg": None, "session_exercise_id": None}
+        return _STORED_ENTRY
 
     form = {"exercise_name": "Plank", "reps_per_set": "", "sets_completed": "", "weight_kg": ""}
     with patch("web.async_db.async_execute", fake_execute), \
@@ -359,7 +364,7 @@ def test_a_time_limited_run_is_continued_on_the_same_draft():
     assert result["continued_job_id"] == "j2"
     args, kwargs = ctx["redis"].enqueue_job.call_args
     assert args == ("run_generation", 1)
-    assert kwargs == {"request_id": "r1", "resume_program_id": 42, "chain": 1, "progress": 9}
+    assert kwargs == {"request_id": "r1", "resume_program_id": 42, "chain": 1, "progress": 9, "account_id": None}
     ctx["redis"].set.assert_awaited_with("gen_inflight:1", "j2", ex=jobs.INFLIGHT_TTL_SECONDS)   # guard handed over
 
 
@@ -529,6 +534,210 @@ def test_job_status_terminal_clears_inflight():
         result = asyncio.run(jobs.get_job_status("jid", 7))
     assert result["status"] == "done"
     pool.delete.assert_awaited_with("gen_inflight:7")
+
+
+# ── BUG-39: the guard is held while the job is queued or running ─────────────
+
+class _FakeRedis:
+    """The few Redis commands the guard uses, with the TTL each key was set
+    with, plus arq's `enqueue_job`."""
+
+    def __init__(self, **keys):
+        self.store = dict(keys)
+        self.ttl: dict[str, int | None] = {}
+        self.sets: list[tuple] = []
+        self.enqueued: list[tuple] = []
+        self.next_job_id = "j2"
+
+    async def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.store:
+            return None
+        self.store[key], self.ttl[key] = value, ex
+        self.sets.append((key, value, ex))
+        return True
+
+    async def get(self, key):
+        value = self.store.get(key)
+        return value.encode() if isinstance(value, str) else value
+
+    async def delete(self, key):
+        return 1 if self.store.pop(key, None) is not None else 0
+
+    async def enqueue_job(self, *args, **kwargs):
+        self.enqueued.append((args, kwargs))
+        return MagicMock(job_id=self.next_job_id)
+
+
+_GUARD = "gen_inflight:1"
+
+
+def test_a_queued_job_cannot_outlive_its_guard():
+    """The TTL ran 660 s from enqueue while the single worker served every
+    athlete in turn: a job queued behind two 10-minute runs lost its guard."""
+    import web.worker as worker
+    from arq.constants import expires_extra_ms
+    redis = _FakeRedis()
+    redis.next_job_id = "j1"
+    with patch.object(jobs, "_arq_pool", redis):
+        assert asyncio.run(jobs.submit_generation(1)) == "j1"
+        redis.next_job_id = "j9"
+        assert asyncio.run(jobs.submit_session_regeneration(2, 5, 1, 1)) == "j9"
+    assert redis.store[_GUARD] == "j1" and redis.store["gen_inflight:2"] == "j9"
+    for key in (_GUARD, "gen_inflight:2"):
+        assert redis.ttl[key] == jobs.INFLIGHT_TTL_SECONDS
+    assert jobs.INFLIGHT_TTL_SECONDS * 1000 >= expires_extra_ms          # as long as arq keeps a queued job
+    assert jobs.INFLIGHT_TTL_SECONDS >= 20 * worker.JOB_TIMEOUT_SECONDS
+    # the running TTL outlasts a job and several missed refreshes
+    assert jobs.INFLIGHT_RUNNING_TTL_SECONDS > worker.JOB_TIMEOUT_SECONDS
+    assert jobs.INFLIGHT_RUNNING_TTL_SECONDS >= 3 * jobs.INFLIGHT_REFRESH_SECONDS
+
+
+def test_the_worker_holds_the_guard_while_the_job_runs_and_releases_it():
+    import web.worker as worker
+    for outcome in (42, None, RuntimeError("boom")):
+        # the queued guard expired (or was never stamped): the worker re-stamps it
+        redis = _FakeRedis()
+        seen = {}
+
+        def fake_run(*a, _redis=redis, _seen=seen, _outcome=outcome, **kw):
+            _seen["held"], _seen["ttl"] = _redis.store.get(_GUARD), _redis.ttl.get(_GUARD)
+            if isinstance(_outcome, Exception):
+                raise _outcome
+            return _outcome
+
+        with patch("orchestrator.run", side_effect=fake_run):
+            try:
+                asyncio.run(worker.run_generation({"redis": redis, "job_id": "j1"}, 1))
+            except RuntimeError:
+                assert isinstance(outcome, RuntimeError)
+        assert seen == {"held": "j1", "ttl": jobs.INFLIGHT_RUNNING_TTL_SECONDS}, outcome
+        assert _GUARD not in redis.store, f"guard must be released when the job ends ({outcome!r})"
+
+
+def test_the_guard_is_released_when_arq_cancels_the_job():
+    """job_timeout / a worker shutdown cancels the coroutine: still released."""
+    import web.worker as worker
+    redis = _FakeRedis()
+
+    async def scenario():
+        async def never(*a):
+            await asyncio.sleep(3600)
+
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "run_in_executor", side_effect=never):
+            task = asyncio.ensure_future(worker.run_generation({"redis": redis, "job_id": "j1"}, 1))
+            await asyncio.sleep(0.01)
+            assert redis.store[_GUARD] == "j1"
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+    assert _GUARD not in redis.store
+
+
+def test_the_running_guard_is_refreshed():
+    import time as _time
+
+    import web.worker as worker
+    redis = _FakeRedis()
+    with patch.object(jobs, "INFLIGHT_REFRESH_SECONDS", 0.01), \
+         patch("orchestrator.run", side_effect=lambda *a, **kw: _time.sleep(0.2) or 42):
+        asyncio.run(worker.run_generation({"redis": redis, "job_id": "j1"}, 1))
+    stamps = [s for s in redis.sets if s == (_GUARD, "j1", jobs.INFLIGHT_RUNNING_TTL_SECONDS)]
+    assert len(stamps) >= 3, f"start stamp + refreshes expected, got {len(stamps)}"
+    assert _GUARD not in redis.store
+
+
+def test_a_continued_run_hands_the_guard_to_the_next_job():
+    """GEN-4: the finishing job must not release the guard its continuation holds."""
+    import web.worker as worker
+    redis = _FakeRedis()
+    with patch("orchestrator.run", return_value=42), \
+         patch("web.worker._continuation_state", return_value=(True, 9)):
+        result = asyncio.run(worker.run_generation({"redis": redis, "job_id": "j1"}, 1))
+    assert result["continued_job_id"] == "j2"
+    assert redis.store[_GUARD] == "j2" and redis.ttl[_GUARD] == jobs.INFLIGHT_TTL_SECONDS   # queued again
+
+
+def test_a_finishing_job_leaves_another_jobs_guard_alone():
+    import web.worker as worker
+    redis = _FakeRedis()
+
+    def fake_run(*a, **kw):
+        redis.store[_GUARD] = "newer"      # e.g. the guard was taken over meanwhile
+        return 42
+
+    with patch("orchestrator.run", side_effect=fake_run):
+        asyncio.run(worker.run_generation({"redis": redis, "job_id": "j1"}, 1))
+    assert redis.store[_GUARD] == "newer"
+
+
+def test_a_regenerate_holds_and_releases_the_guard_too():
+    import web.worker as worker
+    redis = _FakeRedis()
+    seen = {}
+
+    def fake_regen(*a, **kw):
+        seen["held"] = redis.store.get(_GUARD)
+        return {"ok": True, "status": "ok"}
+
+    with patch("session_regen.regenerate_session", side_effect=fake_regen):
+        result = asyncio.run(worker.run_session_regeneration({"redis": redis, "job_id": "j5"}, 1, 9, 2, 3))
+    assert result["regen"]["ok"] and seen["held"] == "j5" and _GUARD not in redis.store
+
+
+def test_a_redis_outage_never_fails_the_job_over_its_guard():
+    import web.worker as worker
+    redis = MagicMock()
+    redis.set = AsyncMock(side_effect=ConnectionError("down"))
+    redis.get = AsyncMock(side_effect=ConnectionError("down"))
+    with patch("orchestrator.run", return_value=42):
+        result = asyncio.run(worker.run_generation({"redis": redis, "job_id": "j1"}, 1))
+    assert result["program_id"] == 42
+
+
+def test_submit_checks_a_held_guard_against_its_job():
+    """A guard whose job is still queued or running blocks; one whose job arq
+    no longer has in flight (a failed release, an expired job) is taken over."""
+    from arq.jobs import JobStatus
+    for status, blocked in ((JobStatus.queued, True), (JobStatus.deferred, True), (JobStatus.in_progress, True),
+                            (JobStatus.complete, False), (JobStatus.not_found, False)):
+        redis = _FakeRedis(**{_GUARD: "old"})
+        with patch.object(jobs, "_arq_pool", redis), \
+             patch("arq.jobs.Job", return_value=_fake_job(args=[1], status=status)):
+            if blocked:
+                with pytest.raises(jobs.GenerationInFlightError):
+                    asyncio.run(jobs.submit_generation(1))
+                assert redis.store[_GUARD] == "old" and not redis.enqueued, status
+            else:
+                assert asyncio.run(jobs.submit_generation(1)) == "j2", status
+                assert redis.store[_GUARD] == "j2" and len(redis.enqueued) == 1, status
+
+
+def test_submit_never_takes_over_on_a_guess():
+    """An unstamped guard (another submit mid-enqueue) or a failed status
+    lookup counts as in flight — never a second paid job."""
+    lookup_failed = MagicMock()
+    lookup_failed.status = AsyncMock(side_effect=ConnectionError("down"))
+    for held, job in (("1", _fake_job(args=[1])), ("old", lookup_failed)):
+        redis = _FakeRedis(**{_GUARD: held})
+        with patch.object(jobs, "_arq_pool", redis), patch("arq.jobs.Job", return_value=job):
+            with pytest.raises(jobs.GenerationInFlightError):
+                asyncio.run(jobs.submit_session_regeneration(1, 5, 1, 1))
+        assert redis.store[_GUARD] == held and not redis.enqueued
+
+
+def test_generation_running_while_the_job_waits_in_the_queue():
+    """BUG-10's delete guard reads this: a queued job must count as running."""
+    from arq.jobs import JobStatus
+    redis = _FakeRedis()
+    with patch.object(jobs, "_arq_pool", redis):
+        redis.next_job_id = "j1"
+        asyncio.run(jobs.submit_generation(1))
+        with patch("arq.jobs.Job", return_value=_fake_job(args=[1], status=JobStatus.queued)):
+            assert asyncio.run(jobs.generation_running(1)) is True
+        assert asyncio.run(jobs.get_inflight_job_id(1)) == "j1"
 
 
 # ── WEB-L12: exercise_name must respect VARCHAR(200) NOT NULL ────────────────
@@ -726,9 +935,9 @@ def _promote(weight_kg, make_rate=None, current=None, log_date=date(2030, 3, 4))
     write = AsyncMock()
     with patch("web.async_db.async_fetch_one", fake_fetch_one), \
          patch("web.queries.program._write_athlete_max", write):
-        promoted = asyncio.run(lsq.maybe_promote_max(
+        attempt = asyncio.run(lsq.maybe_promote_max(
             MagicMock(), 1, 9, weight_kg, log_date, make_rate=make_rate))
-    return promoted, (write.call_args if write.called else None)
+    return attempt is not None and attempt.promoted,(write.call_args if write.called else None)
 
 
 def test_promote_max_dates_the_row_with_the_log_date():
@@ -776,12 +985,12 @@ def test_log_bounds_mirror_the_form():
 
 def test_update_exercise_log_bounds_rpe_and_make_rate():
     from web.queries import log_session as lsq
-    captured, fake = _capture_async()
-    with patch("web.async_db.async_execute", fake), \
-         patch("web.async_db.async_fetch_one",
-               AsyncMock(return_value={"prescribed_weight_kg": None, "session_exercise_id": None})):
+    execute = AsyncMock()
+    with patch("web.async_db.async_execute", execute), \
+         patch("web.async_db.async_fetch_one", AsyncMock(return_value=_STORED_ENTRY)):
         asyncio.run(lsq.update_exercise_log(MagicMock(), 5, {"rpe": "11", "make_rate": "999"}, 10))
-    assert captured["params"][3] is None and captured["params"][4] is None
+    params = execute.await_args_list[0].args[2:]                    # the UPDATE; then the old sets go
+    assert params[3] is None and params[4] is None
 
 
 def test_dashboard_countdown_and_warnings_use_the_athletes_today():
@@ -929,15 +1138,15 @@ def test_worker_never_retries_a_generation():
     assert kwargs["retry_jobs"] is False
 
 
-# ── W-INFO: prefillExercise uses data-* attributes ───────────────────────────
+# ── W-INFO: an exercise name reaches the script through a data-* attribute ───
 
-def test_prefill_uses_data_attributes_not_js_string():
-    tpl = (Path(__file__).parent.parent / "web" / "templates" / "partials"
-           / "exercise_log_section.html").read_text(encoding="utf-8")
-    assert "onclick=\"prefillExercise(this)\"" in tpl
-    assert "data-name=" in tpl
-    # the old JS-string interpolation form must be gone
-    assert "prefillExercise('" not in tpl
+def test_the_log_page_passes_names_as_data_attributes_not_js_strings():
+    """A name with a quote broke out of the old onclick="prefill('…')". The log
+    page's rows carry no inline handler; the rest timer reads data-rest-name."""
+    partials = Path(__file__).parent.parent / "web" / "templates" / "partials"
+    for name in ("exercise_log_section", "exercise_log_entry", "log_row", "log_extras", "log_finish", "log_fields"):
+        assert "onclick" not in (partials / f"{name}.html").read_text(encoding="utf-8"), name
+    assert 'data-rest-name="{{ row.exercise_name }}"' in (partials / "log_row.html").read_text(encoding="utf-8")
 
 
 # ── FE-L5: the Warmup badge must key off structure, not prose ────────────────
@@ -974,7 +1183,7 @@ def test_warmup_set_handles_missing_and_junk_intensity():
 def test_get_program_weeks_tags_warmup_rows():
     """The template just reads ex.is_warmup, so the query has to set it."""
     from web.queries.program import get_program_weeks
-    sessions = [{"id": 1, "week_number": 1, "day_number": 1, "session_label": "Snatch Day",
+    sessions = [{"id": 1, "program_id": 1, "week_number": 1, "day_number": 1, "session_label": "Snatch Day",
                  "estimated_duration_minutes": 60, "focus_area": "snatch", "log_id": None}]
     exercises = [
         {"session_id": 1, "exercise_order": 1, "exercise_name": "Snatch", "sets": 2, "reps": 3,
@@ -1144,6 +1353,33 @@ def test_themed_pairs_clear_aa():
     assert not failures, "accent pairs below 4.5:1: " + "; ".join(failures)
 
 
+def test_small_accent_text_clears_aa():
+    """UX-53: the pairs build_palette audits all pass, its palette is the one in
+    the config, and no template prints text in a shade that fails on every surface."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("build_palette", _WEB / "tailwind" / "build_palette.py")
+    bp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bp)
+    failures = [f"text-{fg} on {bg} = {ratio:.2f}:1" for fg, bg, ratio in bp.audit() if ratio < bp.AA_TEXT]
+    assert not failures, "; ".join(failures)
+    p = _palette()
+    for token, value in bp.SURFACES.items():
+        assert p[token].lower() == value.lower(), f"{token} drifted from tailwind.config.js"
+    weak = re.compile(r"(?<![:\w-])text-(?:amber-[456]00|red-[45]00|green-[456]00|blue-[45]00|yellow-600)\b")
+    found = {f"{t.name}: {m}" for t in (_WEB / "templates").rglob("*.html") for m in weak.findall(t.read_text(encoding="utf-8"))}
+    assert not found, f"accent text below AA: {sorted(found)}"
+
+
+def test_date_and_phase_filters():
+    """UX-64 / UX-65."""
+    from datetime import date, datetime
+
+    from web.app import _fmt_date, _phase_label
+    assert _fmt_date(date(2026, 1, 5)) == _fmt_date(datetime(2026, 1, 5, 9)) == _fmt_date("2026-01-05") == "5 Jan 2026"
+    assert _fmt_date(None) == "—" and _fmt_date("soon") == "soon"
+    assert _phase_label("general_prep") == "General prep" and _phase_label(None) == "—"
+
+
 # ── FE-L2: one compiled stylesheet, no overrides, no inline handlers ──────────
 
 def test_no_important_overrides_anywhere():
@@ -1160,7 +1396,7 @@ def test_templates_carry_no_palette_of_their_own():
     tpl_dir = _WEB / "templates"
     for name in ("base.html", "login.html", "setup.html", "error.html"):
         text = (tpl_dir / name).read_text(encoding="utf-8")
-        assert "/static/tailwind.css" in text, f"{name} does not load the compiled CSS"
+        assert "/static/tailwind.css" in text or "static_url('tailwind.css')" in text, f"{name} does not load the compiled CSS"
         assert "--text-sec" not in text and "--navy" not in text, \
             f"{name} still defines its own palette"
     # program.html keeps a page-specific @media print block, and share_page.html
@@ -1210,8 +1446,8 @@ def test_nav_menu_closes_on_outside_click_and_escape():
 
 _FORM_TEMPLATES = [
     "profile.html", "setup.html", "log_session.html", "login.html",
-    "partials/exercise_log_section.html", "partials/exercise_log_entry.html",
-    "partials/maxes_table.html", "partials/weight_class_select.html",
+    "partials/log_fields.html", "partials/log_extras.html", "partials/log_finish.html",
+    "partials/maxes_table.html","partials/weight_class_select.html",
 ]
 
 _LABEL = re.compile(r"<label\b(?![^>]*\bfor=)[^>]*>((?:(?!</?label)[\s\S])*?)</label>")
@@ -1234,40 +1470,36 @@ def test_every_label_is_associated_with_a_control():
 
 
 def test_repeated_row_ids_are_scoped_per_row():
-    """exercise_log_entry.html renders once per logged exercise and shares field
-    names with the add-exercise form, so name-based ids would collide."""
-    tpl = (Path(__file__).parent.parent / "web" / "templates" / "partials"
-           / "exercise_log_entry.html").read_text(encoding="utf-8")
-    for field in ("sets", "reps", "weight", "rpe", "make-rate", "notes"):
-        assert f'id="tle-{{{{ tle.id }}}}-{field}"' in tpl, f"{field} id is not row-scoped"
+    """log_fields.html renders once per prescribed row, logged entry and extra
+    form, so its ids carry the caller's prefix. test_log_page.py checks the
+    rendered ids; this pins that every include sets one."""
+    partials = Path(__file__).parent.parent / "web" / "templates" / "partials"
+    fields = (partials / "log_fields.html").read_text(encoding="utf-8")
+    for field in ("sets", "reps", "weight", "rpe", "makes", "notes"):
+        assert f'id="{{{{ pid }}}}-{field}"' in fields, f"{field} id is not row-scoped"
+    for name, prefix in (("exercise_log_entry", "'tle-' ~ tle.id"), ("log_row", "'ex-' ~ row.id"),
+                         ("log_extras", "'extra'")):
+        assert f"pid = {prefix} %}}" in (partials / f"{name}.html").read_text(encoding="utf-8"), name
 
 
 # ── FE-M8: the exercise row's edit form must be keyboard-reachable ────────────
 
-def test_exercise_row_has_a_real_toggle_button():
+def test_edit_forms_open_from_a_native_disclosure():
     """The row was a <div onclick> with no role, tabindex or key handler, so a
-    keyboard user could not open the edit form at all."""
-    tpl = (Path(__file__).parent.parent / "web" / "templates" / "partials"
-           / "exercise_log_entry.html").read_text(encoding="utf-8")
-    assert 'aria-controls="tle-edit-{{ tle.id }}"' in tpl, \
-        "the toggle must point at the form it opens"
-    assert 'aria-expanded="false"' in tpl
-    assert 'id="tle-toggle-{{ tle.id }}"' in tpl, "toggleEdit needs it to sync aria-expanded"
-
-
-def test_toggle_edit_syncs_aria_expanded():
-    tpl = (Path(__file__).parent.parent / "web" / "templates" / "partials"
-           / "exercise_log_section.html").read_text(encoding="utf-8")
-    assert "function toggleEdit" in tpl
-    assert "aria-expanded" in tpl, "the toggle's state must follow the form's visibility"
+    keyboard user could not open the edit form at all. <details> brings the
+    focus, the keys and the expanded state, with no script to go missing."""
+    partials = Path(__file__).parent.parent / "web" / "templates" / "partials"
+    for name in ("exercise_log_entry", "log_row"):
+        text = (partials / f"{name}.html").read_text(encoding="utf-8")
+        assert re.search(r"<details[^>]*>\s*<summary[^>]*>[\s\S]*?</summary>\s*<form", text), name
 
 
 # ── FE-M6: the delete button must be reachable without hover ─────────────────
 
 def test_program_delete_button_visible_without_hover():
     tpl = (Path(__file__).parent.parent / "web" / "templates" / "program_list.html").read_text(encoding="utf-8")
-    assert "opacity-60 focus:opacity-100 sm:opacity-0" in tpl, \
-        "the ✕ must be visible below sm — touch devices have no hover"
+    assert "opacity-60" not in tpl and "sm:opacity-0" in tpl, \
+        "the ✕ must be at full strength below sm — touch devices have no hover, and dimming it fails 3:1 (UX-53)"
     assert "sm:group-hover:opacity-100" in tpl, "keep the hover reveal on pointer widths"
     assert "sm:focus:opacity-100" in tpl, \
         "sm:opacity-0 outranks an unprefixed focus: variant, so focus needs the prefix too"
@@ -1276,13 +1508,13 @@ def test_program_delete_button_visible_without_hover():
 # ── FE-M4: the exit link must not claim to save ──────────────────────────────
 
 def test_done_link_is_not_labelled_as_a_save():
-    """It is an <a href> to the program page — everything was already persisted
+    """It is an <a href> to the dashboard (UX-24) — everything was already persisted
     over HTMX — but the label read "Save Session ✓", which implies unsaved work
     and trains users to fear leaving the page."""
     tpl = (Path(__file__).parent.parent / "web" / "templates" / "partials"
-           / "exercise_log_section.html").read_text(encoding="utf-8")
+           / "log_finish.html").read_text(encoding="utf-8")
     assert "Save Session" not in tpl
-    assert "Done — back to program" in tpl
+    assert ">Back to dashboard</a>" in tpl
 
 
 # ── FE-M3: every HTMX action shows an in-flight state ────────────────────────
@@ -1311,12 +1543,14 @@ def test_every_htmx_trigger_gets_a_busy_state():
             tag, attrs = m.group(1), m.group(2)
             if tag == "button":
                 continue                                   # button.htmx-request
-            if tag == "form":
-                continue                                   # form.htmx-request button:not(...)
+            if tag in ("form", "select"):
+                continue                                   # form.htmx-request button:not(...), select.htmx-request
             # Anything else only gets a busy state if it polls (deliberately
             # excluded so #gen-status doesn't flicker every 3s).
             if "hx-trigger" in attrs and "every" in attrs:
                 continue
+            if 'hx-trigger="load"' in attrs and "data-quiet" in attrs:
+                continue                                   # fills itself in after the page; nobody clicked
             uncovered.append(f"{p.name}: <{tag}>")
     assert not uncovered, f"htmx triggers with no in-flight feedback: {uncovered}"
 
@@ -1371,7 +1605,7 @@ def test_no_alpine_leftovers():
 def _adherence(prescribed, logged):
     from web.queries.dashboard import get_adherence
     with patch("web.async_db.async_fetch_one",
-               new=AsyncMock(side_effect=[{"cnt": prescribed}, {"cnt": logged}])):
+               new=AsyncMock(return_value={"prescribed": prescribed, "logged": logged})):
         return asyncio.run(get_adherence(MagicMock(), 1, 4))
 
 
@@ -1422,6 +1656,21 @@ def test_share_sources_resolve_citation_labels_to_titles():
     assert "DISTINCT ON" in calls[0] and "_kept" in calls[0] and "program_id = $1" in calls[0]
 
 
+def test_flagged_sessions_are_the_kept_final_attempts():
+    """UX-47: read through the shared final-attempt query (REFAC-3)."""
+    from web.queries.program import get_flagged_sessions
+    seen = []
+
+    async def fake_all(conn, sql, *params):
+        seen.append((sql, params))
+        return [{"week_number": 1, "day_number": 2, "outcome": "flagged"},
+                {"week_number": 1, "day_number": 3, "outcome": "success"},
+                {"week_number": 2, "day_number": 1, "outcome": "failed"}]
+    with patch("web.async_db.async_fetch_all", fake_all):
+        assert asyncio.run(get_flagged_sessions(MagicMock(), 40)) == {(1, 2)}
+    assert "_kept" in seen[0][0] and "_superseded" in seen[0][0] and seen[0][1] == (40,)
+
+
 def test_share_data_refuses_programs_of_another_athlete():
     from web.queries import share as qs
 
@@ -1434,15 +1683,19 @@ def test_share_data_refuses_programs_of_another_athlete():
 
 
 def test_lift_ratios_separate_a_near_miss_from_a_wide_one():
-    """UX-16: Front Squat / Clean 1.21 against 1.10–1.20 is "slightly high",
-    Back Squat / Snatch 2.13 against 1.35–1.55 is "high"."""
+    """UX-16: outside the typical range is a neutral "above" / "below"; "high" /
+    "low" is kept for a miss a source calls a problem (shared/lift_ratios.py)."""
+    from web.app import templates
     from web.queries import dashboard as dq
-    row = {"snatch": 70.5, "cj": 92.0, "back_squat": 150.0, "front_squat": 111.0, "clean": 92.0}
+    row = {"snatch": 70.5, "cj": 92.0, "back_squat": 150.0, "front_squat": 111.0}
     with patch("web.async_db.async_fetch_one", AsyncMock(return_value=row)):
-        ratios = {r["label"]: r["status"] for r in asyncio.run(dq.get_lift_ratios(MagicMock(), 1))}
-    assert ratios["Front Squat / Clean"] == "near_high"
-    assert ratios["Back Squat / Snatch"] == "high"
-    assert ratios["Snatch / C&J"] == "low"                  # 0.77 is outside the 3 % band below 0.80
+        ratios = asyncio.run(dq.get_lift_ratios(MagicMock(), 1))
+    assert {r["label"]: (r["value"], r["status"]) for r in ratios} == {
+        "Snatch / C&J": (0.77, "below"), "Snatch / Back Squat": (0.47, "low"),
+        "Front Squat / C&J": (1.21, "above"), "Back Squat / C&J": (1.63, "high")}
+    page = " ".join(templates.get_template("partials/lift_ratios.html").render(ratios=ratios).split())
+    assert "Below range" in page and "Above range" in page and "typical 0.60–0.65" in page
+    assert "Sources: Li, Chernyak, Charniga, Everett." in page
 
 
 def test_history_summary_reports_the_make_rate_over_logged_entries():
@@ -1457,3 +1710,191 @@ def test_history_summary_reports_the_make_rate_over_logged_entries():
     assert (out["make_rate_pct"], out["make_rate_n"]) == (75, 2)
     assert compute_history_summary([{"weight_kg": None, "make_rate": None}])["make_rate_pct"] is None
 
+
+
+# ── BUG-42 / BUG-48: telling a session regenerate from a generation ──────────
+
+def _regen_job(status, result=None, function="run_session_regeneration"):
+    job = _fake_job(args=(7, 5, 2, 3), status=status)
+    job.info.return_value.function = function
+    job.result = AsyncMock(side_effect=result) if isinstance(result, Exception) else AsyncMock(return_value=result)
+    return job
+
+
+def _guarded(job, call):
+    pool = MagicMock(get=AsyncMock(return_value=b"jid"), delete=AsyncMock())
+    with patch.object(jobs, "_arq_pool", pool), patch("arq.jobs.Job", return_value=job):
+        return asyncio.run(call())
+
+
+def test_running_regeneration_names_the_slot():
+    from arq.jobs import JobStatus
+    slot = {"program_id": 5, "week": 2, "day": 3}
+    for status in (JobStatus.queued, JobStatus.in_progress):
+        assert _guarded(_regen_job(status), lambda: jobs.running_regeneration(7)) == slot
+    assert _guarded(_regen_job(JobStatus.complete), lambda: jobs.running_regeneration(7)) is None
+    generation = _regen_job(JobStatus.in_progress, function="run_generation")
+    assert _guarded(generation, lambda: jobs.running_regeneration(7)) is None
+    with patch.object(jobs, "_arq_pool", None):
+        assert asyncio.run(jobs.running_regeneration(7)) is None
+
+
+def test_a_regenerate_job_is_marked_in_every_state():
+    from arq.jobs import JobStatus
+    slot = {"program_id": 5, "week": 2, "day": 3}
+
+    def status(job):
+        return _guarded(job, lambda: jobs.get_job_status("jid", 7))
+    assert status(_regen_job(JobStatus.in_progress))["regen"] == slot
+    done = status(_regen_job(JobStatus.complete, {"program_id": 5, "regen": {"ok": True, "status": "success"}}))
+    assert done["status"] == "done" and done["regen"] == {**slot, "ok": True, "status": "success"}
+    crashed = status(_regen_job(JobStatus.complete, RuntimeError("timeout")))
+    assert crashed["status"] == "failed" and crashed["regen"] == slot and "regenerate" in crashed["error"]
+    assert "regen" not in status(_regen_job(JobStatus.in_progress, function="run_generation"))
+
+
+# ── BUG-50: the log form's lower bounds hold on the server ───────────────────
+
+def test_negative_sets_and_loads_are_not_stored():
+    from web.queries import log_session as qls
+    captured = []
+
+    async def fake(conn, query, *args):
+        captured.append(args)
+        return 1
+    form = {"exercise_name": "Snatch", "sets_completed": "-4", "reps_per_set": "2,2", "weight_kg": "-80",
+            "prescribed_weight_kg": "-70"}
+    with patch("web.async_db.async_execute_returning", fake), patch("web.async_db.async_execute", fake), \
+         patch("web.async_db.async_fetch_one", new=AsyncMock(return_value=None)):
+        asyncio.run(qls.create_exercise_log(MagicMock(), 1, form))
+    with patch("web.async_db.async_execute", fake), \
+         patch("web.async_db.async_fetch_one", new=AsyncMock(return_value=_STORED_ENTRY)):
+        asyncio.run(qls.update_exercise_log(MagicMock(), 5, form, 1))
+    created, updated, _old_sets = captured
+    assert created[3] == 2 and created[5] == 0.0 and created[9] is None     # sets from the reps list; no load
+    assert updated[0] == 2 and updated[2] == 0.0
+    assert qls._sets("5000") is None and qls._weight("620") == 620.0
+
+
+# ── BUG-51: losing the race for a username is a form error ───────────────────
+
+def test_update_username_race_is_a_value_error():
+    import asyncpg
+    import pytest
+    from web.queries import profile as qp
+    with patch("web.async_db.async_fetch_one", new=AsyncMock(return_value=None)), \
+         patch("web.async_db.async_execute", new=AsyncMock(side_effect=asyncpg.UniqueViolationError("dup"))), \
+         pytest.raises(ValueError, match="already taken"):
+        asyncio.run(qp.update_username(MagicMock(), 1, "paul"))
+
+
+# ── BUG-52: the psycopg2 completion work runs off the event loop ─────────────
+
+def test_completion_and_reflow_run_in_a_thread():
+    import threading
+
+    from web.queries import program as pq
+    threads = []
+
+    def work(value):
+        def run(*a, **k):
+            threads.append(threading.current_thread())
+            return value
+        return run
+    conn = MagicMock()
+    with patch("shared.db.get_connection", return_value=conn), \
+         patch("feedback.compute_outcome", work("outcome")), patch("feedback.save_outcome", work(None)), \
+         patch("macrocycle.reflow_after_completion", work({"finished": True})):
+        assert asyncio.run(pq.complete_program(MagicMock(), 1, 1)) == "outcome"
+        assert asyncio.run(pq.advance_macrocycle(1, "outcome")) == {"finished": True}
+    assert len(threads) == 3 and threading.main_thread() not in threads
+    assert conn.commit.call_count == 2 and conn.close.call_count == 2
+
+
+# ── PERF-12 / 13 / 15 / 17: fewer statements over the same rows ──────────────
+
+def test_the_share_page_runs_the_same_queries_for_six_programs_as_for_one():
+    from tests.factories import FakeConn
+    from web.queries import share as qs
+
+    def statements(ids):
+        conn = FakeConn((r"FROM generated_programs WHERE athlete_id = \$1 AND id = ANY", [
+            {"id": i, "name": f"P{i}", "phase": "accumulation", "status": "draft", "duration_weeks": 4,
+             "sessions_per_week": 4, "start_date": None, "rationale": None, "generation_params": {},
+             "macrocycle_id": 3, "macrocycle_block_index": 0} for i in ids]))
+        assert len(asyncio.run(qs.build_share_data(conn, 1, ids))["programs"]) == len(ids)
+        return [sql for sql, _ in conn.calls]
+    assert statements([1, 2, 3, 4, 5, 6]) == statements([1])
+
+
+def test_dashboard_panels_read_the_maxes_already_loaded():
+    """An estimated max is shown in the table but is no max to compare or to reach a goal with."""
+    from tests.factories import FakeConn
+    from web.queries import dashboard as dq
+    maxes = [{"exercise_name": "Snatch", "weight_kg": 80, "is_estimated": False},
+             {"exercise_name": "Clean & Jerk", "weight_kg": 100, "is_estimated": False},
+             {"exercise_name": "Back Squat", "weight_kg": 140, "is_estimated": True}]
+    conn = FakeConn((r"FROM athlete_goals", [{"goal": "competition_prep", "competition_date": None,
+                                              "competition_name": None, "target_snatch_kg": 100, "target_cj_kg": None}]))
+    ratios = asyncio.run(dq.get_lift_ratios(conn, 1, maxes))
+    goal = asyncio.run(dq.get_goal_progress(conn, 1, date(2026, 1, 1), maxes))
+    assert [(r["label"], r["value"]) for r in ratios] == [("Snatch / C&J", 0.8)]
+    assert goal["snatch"]["current"] == 80.0 and goal["snatch"]["pct"] == 80 and goal["cj"] is None
+    assert not conn.sent("athlete_maxes")
+
+
+def test_weekly_volume_from_the_loaded_weeks_equals_the_queried_one():
+    from tests.factories import FakeConn
+    from web.queries import program as pq
+    rows = [{"sets": 5, "reps": "3", "absolute_weight_kg": 100.0}, {"sets": 3, "reps": "10", "absolute_weight_kg": None}]
+    weeks = [{"week_number": 2, "sessions": [{"exercises": rows}]}]
+    queried = FakeConn((r"session_exercises", [{**rows[0], "week_number": 2}]))
+    loaded = FakeConn()
+    expected = [{"week": 2, "prescribed": 1500, "actual": None}]
+    assert asyncio.run(pq.get_program_volume_by_week(queried, 5)) == expected
+    assert asyncio.run(pq.get_program_volume_by_week(loaded, 5, weeks)) == expected
+    assert len(loaded.calls) == 1                       # the logs only
+
+
+def test_the_jobs_page_limits_programs_before_it_aggregates():
+    from tests.factories import FakeConn
+    from web.queries.admin import get_recent_jobs
+    conn = FakeConn()
+    asyncio.run(get_recent_jobs(conn, 7))
+    [(sql, args)] = conn.calls
+    assert args == (7,) and sql.index("LIMIT $1") < sql.index("SUM(gl.estimated_cost_usd)")
+
+
+def test_the_status_poll_reads_the_workers_report():
+    from tests.factories import FakeRedis
+    from web.worker import _report_progress
+    row = {"program_id": 42, "planned": 24, "saved": 9, "spent": 0.31}
+
+    async def run(redis, read):
+        with patch.object(jobs, "_arq_pool", redis), patch.object(jobs, "PROGRESS_REFRESH_SECONDS", 0), \
+             patch("web.worker._read_progress", side_effect=read):
+            task = asyncio.create_task(_report_progress(redis, "j1", 1))
+            await asyncio.sleep(0.05)
+            task.cancel()
+            return await jobs.get_progress("j1")
+    redis = FakeRedis()
+    assert asyncio.run(run(redis, lambda _athlete: row)) == row
+    assert set(redis.ttl.values()) == {jobs.PROGRESS_TTL_SECONDS}
+    assert asyncio.run(run(FakeRedis(), lambda _athlete: {})) == {}       # running, no draft yet
+    # a failing read is survived, and the poll then asks the database
+    assert asyncio.run(run(FakeRedis(), OSError("db down"))) is None
+    with patch.object(jobs, "_arq_pool", None):
+        assert asyncio.run(jobs.get_progress("j1")) is None
+
+
+def test_the_workers_progress_read_is_json_ready():
+    import json
+    from decimal import Decimal
+
+    from web.worker import _read_progress
+    row = {"program_id": 42, "planned": 24, "saved": 9, "spent": Decimal("0.3125")}
+    conn = MagicMock()
+    with patch("shared.db.get_connection", return_value=conn), patch("shared.db.fetch_one", return_value=row) as fetch:
+        assert json.loads(json.dumps(_read_progress(7)))["spent"] == 0.3125
+    assert "$1" not in fetch.call_args.args[1] and fetch.call_args.args[2]["p1"] == 7
+    assert conn.close.called

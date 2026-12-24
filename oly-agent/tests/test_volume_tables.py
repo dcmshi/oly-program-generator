@@ -59,10 +59,9 @@ def _ctx(table):
 
 def test_plan_sizes_weeks_by_the_chosen_table():
     from plan import plan
-    from tests.test_plan import _FakeSettings
     with patch("plan.fetch_all", return_value=[]):
-        pril = plan(_ctx("prilepin"), None, _FakeSettings())
-        med = plan(_ctx("medvedev"), None, _FakeSettings())
+        pril = plan(_ctx("prilepin"), None)
+        med = plan(_ctx("medvedev"), None)
     assert all(wt.volume_table == "prilepin" for wt in pril.weekly_targets)
     assert all(wt.volume_table == "medvedev" for wt in med.weekly_targets)
     full = [wt for wt in med.weekly_targets if not wt.is_deload][0]
@@ -78,9 +77,9 @@ def test_prompt_and_validator_follow_the_table():
     from validate import validate_session
     wt = WeekTarget(week_number=1, volume_modifier=1.0, intensity_floor=70, intensity_ceiling=80,
                     total_competition_lift_reps=120, reps_per_set_range=[2, 4], is_deload=False, volume_table="medvedev")
-    assert _volume_table_section(wt, "accumulation", {}).startswith("## Volume Table (Medvedyev)")
+    assert _volume_table_section(wt, "accumulation").startswith("## Volume Table (Medvedyev)")
     wt.volume_table = "prilepin"
-    assert "Medvedyev" not in _volume_table_section(wt, "accumulation", {})
+    assert "Medvedyev" not in _volume_table_section(wt, "accumulation")
     # 40 working snatch reps in one 70–80 % session: over Prilepin's hard cap, fine under Medvedev
     ex = [{"exercise_name": "Snatch", "exercise_order": 1, "sets": 10, "reps": 4, "intensity_pct": 75.0,
            "intensity_reference": "snatch", "rest_seconds": 120, "rpe_target": 7.0}]

@@ -27,12 +27,15 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+from cli_mode import add_write_flags, print_mode
 from config import Settings
+
+from shared.constants import EMBED_BATCH_SIZE
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-DEFAULT_BATCH_SIZE = 100  # matches VectorLoader.EMBED_BATCH_SIZE
+DEFAULT_BATCH_SIZE = EMBED_BATCH_SIZE
 
 
 def select_sql(target_model: str, source_id: int | None = None, include_current: bool = False,
@@ -103,12 +106,19 @@ def reembed(source_id: int | None, dry_run: bool, include_current: bool = False,
     return written
 
 
-if __name__ == "__main__":
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Re-embed knowledge_chunks with settings.embedding_model (RAG-M8)")
     parser.add_argument("--source-id", type=int, help="Limit to one source")
-    parser.add_argument("--dry-run", action="store_true", help="Count rows only")
+    add_write_flags(parser, dry_run_help="Count rows only")
     parser.add_argument("--all", action="store_true", help="Also re-embed rows already on the target model")
     parser.add_argument("--limit", type=int, default=0, help="Only the first N rows (smoke test)")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    print_mode(not args.dry_run, "knowledge_chunks embeddings", how="--dry-run to preview")
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
     reembed(args.source_id, args.dry_run, include_current=args.all, limit=args.limit, batch_size=args.batch_size)
+
+
+if __name__ == "__main__":
+    main()

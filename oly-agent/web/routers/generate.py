@@ -4,11 +4,12 @@ import logging
 
 from coach import COACH_NOTE_MAX_CHARS, COACH_PHASES, INTENSITY_CAP_RANGE, SESSIONS_PER_WEEK_RANGE
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from web import jobs
 from web.async_db import async_fetch_all
-from web.auth import get_current_athlete_id
+from web.auth import get_account_id, get_current_athlete_id, get_form_athlete_id
 from web.coach_form import parse_coach_form, profile_defaults
+from web.coach_presets import preset_context
 from web.deps import get_db, limiter
 from web.formparse import text_fields
 from web.queries import profile as qprof
@@ -26,6 +27,8 @@ async def generate_page(
     request: Request,
     conn=Depends(get_db),
     athlete_id: int = Depends(get_current_athlete_id),
+    account_id: int = Depends(get_account_id),
+    preset_id: str = "",
 ):
     from web.app import templates
     programs = await qp.get_all_programs(conn, athlete_id)
@@ -33,6 +36,8 @@ async def generate_page(
     # Pick up a job that is still running from an earlier visit, so leaving the
     # page and coming back resumes polling instead of showing nothing.
     inflight = await jobs.get_inflight_job_id(athlete_id)
+    # The guard is shared with FEAT-1's session regenerate: show that job as one (BUG-48)
+    regen = await jobs.running_regeneration(athlete_id) if inflight else None
     macro = await qp.get_macrocycle_view(conn, athlete_id)
     athlete = await qprof.get_athlete(conn, athlete_id)
     goal = await qprof.get_active_goal(conn, athlete_id)
@@ -41,12 +46,16 @@ async def generate_page(
         "request": request, "last_program": last, "macro": macro,
         "macro_min": MACROCYCLE_WEEKS_MIN, "macro_max": MACROCYCLE_WEEKS_MAX,
         "job_id": inflight,
-        "job": {"status": "running"} if inflight else None,
+        "job": {"status": "running", "regen": regen} if inflight else None,
+        "last_stats": await qp.generation_stats(conn, athlete_id),     # UX-32: what the last one took
         # COACH-1: the coach form, pre-filled from the profile
         "coach": profile_defaults(athlete, goal), "coach_phases": COACH_PHASES,
         "coach_spw_range": SESSIONS_PER_WEEK_RANGE, "coach_note_max": COACH_NOTE_MAX_CHARS,
         "coach_cap_range": INTENSITY_CAP_RANGE,
         "exercise_names": exercise_names,
+        # FEAT-21: the saved briefs; a chosen one replaces the `coach` pre-fill above
+        **await preset_context(conn, account_id, preset_id, profile_defaults(athlete, goal),
+                               today_in_tz((athlete or {}).get("timezone"))),
     })
 
 
@@ -55,7 +64,8 @@ async def generate_page(
 async def run_generation(
     request: Request,
     conn=Depends(get_db),
-    athlete_id: int = Depends(get_current_athlete_id),
+    athlete_id: int = Depends(get_form_athlete_id),
+    account_id: int = Depends(get_account_id),
 ):
     from web.app import templates
     raw_form = await request.form()
@@ -112,9 +122,12 @@ async def run_generation(
             return HTMLResponse('<div class="text-red-700 text-sm">A macrocycle sets each block\'s phase — '
                                 "leave the coach phase on auto.</div>", status_code=422)
     request_id = getattr(request.state, "request_id", "-")
+    if not dry_run:                      # FEAT-40; a dry run plans only and pays for nothing
+        await jobs.require_budget(conn, account_id)
     try:
         job_id = await jobs.submit_generation(athlete_id, dry_run=dry_run, request_id=request_id,
-                                              duration_weeks=duration_weeks, macrocycle=macrocycle, coach=coach)
+                                              duration_weeks=duration_weeks, macrocycle=macrocycle, coach=coach,
+                                              account_id=account_id)
     except jobs.GenerationInFlightError:
         logger.info(f"Generation rejected — already in flight for athlete {athlete_id}")
         return HTMLResponse(
@@ -130,12 +143,27 @@ async def run_generation(
     })
 
 
+@router.get("/pill", response_class=HTMLResponse)
+async def generation_pill(
+    request: Request,
+    conn=Depends(get_db),
+    athlete_id: int = Depends(get_current_athlete_id),
+):
+    """UX-21: the nav's job pill, asked for once per page load. 204 with no job in
+    flight (htmx swaps nothing, so nothing polls); else it polls the status route."""
+    job_id = await jobs.get_inflight_job_id(athlete_id)
+    if not job_id:
+        return Response(status_code=204)
+    return await generation_status(job_id, request, conn=conn, athlete_id=athlete_id, pill=True)
+
+
 @router.get("/status/{job_id}", response_class=HTMLResponse)
 async def generation_status(
     job_id: str,
     request: Request,
     conn=Depends(get_db),
     athlete_id: int = Depends(get_current_athlete_id),
+    pill: bool = False,
 ):
     from web.app import templates
 
@@ -144,20 +172,26 @@ async def generation_status(
     # UX-2: a run stopped by the cost limit (or anything but a clean finish)
     # still returns its draft, and a failed job can leave one — say so and link
     # it, instead of a green "generated" or a dead-end error.
-    if job["status"] == "done" and job.get("program_id"):
-        program = await qp.get_program(conn, job["program_id"])
+    if job.get("regen"):
+        pass     # one session's regenerate: no draft, progress or stop reason to look up (BUG-48)
+    elif job["status"] == "done" and job.get("program_id"):
+        program = await qp.get_program_head(conn, job["program_id"])
         if program and program["athlete_id"] == athlete_id and (reason := qp.stopped_reason(program)):
             job = {**job, "status": "stopped", "reason": reason}
+        if not pill:
+            job = {**job, "stats": await qp.generation_stats(conn, athlete_id, int(job["program_id"]))}     # UX-32
     elif job["status"] == "running":
         # UX-1: sessions land in the DB as they finish — show the count and spend
-        progress = await qp.generation_progress(conn, athlete_id, STOPPED_DRAFT_LOOKBACK_MINUTES)
+        progress = await jobs.get_progress(job.get("job_id") or job_id)      # the worker's report (PERF-17)
+        if progress is None:
+            progress = await qp.generation_progress(conn, athlete_id, STOPPED_DRAFT_LOOKBACK_MINUTES)
         if progress:
             job = {**job, "progress": progress}
     elif job["status"] == "failed" and job.get("error") != "Job not found":
         draft = await qp.latest_stopped_draft(conn, athlete_id, STOPPED_DRAFT_LOOKBACK_MINUTES)
         if draft:
             job = {**job, "program_id": draft["id"], "reason": qp.stopped_reason(draft)}
-    return templates.TemplateResponse(request, "partials/generate_result.html", {
+    return templates.TemplateResponse(request, "partials/job_pill.html" if pill else "partials/generate_result.html", {
         # a continued run (GEN-4) is polled on its new job from here on
         "request": request, "job_id": job.get("job_id") or job_id, "job": job,
     })

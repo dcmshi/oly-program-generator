@@ -42,20 +42,15 @@ from typing import Any
 from unittest.mock import patch
 
 _HERE = Path(__file__).resolve().parent
-_AGENT = _HERE.parent
-_REPO = _AGENT.parent
-for p in (str(_REPO), str(_AGENT), str(_REPO / "oly-ingestion")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+
+from eval import runs
 
 from shared.config import Settings
 from shared.db import execute, fetch_all, get_connection
 from shared.llm import (
     EFFORT_LEVELS,
     THINKING_MODES,
-    billed_cost,
-    estimate_cost,
-    served_tier,
+    response_cost,
     thinking_kwargs,
     usage_tokens,
 )
@@ -156,18 +151,12 @@ class CallRecorder:
                 raise
             elapsed = time.perf_counter() - t0
             usage = usage_tokens(getattr(response, "usage", None))
-            billed = billed_cost(getattr(response, "usage", None))   # OpenRouter's bill, else list price
             self.calls.append(CallRecord(
                 role=role, model=model, elapsed_s=elapsed,
                 input_tokens=usage["input"], output_tokens=usage["output"],
                 cache_read_tokens=usage["cache_read"], cache_creation_tokens=usage["cache_creation"],
                 stop_reason=getattr(response, "stop_reason", None),
-                cost_usd=billed if billed is not None else estimate_cost(
-                    usage["input"], usage["output"], model,
-                    cache_read_tokens=usage["cache_read"],
-                    cache_creation_tokens=usage["cache_creation"],
-                    service_tier=served_tier(getattr(response, "usage", None)),
-                ),
+                cost_usd=response_cost(response, model)[0],
             ))
             return response
         return _recorded
@@ -388,6 +377,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="continue an aborted run: configs already finished (model_baseline.json.partial.jsonl "
                          "in --out-dir) are not regenerated")
     args = ap.parse_args(argv)
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
@@ -398,6 +389,7 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--sessions must be ≥ 1")
 
     base = Settings()
+    started = runs.now()
     from shared.checkpoint import Checkpoint
     checkpoint = Checkpoint(args.out_dir / "model_baseline.json", resume=args.resume, signature={
         "athlete_id": args.athlete_id, "sessions": args.sessions, "cost_limit": args.cost_limit})
@@ -410,8 +402,11 @@ def main(argv: list[str] | None = None) -> int:
             results.append(run_config(cfg, args.athlete_id, args.sessions, base, args.cost_limit))
             if not results[-1].get("error"):
                 checkpoint.put(cfg.label, json.loads(json.dumps(results[-1], default=str)))
+            else:
+                checkpoint.failed(cfg.label)
         except Exception as e:      # keep going — one bad config must not lose the others
             logger.exception(f"config {cfg.label} crashed")
+            checkpoint.failed(cfg.label)     # the finished configs stay in the partial for --resume
             results.append({"config": cfg.label, "model": cfg.model, "thinking": cfg.thinking,
                             "effort": cfg.effort, "error": f"{type(e).__name__}: {e}"})
 
@@ -423,7 +418,11 @@ def main(argv: list[str] | None = None) -> int:
         "deleted": bool(args.delete),
     }
     path = write_report(results, meta, args.out_dir)
-    checkpoint.finish()
+    if checkpoint.finish():
+        rows = [flatten_result(r) for r in results]
+        runs.record_run(runs.MODEL_BASELINE, meta, {"rows": rows, "report": path.name},
+                        round(sum(r["cost_usd"] or 0 for r in rows), 4), models=[c.model for c in configs],
+                        started_at=started)
     print()
     print(render_table(results))
     print(f"\nreport: {path}")

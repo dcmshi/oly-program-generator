@@ -2,13 +2,41 @@
 """DB queries for exercise history view."""
 
 
-async def get_exercise_history(conn, athlete_id: int, exercise_name: str) -> list[dict]:
-    """Logged entries for a given exercise, most recent first (capped at MAX_HISTORY_ROWS)."""
+async def list_logged_exercises(conn, athlete_id: int) -> list[dict]:
+    """Every exercise the athlete has logged, the most recent first, with how
+    often, when last and the heaviest load (UX-23: the history index). An entry
+    with every rep missed holds the load tried, which is no best."""
     from web.async_db import async_fetch_all
 
     from shared.constants import MAX_HISTORY_ROWS
 
+    # grouped the way get_exercise_history matches a name: ignoring case
     return await async_fetch_all(
+        conn,
+        f"""
+        SELECT MIN(tle.exercise_name) AS exercise_name, COUNT(*) AS entries,
+               MAX(tl.log_date) AS last_date, MAX(tle.weight_kg) FILTER (WHERE tle.make_rate IS DISTINCT FROM 0) AS best_kg
+        FROM training_log_exercises tle
+        JOIN training_logs tl ON tl.id = tle.log_id
+        WHERE tl.athlete_id = $1 AND tle.exercise_name IS NOT NULL
+        GROUP BY LOWER(tle.exercise_name)
+        ORDER BY last_date DESC, exercise_name
+        LIMIT {MAX_HISTORY_ROWS}
+        """,
+        athlete_id,
+    )
+
+
+async def get_exercise_history(conn, athlete_id: int, exercise_name: str) -> list[dict]:
+    """Logged entries for a given exercise, most recent first (capped at
+    MAX_HISTORY_ROWS), each with its `sets` when it was logged set by set."""
+    from web.async_db import async_fetch_all
+    from web.queries.log_session import SETS_COLUMN
+    from web.set_log import stored_sets
+
+    from shared.constants import MAX_HISTORY_ROWS
+
+    rows = await async_fetch_all(
         conn,
         f"""
         SELECT
@@ -24,7 +52,9 @@ async def get_exercise_history(conn, athlete_id: int, exercise_name: str) -> lis
             tle.rpe,
             tle.rpe_deviation,
             tle.make_rate,
-            tle.technical_notes
+            tle.technical_notes,
+            tle.video_url,
+            {SETS_COLUMN}
         FROM training_log_exercises tle
         JOIN training_logs tl      ON tl.id  = tle.log_id
         -- LEFT: delete_program NULLs tl.session_id but preserves the log —
@@ -38,6 +68,7 @@ async def get_exercise_history(conn, athlete_id: int, exercise_name: str) -> lis
         """,
         athlete_id, exercise_name,
     )
+    return [{**row, "sets": stored_sets(row)} for row in rows]
 
 
 def compute_history_summary(rows: list[dict]) -> dict:
@@ -66,7 +97,9 @@ def compute_history_summary(rows: list[dict]) -> dict:
 
     return {
         "total":     len(rows),
-        "best_kg":   max(weights),
+        # every rep missed: the load tried, not a best
+        "best_kg":   max((float(r["weight_kg"]) for r in rows
+                          if r["weight_kg"] is not None and r.get("make_rate") != 0), default=None),
         "latest_kg": weights[0] if weights else None,
         "trend":     trend,
         "make_rate_pct": make_rate_pct,

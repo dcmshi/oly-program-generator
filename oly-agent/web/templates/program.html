@@ -2,6 +2,22 @@
 {% block title %}{{ program.name }} — Oly Agent{% endblock %}
 
 {% block content %}
+{% import "partials/badges.html" as badges %}
+
+{% set params = program.generation_params if program.generation_params is mapping else {} %}
+{# Progress and the next session to train (the first unlogged one in program order) #}
+{% set ns = namespace(total=0, done=0, next_id=none) %}
+{% for week in weeks %}
+  {% for session in week.sessions %}
+    {% set ns.total = ns.total + 1 %}
+    {% if session.log_id %}{% set ns.done = ns.done + 1 %}
+    {% elif ns.next_id is none and program.status == 'active' %}{% set ns.next_id = session.id %}{% endif %}
+  {% endfor %}
+{% endfor %}
+{% set progress = {'done': ns.done, 'total': ns.total} %}
+{# UX-73: the plan snapshot (RESUME-1) names the deload weeks; older programs have none #}
+{% set plan = (params.get('resume') or {}).get('plan') or {} %}
+{% set deload_weeks = (plan.get('weekly_targets') or []) | selectattr('is_deload') | map(attribute='week_number') | list %}
 
 <!-- Header. UX-9: the actions sit under the title below lg — beside it they
      took half a phone's width and wrapped the title and meta one word a line. -->
@@ -10,14 +26,13 @@
     <a href="/program" class="text-sm text-ink-faint hover:text-ink-700 print:hidden">← Programs</a>
     <h1 class="text-2xl font-bold mt-1">{{ program.name }}</h1>
     <div class="flex flex-wrap items-center gap-x-2 gap-y-1 mt-1">
-      <span class="text-xs px-2 py-0.5 rounded-full font-medium {{ program.phase | phase_color }}">
-        {{ program.phase | upper }}
-      </span>
+      {{ badges.phase_badge(program.phase) }}
       {% with status = program.status %}{% include "partials/status_badge.html" %}{% endwith %}
       <span class="text-ink-faint text-sm">
         <span class="whitespace-nowrap">{{ program.duration_weeks }} wks</span> ·
         <span class="whitespace-nowrap">{{ program.sessions_per_week }} days/wk</span> ·
-        <span class="whitespace-nowrap">starts {{ program.start_date }}</span>
+        <span class="whitespace-nowrap">starts {{ program.start_date | fmt_date }}</span>
+        {% if gen_stats and gen_stats.cost %}<span class="whitespace-nowrap print:hidden">· ${{ '%.2f' | format(gen_stats.cost) }} to generate</span>{% endif %}
       </span>
     </div>
   </div>
@@ -29,25 +44,24 @@
 
 <!-- Session progress (active programs) -->
 {% if program.status == 'active' %}
-{% set ns = namespace(total=0, done=0) %}
-{% for week in weeks %}
-  {% for session in week.sessions %}
-    {% set ns.total = ns.total + 1 %}
-    {% if session.log_id %}{% set ns.done = ns.done + 1 %}{% endif %}
-  {% endfor %}
-{% endfor %}
 {% if ns.total > 0 %}
 <div class="mt-4 mb-2 print:hidden">
   <div class="flex items-center justify-between text-xs text-ink-muted mb-1">
     <span>Sessions completed</span>
     <span class="font-medium text-ink-700">{{ ns.done }} / {{ ns.total }}</span>
   </div>
-  <div class="w-full bg-paper-200 rounded-full h-1.5">
+  <div class="w-full bg-paper-200 rounded-full h-1.5" role="progressbar" aria-label="Sessions completed"
+       aria-valuemin="0" aria-valuemax="{{ ns.total }}" aria-valuenow="{{ ns.done }}">
     <div class="bg-navy h-1.5 rounded-full transition-all"
          style="width: {{ ((ns.done / ns.total) * 100) | round | int }}%"></div>
   </div>
 </div>
 {% endif %}
+{% if too_few_weekdays %}
+<p class="mt-2 text-xs text-ink-muted print:hidden">Sessions show no dates: this program trains {{ program.sessions_per_week }} days a week and
+  <a href="/profile" class="link">your profile</a> names fewer training days.</p>
+{% endif %}
+<p class="mt-2 text-sm print:hidden"><a href="/program/{{ program.id }}/calendar" class="link">Training calendar (.ics)</a></p>
 {% include "partials/redose_cards.html" %}
 {% endif %}
 
@@ -61,7 +75,7 @@
 </div>
 
 {# COACH-1: the coach's brief — the constraints this program was generated to #}
-{% set coach_brief = (program.generation_params or {}).get('coach') if program.generation_params is mapping else none %}
+{% set coach_brief = params.get('coach') %}
 {% if coach_brief %}
 <div class="bg-paper-100 border border-line rounded-xl p-4 mb-6 mt-4 text-sm">
   <p class="font-medium mb-1">Coach's brief</p>
@@ -79,11 +93,11 @@
 
 {# FEAT-3: the whole-program audit (AGENT-0a) the orchestrator stored —
    errors first, open by default on a draft that has any #}
-{% set audit = (program.generation_params or {}).get('audit') if program.generation_params is mapping else none %}
+{% set audit = params.get('audit') %}
 {% if audit and audit.findings is defined %}
 {% set n_err = audit.counts.error if audit.counts is defined and audit.counts.error is defined else 0 %}
 {% set n_warn = audit.counts.warning if audit.counts is defined and audit.counts.warning is defined else 0 %}
-<details class="bg-paper border border-line rounded-xl p-4 mb-6 mt-4 text-sm"
+<details id="checks" class="bg-paper border border-line rounded-xl p-4 mb-6 mt-4 text-sm print:hidden"
          {% if program.status == 'draft' and n_err %}open{% endif %}>
   <summary class="cursor-pointer font-medium">
     Checks:
@@ -95,7 +109,7 @@
   {% set shown = (audit.findings | selectattr('severity', 'equalto', 'error') | list)
                + (audit.findings | selectattr('severity', 'equalto', 'warning') | list) %}
   {% if shown %}
-  <p class="text-xs text-ink-muted mt-2 mb-2">What the deterministic audit found in the stored sessions against the plan.
+  <p class="text-xs text-ink-muted mt-2 mb-2">What the automatic checks found when they compared the saved sessions with the plan.
     Errors are worth fixing before you activate.</p>
   <ul class="space-y-1">
     {% for f in shown[:25] %}
@@ -112,13 +126,13 @@
 
 <!-- Rationale accordion -->
 {% if program.rationale %}
-<details class="rationale bg-blue-50 border border-blue-100 rounded-xl p-4 mb-6 mt-4">
-  <summary class="cursor-pointer text-sm font-medium text-blue-800">Program rationale</summary>
+<details data-print-open class="rationale bg-blue-50 border border-blue-100 rounded-xl p-4 mb-6 mt-4">
+  <summary class="cursor-pointer text-sm text-blue-800"><h2 class="inline font-sans font-medium">Program rationale</h2></summary>
   <div class="mt-3 space-y-3">
     {% for section in program.rationale | parse_rationale %}
     <div class="rationale-section">
       {% if section.heading %}
-      <h4 class="text-sm font-semibold text-blue-900 mb-1">{{ section.heading }}</h4>
+      <h3 class="text-sm font-semibold text-blue-900 mb-1">{{ section.heading }}</h3>
       {% endif %}
       {% if section.body %}
       <p class="text-sm text-blue-900 whitespace-pre-line leading-relaxed">{{ section.body }}</p>
@@ -134,16 +148,24 @@
 <div class="bg-paper border border-line rounded-xl p-5 shadow-sm mb-4 print:hidden">
   <h2 class="font-semibold mb-4">Weekly Volume</h2>
   <div class="relative" style="height: 180px;">
-    <canvas id="volume-chart"></canvas>
+    <canvas id="volume-chart" role="img"
+            aria-label="Weekly volume. {% for v in volume_data %}Week {{ v.week }}: {{ v.prescribed | fmt_weight }} prescribed{% if v.actual is not none %}, {{ v.actual | fmt_weight }} logged{% endif %}. {% endfor %}"></canvas>
   </div>
 </div>
-<script src="/static/vendor/chart.umd.min.js"></script>
+<script src="{{ static_url('vendor/chart.umd.min.js') }}"></script>
+{# a variable, not a literal: Jinja folds a filter over a constant at compile
+   time, which would freeze the first viewer's unit into the template #}
+{% set unit_probe = 100000 %}
 <script>
 (function() {
   const data = {{ volume_data | tojson }};
+  // UX-67: tonnage in the viewer's unit. The factor comes from the same filter
+  // the loads use ("100000 kg" / "220462 lb"), so it can't drift from units.py.
+  const [per100t, unit] = {{ unit_probe | fmt_weight | tojson }}.split(' ');
+  const inUnit = kg => kg === null ? null : Math.round(kg * per100t / 100000);
   const labels = data.map(d => 'W' + d.week);
-  const prescribed = data.map(d => d.prescribed);
-  const actual = data.map(d => d.actual);
+  const prescribed = data.map(d => inUnit(d.prescribed));
+  const actual = data.map(d => inUnit(d.actual));
   const hasActual = actual.some(v => v !== null);
   const font = { family: "'DM Sans', sans-serif", size: 11 };
 
@@ -183,7 +205,7 @@
         },
         tooltip: {
           callbacks: {
-            label: ctx => ` ${ctx.dataset.label}: ${ctx.parsed.y.toLocaleString()} kg`,
+            label: ctx => ` ${ctx.dataset.label}: ${ctx.parsed.y.toLocaleString()} ${unit}`,
           },
         },
       },
@@ -192,7 +214,7 @@
           beginAtZero: true,
           ticks: {
             font,
-            callback: v => v >= 1000 ? (v / 1000).toFixed(0) + 't' : v,
+            callback: v => v >= 1000 ? (v / 1000).toFixed(0) + (unit === 'kg' ? 't' : 'k') : v,
           },
           grid: { color: '#EAE5DD' },
           border: { display: false },
@@ -214,30 +236,51 @@
 {% set open_week = current_week if current_week and (weeks | selectattr('week_number', 'equalto', current_week) | list)
                    else (weeks[0].week_number if weeks else none) %}
 {% for week in weeks %}
-<details class="bg-paper border border-line rounded-xl mb-3 shadow-sm" {% if week.week_number == open_week %}open{% endif %}>
-  <summary class="cursor-pointer px-5 py-4 flex items-center justify-between">
-    <div class="flex items-center gap-3">
-      <span class="font-semibold">Week {{ week.week_number }}</span>
-      {% set first_session = week.sessions[0] %}
-      {% if first_session and first_session.exercises %}
-      {% set intensities = first_session.exercises | selectattr('intensity_pct') | map(attribute='intensity_pct') | list %}
-      {% if intensities %}
-      <span class="text-xs text-ink-muted">
-        {{ intensities | min | fmt_pct }} – {{ intensities | max | fmt_pct }}
-      </span>
+<details data-print-open class="group bg-paper border border-line rounded-xl mb-3 shadow-sm" {% if week.week_number == open_week %}open{% endif %}>
+  <summary class="cursor-pointer px-5 py-4 flex items-center justify-between gap-3">
+    <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+      <h2 class="text-lg font-semibold">Week {{ week.week_number }}</h2>
+      {# UX-73: the working sets of the competition lifts over the whole week. A
+         complex is judged by its components, which aren't loaded here, so it is left out. #}
+      {% set wk = namespace(pcts=[]) %}
+      {% for s in week.sessions %}{% for ex in s.exercises if ex.is_comp_lift and not ex.is_warmup and not ex.complex_id and ex.intensity_pct %}{% set wk.pcts = wk.pcts + [ex.intensity_pct] %}{% endfor %}{% endfor %}
+      {% if wk.pcts %}
+      <span class="text-xs text-ink-muted">comp lifts {% if wk.pcts | min != wk.pcts | max %}{{ '%g' | format(wk.pcts | min) }}–{% endif %}{{ wk.pcts | max | fmt_pct }}</span>
       {% endif %}
+      {% if week.week_number in deload_weeks %}
+      <span class="text-xs font-medium px-2 py-0.5 rounded-full bg-paper-200 text-ink-700">Deload</span>
       {% endif %}
     </div>
-    <span class="text-xs text-ink-faint">{{ week.sessions | length }} sessions</span>
+    <span class="flex items-center gap-2 text-xs text-ink-faint whitespace-nowrap">
+      {{ week.sessions | length }} session{{ 's' if week.sessions | length != 1 }}
+      <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 transition-transform group-open:rotate-180 print:hidden" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"/>
+      </svg>
+    </span>
   </summary>
 
   <div class="px-5 pb-5 space-y-5">
     {% for session in week.sessions %}
-    <div class="session-block">
+    <div class="session-block"{% if session.id == ns.next_id %} id="next"{% endif %}>
       <!-- Session header -->
-      <div class="flex items-center justify-between mb-2">
+      <div class="flex items-center justify-between gap-3 mb-2">
         <div>
           <span class="text-xs text-ink-faint uppercase tracking-wide">Day {{ session.day_number }}</span>
+          {% set planned = session_day(session.week_number, session.day_number) %}
+          {% if planned %}<span class="text-xs text-ink-muted">· {{ planned | fmt_day }}</span>{% endif %}
+          {% if session.id == ns.next_id %}
+          <span class="print:hidden ml-1.5 text-xs font-medium px-2 py-0.5 rounded-full bg-blue-100 text-blue-800">Next</span>
+          {% endif %}
+          {# UX-47: saved with unresolved validation errors (generation_log's kept attempt) #}
+          {% if (session.week_number, session.day_number) in (flagged_sessions or []) %}
+          {% if audit and audit.findings is defined %}
+          <a href="#checks" onclick="document.getElementById('checks').open = true"
+             class="print:hidden ml-1.5 text-xs font-medium px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 hover:underline">Needs review</a>
+          {% else %}
+          <span class="print:hidden ml-1.5 text-xs font-medium px-2 py-0.5 rounded-full bg-amber-100 text-amber-800"
+                title="Saved with checks that could not be fixed — see the program rationale">Needs review</span>
+          {% endif %}
+          {% endif %}
           <h3 class="font-semibold">{{ session.session_label }}</h3>
           {% set meta = [] %}
           {% if session.estimated_duration_minutes %}{% set meta = meta + ['~' ~ session.estimated_duration_minutes ~ ' min'] %}{% endif %}
@@ -252,9 +295,7 @@
         {% elif program.status != 'draft' %}
           {# UX-15: a draft hasn't started — activate it first #}
           <a href="/log/{{ session.id }}"
-             class="print:hidden text-xs bg-navy text-white px-3 py-1.5 rounded-lg hover:bg-navy-700">
-            Log session
-          </a>
+             class="{{ 'btn-primary' if session.id == ns.next_id else 'btn-secondary' }} btn-sm shrink-0 print:hidden">Log session</a>
         {% endif %}
       </div>
 
@@ -264,13 +305,13 @@
         <table class="w-full text-sm">
           <thead>
             <tr class="text-xs text-ink-faint border-b border-line-light">
-              <th class="text-left py-1 pr-3 font-medium w-6">#</th>
-              <th class="text-left py-1 pr-3 font-medium">Exercise</th>
-              <th class="text-right py-1 pr-3 font-medium">Sets×Reps</th>
-              <th class="text-right py-1 pr-3 font-medium">Weight</th>
-              <th class="text-right py-1 pr-3 font-medium hidden sm:table-cell print:table-cell">Intensity</th>
-              <th class="text-right py-1 pr-3 font-medium hidden sm:table-cell print:table-cell">RPE</th>
-              <th class="text-right py-1 font-medium hidden sm:table-cell print:table-cell">Rest</th>
+              <th scope="col" class="text-left py-1 pr-3 font-medium w-6">#</th>
+              <th scope="col" class="text-left py-1 pr-3 font-medium">Exercise</th>
+              <th scope="col" class="text-right py-1 pr-3 font-medium">Sets×Reps</th>
+              <th scope="col" class="text-right py-1 pr-3 font-medium">Weight</th>
+              <th scope="col" class="text-right py-1 pr-3 font-medium hidden sm:table-cell print:table-cell">Intensity</th>
+              <th scope="col" class="text-right py-1 pr-3 font-medium hidden sm:table-cell print:table-cell">RPE</th>
+              <th scope="col" class="text-right py-1 font-medium hidden sm:table-cell print:table-cell">Rest</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-line-faint">
@@ -286,11 +327,17 @@
                 {% if ex.is_warmup %}
                 <span class="ml-1.5 inline-block text-xs font-medium px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-100">Warmup</span>
                 {% endif %}
+                {# UX-59: the columns hidden below sm, on one line under the name #}
+                {% set gym = namespace(parts=[]) %}
+                {% if ex.intensity_pct %}{% set gym.parts = gym.parts + [ex.intensity_pct | fmt_pct] %}{% endif %}
+                {% if ex.rpe_target %}{% set gym.parts = gym.parts + ['RPE ' ~ '%g' | format(ex.rpe_target)] %}{% endif %}
+                {% if ex.rest_seconds %}{% set gym.parts = gym.parts + ['%g' | format(ex.rest_seconds / 60) ~ ' min rest' if ex.rest_seconds % 30 == 0 else ex.rest_seconds ~ ' s rest'] %}{% endif %}
+                {% if gym.parts %}<span class="block sm:hidden print:hidden text-xs font-normal text-ink-muted">{{ gym.parts | join(' · ') }}</span>{% endif %}
                 {# FEAT-2: why the model chose it, and the sources it cited #}
                 {% set why = ex | exercise_why((sources or {}).get(session.week_number ~ '-' ~ session.day_number)) %}
                 {% if why and why.why %}
                 <details class="mt-0.5 font-normal">
-                  <summary class="cursor-pointer text-xs text-blue-600 print:hidden">Why</summary>
+                  <summary class="link cursor-pointer text-xs print:hidden">Why</summary>
                   <p class="text-xs text-ink-sec mt-1 max-w-prose">{{ why.why }}</p>
                   {% for src in why.sources %}
                   <p class="text-xs text-ink-muted">{{ src.title }}{% if src.author %} · {{ src.author }}{% endif %}</p>
@@ -307,14 +354,14 @@
               </td>
               <td class="py-1.5 pr-3 text-right text-ink-sec">{{ ex | prescription }}</td>
               <td class="py-1.5 pr-3 text-right font-medium">
-                {%- if ex.absolute_weight_kg is not none %}{{ ex.absolute_weight_kg | fmt_weight }}
+                {%- if ex.absolute_weight_kg is not none %}<span class="whitespace-nowrap">{{ ex.absolute_weight_kg | fmt_weight }}</span>
                   {%- set pl = ex.absolute_weight_kg | plates %}{% if pl %}<span class="block text-xs font-normal text-ink-faint">{{ pl }}</span>{% endif %}
                 {%- elif ex.intensity_reference == 'bodyweight' %}<span class="text-ink-muted" title="Bodyweight">BW</span>
-                {%- elif ex.rpe_target %}<span class="text-ink-muted" title="No max on file for this exercise — load by feel">RPE {{ ex.rpe_target | fmt_rpe }}</span>
+                {%- elif ex.rpe_target %}<span class="text-ink-muted" title="No max on file for this exercise — load by feel">{{ ex.rpe_target | fmt_rpe }}</span>
                 {%- else %}—{% endif -%}
               </td>
               <td class="py-1.5 pr-3 text-right text-ink-muted hidden sm:table-cell print:table-cell">{{ ex.intensity_pct | fmt_pct }}</td>
-              <td class="py-1.5 pr-3 text-right text-ink-muted hidden sm:table-cell print:table-cell">{{ ex.rpe_target | fmt_rpe }}</td>
+              <td class="py-1.5 pr-3 text-right text-ink-muted hidden sm:table-cell print:table-cell">{% if ex.rpe_target is not none %}{{ '%.1f' | format(ex.rpe_target) }}{% else %}—{% endif %}</td>
               <td class="py-1.5 text-right text-ink-faint text-xs hidden sm:table-cell print:table-cell">{% if ex.rest_seconds is not none %}{{ ex.rest_seconds }}s{% else %}—{% endif %}</td>
             </tr>
             {% endfor %}
@@ -333,10 +380,8 @@
           <label for="note-{{ session.id }}" class="block text-xs text-ink-sec">What should change? (optional)</label>
           <textarea id="note-{{ session.id }}" name="note" rows="2" maxlength="500"
                     placeholder="e.g. no jerks today — sore shoulder; keep the squats"
-                    class="w-full border border-line-dark rounded-lg px-3 py-1.5 bg-paper text-sm"></textarea>
-          <button type="submit" class="text-xs bg-navy-700 text-white px-3 py-1.5 rounded-lg hover:bg-navy-800">
-            Regenerate this session
-          </button>
+                    class="field w-full"></textarea>
+          <button type="submit" class="btn-primary btn-sm">Regenerate this session</button>
         </form>
         <div id="regen-slot-{{ session.week_number }}-{{ session.day_number }}"></div>
       </details>
@@ -347,6 +392,10 @@
   </div>
 </details>
 {% endfor %}
+
+{% import "partials/terms.html" as terms %}
+<div class="mt-4">{{ terms.help(['rpe', 'intensity', 'phase', 'deload'] + (['rpe_deviation', 'make_rate', 'adherence'] if program.status == 'completed' else [])
+  + (['superseded'] if program.status in ('superseded', 'draft') else [])) }}</div>
 
 <style>
 @media print {
@@ -368,9 +417,23 @@
 </style>
 
 <script>
+// UX-69: printing opens the weeks and the rationale (`data-print-open`), not each
+// exercise's "Why", and closes again what it opened. On beforeprint, so Ctrl+P
+// gets the same page as the Export menu.
+let openedForPrint = [];
+function openForPrint() {
+  document.querySelectorAll('details[data-print-open]:not([open])').forEach(function (d) {
+    d.open = true;
+    openedForPrint.push(d);
+  });
+}
+window.addEventListener('beforeprint', openForPrint);
+window.addEventListener('afterprint', function () {
+  openedForPrint.forEach(function (d) { d.open = false; });
+  openedForPrint = [];
+});
 function exportPDF() {
-  // the export menu (UX-9) is a <details> too: close it, open the content
-  document.querySelectorAll('details').forEach(d => d.open = !d.hasAttribute('data-menu'));
+  openForPrint();
   window.print();
 }
 // Close the export menu on an outside click or Escape. Delegated on document

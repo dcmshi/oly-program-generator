@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}History — Oly Agent{% endblock %}
+
+{# UX-23: every exercise with a logged set, the most recent first #}
+{% block content %}
+<h1 class="text-2xl font-bold mb-1">History</h1>
+<p class="text-sm text-ink-muted mb-6">Every exercise you have logged. Open one for its loads, RPE and make rate over time.</p>
+
+{% include "partials/max_timeline.html" %}
+
+{% if exercises %}
+<div class="bg-paper rounded-xl border border-line shadow-sm overflow-hidden">
+  <table class="w-full text-sm">
+    <thead>
+      <tr class="text-xs text-ink-faint border-b border-line-light bg-paper-100">
+        <th scope="col" class="text-left px-3 sm:px-4 py-3 font-medium">Exercise</th>
+        <th scope="col" class="text-right px-3 sm:px-4 py-3 font-medium">Heaviest</th>
+        <th scope="col" class="text-right px-3 sm:px-4 py-3 font-medium hidden sm:table-cell">Times logged</th>
+        <th scope="col" class="text-right px-3 sm:px-4 py-3 font-medium">Last logged</th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-line-faint">
+      {% for e in exercises %}
+      <tr class="hover:bg-paper-150">
+        <td class="px-3 sm:px-4 py-2.5 font-medium">
+          <a href="/history?exercise={{ e.exercise_name | urlencode }}&amp;back=/history" class="link">{{ e.exercise_name }}</a></td>
+        <td class="px-3 sm:px-4 py-2.5 text-right whitespace-nowrap">{{ (e.best_kg or none) | fmt_weight }}</td>
+        <td class="px-3 sm:px-4 py-2.5 text-right text-ink-sec hidden sm:table-cell">{{ e.entries }}</td>
+        <td class="px-3 sm:px-4 py-2.5 text-right text-ink-muted whitespace-nowrap">{{ e.last_date | fmt_date }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="bg-paper rounded-xl border border-line shadow-sm p-6 text-sm text-ink-sec">
+  <p class="font-medium text-ink mb-1">Nothing logged yet</p>
+  <p>Log a session from the <a href="/" class="link">dashboard</a>, or
+    <a href="/import" class="link">import a program</a> you have already trained.</p>
+</div>
+{% endif %}
+{% endblock %}

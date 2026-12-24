@@ -28,7 +28,6 @@ resumable (RESUME-1).
 """
 
 import argparse
-import hashlib
 import json
 import logging
 import random
@@ -36,15 +35,13 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-_HERE = Path(__file__).resolve().parent
-_AGENT = _HERE.parent
-_REPO = _AGENT.parent
-for p in (str(_REPO), str(_AGENT), str(_REPO / "oly-ingestion")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+from shared.hashing import short_hash
 
-from eval.judge_v2 import JUDGE_V2_PROMPT, JudgeCost, derived_grade, grade_candidates_v2  # noqa: E402
-from eval.judge_v2_check import (  # noqa: E402
+_HERE = Path(__file__).resolve().parent
+
+from eval import runs
+from eval.judge_v2 import JUDGE_V2_PROMPT, JudgeCost, derived_grade, grade_candidates_v2
+from eval.judge_v2_check import (
     ADJUDICATION,
     ADJUDICATION_EXTRA,
     ARCHIVE,
@@ -58,8 +55,7 @@ from eval.judge_v2_check import (  # noqa: E402
 logger = logging.getLogger(__name__)
 HOLDOUT = _HERE / "judge_holdout.json"
 HOLDOUT_CHECK = _HERE / "judge_holdout_check.json"
-DEFAULT_ADJUDICATOR = "anthropic/claude-opus-5.5"
-# Opus 5.5 can't turn thinking off (adaptive, effort low), and thinking counts
+# The adjudicator is settings.adjudicator_model (ADJUDICATOR_MODEL). Opus 5.5 can't turn thinking off (adaptive, effort low), and thinking counts
 # against max_tokens: a 10-passage batch with rationales needs the headroom.
 ADJUDICATOR_MAX_TOKENS = 8192
 
@@ -155,7 +151,7 @@ def build(args, settings, client) -> int:
                           per_query=args.per_query, seed=args.seed)
     query_text = {q["id"]: q["query"] for q in golden["queries"]}
     stored = {q["id"]: q["grades"] for q in golden["queries"]}
-    prompt_sha = hashlib.sha256(JUDGE_V2_PROMPT.encode()).hexdigest()[:12]
+    prompt_sha = short_hash(JUDGE_V2_PROMPT)
     print(f"hold-out: {sum(map(len, picked.values()))} pairs over {len(picked)} queries "
           f"({', '.join(sorted({family(q) for q in picked}))}); adjudicator {args.adjudicator}, rubric {prompt_sha}")
     checkpoint = Checkpoint(args.out, resume=args.resume, signature={
@@ -163,19 +159,31 @@ def build(args, settings, client) -> int:
         "queries": args.queries, "per_query": args.per_query})
     cost = JudgeCost()
     pairs: dict[str, dict[str, dict]] = {}
+    stopped = False
     for q, chunks in picked.items():
         if q in checkpoint:
             pairs[q] = checkpoint.get(q)
             continue
+        earlier = dict(checkpoint.partial(q, {}))        # BUG-81: the passages an earlier leg did pay for
         if cost.usd > args.max_usd:
-            print(f"stopping: adjudicator spend ${cost.usd:.3f} passed --max-usd {args.max_usd}")
-            break
+            if not stopped:
+                print(f"stopping: adjudicator spend ${cost.usd:.3f} passed --max-usd {args.max_usd}; "
+                      "--resume goes on from here")
+            stopped = True
+            checkpoint.failed(q)           # not done, so finish() keeps the partial
+            if earlier:
+                pairs[q] = earlier
+            continue                       # later queries may be in the checkpoint already
         cands = [{"id": int(c), "raw_content": text[int(c)]} for c in chunks]
-        got = grade_candidates_v2(client, args.adjudicator, query_text[q], cands, cost=cost,
+        got = grade_candidates_v2(client, args.adjudicator, query_text[q],
+                                  [c for c in cands if str(c["id"]) not in earlier], cost=cost,
                                   batch_size=args.per_query, max_tokens=ADJUDICATOR_MAX_TOKENS)
-        pairs[q] = {str(cid): {**j.model_dump(exclude={"id"}), "golden_v1": int(stored[q][str(cid)])}
-                    for cid, j in got.items()}
-        checkpoint.put(q, pairs[q])
+        pairs[q] = {**earlier, **{str(cid): {**j.model_dump(exclude={"id"}), "golden_v1": int(stored[q][str(cid)])}
+                                  for cid, j in got.items()}}
+        if all(str(c["id"]) in pairs[q] for c in cands):
+            checkpoint.put(q, pairs[q])
+        else:                              # some or all failed: --resume asks for the rest
+            checkpoint.failed(q, pairs[q])
         logger.info(f"{q:<44} {len(got)}/{len(cands)} graded · ${cost.usd:.3f}")
     out = {"meta": {"adjudicator": args.adjudicator, "rubric": "v2", "prompt_sha": prompt_sha,
                     "excerpt": "focused", "seed": args.seed, "cost_usd": round(cost.usd, 4),
@@ -183,9 +191,8 @@ def build(args, settings, client) -> int:
                             "graded once by the adjudicator; never tune a judge on them"},
            "queries": {q: query_text[q] for q in pairs}, "pairs": pairs}
     args.out.write_text(json.dumps(out, indent=1), encoding="utf-8")
-    checkpoint.finish()
     print(f"written {args.out}: {sum(map(len, pairs.values()))} pairs, ${cost.usd:.3f}")
-    return 0
+    return 0 if checkpoint.finish() else 1
 
 
 def check(args, settings, client) -> int:
@@ -197,7 +204,7 @@ def check(args, settings, client) -> int:
     model = args.model or settings.judge_model or light_model_for(settings, None)
     pairs = holdout["pairs"]
     text = _chunk_text(settings, sorted({int(c) for cs in pairs.values() for c in cs}))
-    prompt_sha = hashlib.sha256(JUDGE_V2_PROMPT.encode()).hexdigest()[:12]
+    prompt_sha = short_hash(JUDGE_V2_PROMPT)
     checkpoint = Checkpoint(args.out, resume=args.resume, signature={"model": model, "prompt": prompt_sha})
     cost = JudgeCost()
     graded: dict[str, dict] = {}
@@ -206,13 +213,18 @@ def check(args, settings, client) -> int:
             graded[q] = checkpoint.get(q)
             continue
         cands = [{"id": int(c), "raw_content": text[int(c)]} for c in sorted(chunks, key=int) if int(c) in text]
-        v1 = grade_candidates(client, model, holdout["queries"][q], cands)
-        v2 = grade_candidates_v2(client, model, holdout["queries"][q], cands, cost=cost)
-        graded[q] = {"v1": {str(c): g for c, g in v1.items()},
-                     "v2": {str(c): {**j.model_dump(exclude={"id"}), "derived_grade": derived_grade(j)}
-                            for c, j in v2.items()}}
-        checkpoint.put(q, graded[q])
-        logger.info(f"{q:<44} v1 {len(v1)} · v2 {len(v2)} of {len(cands)}")
+        earlier = checkpoint.partial(q, {"v1": {}, "v2": {}})      # BUG-81: what an earlier leg did pay for
+        ask_v1, ask_v2 = ([c for c in cands if str(c["id"]) not in earlier[k]] for k in ("v1", "v2"))
+        v1 = grade_candidates(client, model, holdout["queries"][q], ask_v1) if ask_v1 else {}
+        v2 = grade_candidates_v2(client, model, holdout["queries"][q], ask_v2, cost=cost) if ask_v2 else {}
+        graded[q] = {"v1": {**earlier["v1"], **{str(c): g for c, g in v1.items()}},
+                     "v2": {**earlier["v2"], **{str(c): {**j.model_dump(exclude={"id"}), "derived_grade": derived_grade(j)}
+                                                for c, j in v2.items()}}}
+        if len(v1) == len(ask_v1) and len(v2) == len(ask_v2):
+            checkpoint.put(q, graded[q])
+        else:                              # a judge left passages out: --resume asks it for those
+            checkpoint.failed(q, graded[q])
+        logger.info(f"{q:<44} v1 {len(graded[q]['v1'])} · v2 {len(graded[q]['v2'])} of {len(cands)}")
     truth = {q: {c: int(j["grade"]) for c, j in cs.items()} for q, cs in pairs.items()}
     graders = {
         "golden_v1_head": {q: {c: int(j["golden_v1"]) for c, j in cs.items()} for q, cs in pairs.items()},
@@ -226,8 +238,13 @@ def check(args, settings, client) -> int:
     _print_report(rep)
     args.out.write_text(json.dumps({"model": model, "prompt_sha": prompt_sha, "report": rep, "graded": graded},
                                    indent=1), encoding="utf-8")
-    checkpoint.finish()
     print(f"  written {args.out}")
+    if not checkpoint.finish():
+        return 1
+    meta = holdout["meta"]
+    runs.record_run(runs.JUDGE_HOLDOUT, {"model": model, "adjudicator": meta["adjudicator"], "prompt_sha": prompt_sha,
+                                         "holdout_seed": meta.get("seed"), "resumed": args.resume},
+                    {"report": rep}, args.ledger.totals()["usd"], models=[model], started_at=args.started)
     return 0
 
 
@@ -235,7 +252,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build", help="sample fresh pairs and have the adjudicator grade them")
-    b.add_argument("--adjudicator", default=DEFAULT_ADJUDICATOR)
+    b.add_argument("--adjudicator", default=None, help="model id (default: settings.adjudicator_model)")
     b.add_argument("--queries", type=int, default=16)
     b.add_argument("--per-query", type=int, default=10)
     b.add_argument("--seed", type=int, default=6)
@@ -248,6 +265,9 @@ def main(argv=None) -> int:
     c.add_argument("--out", type=Path, default=HOLDOUT_CHECK)
     c.add_argument("--resume", action="store_true")
     args = ap.parse_args(argv)
+    from shared import spend
+    args.ledger = spend.track_cli()      # COST-2: prints what the run paid at exit
+    args.started = runs.now()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     for noisy in ("httpx", "httpx2", "anthropic"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
@@ -256,6 +276,8 @@ def main(argv=None) -> int:
     from shared.llm import create_llm_client
     settings = Settings()
     client = create_llm_client(settings)
+    if args.cmd == "build":
+        args.adjudicator = args.adjudicator or settings.adjudicator_model
     return build(args, settings, client) if args.cmd == "build" else check(args, settings, client)
 
 

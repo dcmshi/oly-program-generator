@@ -11,11 +11,16 @@ neighbour (up to the level's maximum), otherwise that block is shortened.
 
 When a block completes, `reflow` re-fits what remains:
   * competition date → the tail is re-planned from the weeks actually left, so
-    a late or early finish never pushes the peak off the meet;
+    a late or early finish never pushes the peak off the meet. The tail always
+    ends in exactly one realization block and never holds a second general-prep
+    opener (BUG-25). It doesn't go back to a phase before the one just
+    completed, with one exception: after an intensification with more weeks
+    left than a normal peak, the gap is trained — a full accumulation →
+    intensification wave when both fit, else a second intensification;
   * a held phase (the outcome verdict repeats it) becomes the next block —
     without a meet it is inserted and the plan grows; with a meet it replaces
-    the next preparatory block, and is skipped when only intensification /
-    realization remain (the date wins).
+    the next preparatory block, and is skipped when only later phases remain
+    (the date wins).
 
 Block status is not stored: a block with a generated_programs row
 (`macrocycle_block_index`) takes that program's status, the rest are planned.
@@ -38,6 +43,7 @@ from shared.constants import (
     MACROCYCLE_WEEKS_MIN,
 )
 from shared.db import execute, execute_returning, fetch_all, fetch_one
+from shared.timeutil import today_in_tz
 
 logger = logging.getLogger(__name__)
 
@@ -93,11 +99,50 @@ def plan_blocks(level: str, total_weeks: int, *, competition: bool) -> list[dict
     n = max(1, round(prep_weeks / default))
     while -(-prep_weeks // n) > top:
         n += 1
-    sizes = [prep_weeks // n + (1 if i < prep_weeks % n else 0) for i in range(n)]
-    prep = [{"phase": "accumulation", "weeks": w, "note": ""} for w in sizes]
+    prep = [{"phase": "accumulation", "weeks": w, "note": ""} for w in _near_equal(prep_weeks, n)]
     if total_weeks >= MACROCYCLE_GENERAL_PREP_MIN_WEEKS and n >= 2:
         prep[0]["phase"] = "general_prep"
     return prep + [inten, real]
+
+
+def _near_equal(weeks: int, n: int) -> list[int]:
+    """`weeks` split into `n` block lengths at most one apart, longest first."""
+    return [weeks // n + (1 if i < weeks % n else 0) for i in range(n)]
+
+
+def _meet_tail(level: str, completed_phase: str, weeks_left: int) -> list[dict]:
+    """The blocks from now to the meet after a `completed_phase` block (never
+    realization). Always ends in the one realization block, at least one week
+    long even when the meet is days away or past (BUG-26):
+
+      * after intensification the realization has its normal length and ends on
+        the meet week; the weeks before it are trained
+        (`_tail_after_intensification`);
+      * otherwise the weeks left are laid out afresh, and the layout's
+        general-prep opener becomes accumulation — the macrocycle already has
+        its opener (BUG-25). A *held* general prep is put back by `reflow`."""
+    weeks_left = max(1, weeks_left)
+    if completed_phase == "intensification":
+        return _tail_after_intensification(level, weeks_left)
+    tail = plan_blocks(level, weeks_left, competition=True)
+    return [{**b, "phase": "accumulation"} if b["phase"] == "general_prep" else b for b in tail]
+
+
+def _tail_after_intensification(level: str, weeks_left: int) -> list[dict]:
+    """The peak, and what fills the gap before it. Two blocks or more: a new
+    wave, accumulation then one closing intensification — the one case where a
+    tail goes back a phase. Room for one block: a second intensification. Under
+    a minimum block: the realization absorbs it."""
+    top = BLOCK_WEEKS_MAX_BY_LEVEL[_level(level)]
+    peak = min(block_weeks(level, "realization"), weeks_left)
+    gap = weeks_left - peak
+    if gap < BLOCK_WEEKS_MIN:
+        return [{"phase": "realization", "weeks": min(top, peak + gap), "note": "peak for the meet"}]
+    # two blocks when both reach the minimum, more only when two would pass the maximum
+    n = 1 if gap < 2 * BLOCK_WEEKS_MIN else max(2, -(-gap // top))
+    phases = ["accumulation"] * (n - 1) + ["intensification"]
+    return [{"phase": p, "weeks": w, "note": ""} for p, w in zip(phases, _near_equal(gap, n), strict=True)] + [
+        {"phase": "realization", "weeks": peak, "note": "peak for the meet"}]
 
 
 def reflow(blocks: list[dict], completed_index: int, verdict: dict | None, level: str,
@@ -115,11 +160,10 @@ def reflow(blocks: list[dict], completed_index: int, verdict: dict | None, level
     if weeks_to_competition is not None:
         if held_phase == "realization":
             return done, ""                  # the peak is done — never plan a second one
-        tail = (plan_blocks(level, weeks_to_competition, competition=True)
-                if weeks_to_competition >= BLOCK_WEEKS_MIN else [])
+        tail = _meet_tail(level, held_phase, weeks_to_competition)
         if not hold:
             return done + tail, ""
-        if tail and tail[0]["phase"] not in _PROTECTED_PHASES:
+        if tail[0]["phase"] == held_phase or tail[0]["phase"] not in _PROTECTED_PHASES:
             tail[0] = {**tail[0], "phase": held_phase, "note": f"repeat — {reason}"}
             return done + tail, f"{held_phase.replace('_', ' ').title()} repeated: {reason}."
         return done + tail, (f"{held_phase.replace('_', ' ').title()} would repeat ({reason}), but the meet "
@@ -230,7 +274,9 @@ def reflow_after_completion(conn, program_id: int, outcome, today: date | None =
     marked `reflowed`; a second call waits for the first to commit, sees the
     mark and changes nothing."""
     prog = fetch_one(conn, "SELECT athlete_id, macrocycle_id, macrocycle_block_index, status, "
-                           "athlete_snapshot->>'level' AS level FROM generated_programs WHERE id = %s",
+                           "athlete_snapshot->>'level' AS level, "
+                           "(SELECT a.timezone FROM athletes a WHERE a.id = generated_programs.athlete_id) AS timezone "
+                           "FROM generated_programs WHERE id = %s",
                      (program_id,))
     if not prog or prog["macrocycle_id"] is None or prog["macrocycle_block_index"] is None:
         return None
@@ -244,7 +290,8 @@ def reflow_after_completion(conn, program_id: int, outcome, today: date | None =
     if prog["macrocycle_block_index"] < len(mc["blocks"]) and mc["blocks"][prog["macrocycle_block_index"]].get("reflowed"):
         logger.info(f"Macrocycle {mc['id']} block {prog['macrocycle_block_index']} already re-flowed — unchanged")
         return None
-    today = today or date.today()
+    # the athlete's calendar day, as ASSESS counts the weeks to a meet (UTIL-13)
+    today = today or today_in_tz(prog.get("timezone"))
     weeks_left = (mc["competition_date"] - today).days // 7 if mc["competition_date"] else None
     verdict = getattr(outcome, "phase_verdict", None)
     if verdict is not None and not isinstance(verdict, dict):

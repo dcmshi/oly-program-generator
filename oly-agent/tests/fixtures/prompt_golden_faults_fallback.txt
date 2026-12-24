@@ -36,9 +36,9 @@ Injuries: none
   snatch: 100.0kg
 
 ## Lift Ratios (structural balance indicators)
-  Sn/C&J: 67% (target 77–83%) ↓ below target — consider structural work
-  Sn/BS: 71% (target 60–67%) ↑ above target
-  C&J/BS: 107% (target 75–82%) ↑ above target
+  Snatch / C&J: 67% (typical 78%–83%) ↓ low — Kono: most likely snatch technique; Roman: give the snatch exercises a larger share
+  Snatch / Back Squat: 71% (typical 60%–65%) ↑ high — Everett: already lifting a large share of the squat, build squat strength
+  Back Squat / C&J: 93% (typical 125%–135%) ↓ low — Everett: build squat strength; Roman: give squats a larger share
 
 ## Previous Program
   None — this is the athlete's first program.
@@ -65,7 +65,8 @@ Supporting work: squat
 Target competition lift reps this session: 6
 
 ## Prilepin's Chart Reference
-  (standard Prilepin guidelines apply)
+  Zone 70-80%: optimal 18 reps/session (range 12-24), 3-6 reps/set
+  Zone 80-90%: optimal 15 reps/session (range 10-20), 2-4 reps/set
 
 ## Already Prescribed This Week
   (first session of the week)

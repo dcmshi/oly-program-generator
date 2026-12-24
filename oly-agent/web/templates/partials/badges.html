@@ -1,0 +1,9 @@
+{# UX-65: the one phase badge and the one status badge. Import with
+   {% import "partials/badges.html" as badges %}. `id` / `oob` are for the
+   program page's header badge, which status changes swap out-of-band. #}
+{% macro phase_badge(phase) -%}
+<span class="text-xs px-2 py-0.5 rounded-full font-medium {{ phase | phase_color }}">{{ phase | phase_label }}</span>
+{%- endmacro %}
+{% macro status_badge(status, id=none, oob=false) -%}
+<span{% if id %} id="{{ id }}"{% endif %}{% if oob %} hx-swap-oob="true"{% endif %} class="text-xs px-2 py-0.5 rounded-full font-medium {{ status | status_color }}">{{ (status or '—') | capitalize }}</span>
+{%- endmacro %}

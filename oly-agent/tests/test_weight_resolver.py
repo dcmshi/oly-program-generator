@@ -5,7 +5,7 @@ resolve_exercise_ids, attach_source_chunk_ids.
 
 No DB or API keys needed.
 
-Run: python tests/test_weight_resolver.py
+Run: PYTHONUTF8=1 uv run pytest tests/test_weight_resolver.py
 """
 
 import sys
@@ -20,8 +20,6 @@ from weight_resolver import (
     resolve_exercise_ids,
     resolve_weights,
 )
-
-from shared.constants import MAX_SOURCE_CHUNKS_PER_EXERCISE
 
 # ── Fixtures ───────────────────────────────────────────────────
 
@@ -197,68 +195,15 @@ def test_attach_chunk_ids_null_rationale_no_crash():
     """AGT-M3: '"selection_rationale": null' passes every parse/validate gate,
     so it must not crash the resolution stage after validation succeeded."""
     exercises = [{"exercise_name": "Snatch", "selection_rationale": None}]
-    context = {"programming_rationale": [{"id": 1}], "fault_correction_chunks": [{"id": 2}]}
-    result = attach_source_chunk_ids(exercises, context)
-    assert result[0]["source_chunk_ids"] == [1], result[0]["source_chunk_ids"]
-
-
-def test_attach_chunk_ids_fault_rationale():
-    """Fault-related exercises get fault chunk IDs first, then rationale, capped."""
-    exercises = [{"exercise_name": "Snatch", "selection_rationale": "Addresses slow turnover fault"}]
-    context = {
-        "programming_rationale": [{"id": 10}, {"id": 11}],
-        "fault_correction_chunks": [{"id": 20}, {"id": 21}],
-    }
-    result = attach_source_chunk_ids(exercises, context)
-    ids = result[0]["source_chunk_ids"]
-    assert ids[:2] == [20, 21], ids  # fault ids first, order preserved
-    assert 10 in ids                 # rationale follows
-    assert len(ids) <= MAX_SOURCE_CHUNKS_PER_EXERCISE
-
-
-def test_attach_chunk_ids_capped_and_ordered():
-    """R11: more chunks than the cap → only the top-N, most-relevant first."""
-    exercises = [{"exercise_name": "Snatch", "selection_rationale": "build strength"}]
-    context = {
-        "programming_rationale": [{"id": i} for i in (1, 2, 3, 4, 5)],
-        "fault_correction_chunks": [],
-    }
-    result = attach_source_chunk_ids(exercises, context)
-    ids = result[0]["source_chunk_ids"]
-    assert ids == [1, 2, 3, 4, 5][:MAX_SOURCE_CHUNKS_PER_EXERCISE], ids  # capped, order preserved
-    assert len(ids) == MAX_SOURCE_CHUNKS_PER_EXERCISE
-
-
-def test_attach_chunk_ids_no_fault_rationale():
-    """Exercises without fault rationale only get programming_rationale IDs."""
-    exercises = [{"exercise_name": "Back Squat", "selection_rationale": "Build leg strength"}]
-    context = {
-        "programming_rationale": [{"id": 10}],
-        "fault_correction_chunks": [{"id": 20}],
-    }
-    result = attach_source_chunk_ids(exercises, context)
-    ids = set(result[0]["source_chunk_ids"])
-    assert 10 in ids
-    assert 20 not in ids, "fault IDs should not be attached without fault rationale"
+    result = attach_source_chunk_ids(exercises, {"context_chunks": [{"id": 1}]})
+    assert result[0]["source_chunk_ids"] == [], result[0]["source_chunk_ids"]
 
 
 def test_attach_chunk_ids_empty_context():
     """Empty retrieval context → empty source_chunk_ids."""
     exercises = [{"exercise_name": "Snatch", "selection_rationale": ""}]
-    result = attach_source_chunk_ids(exercises, {"programming_rationale": [], "fault_correction_chunks": []})
+    result = attach_source_chunk_ids(exercises, {"context_chunks": []})
     assert result[0]["source_chunk_ids"] == []
-
-
-def test_attach_chunk_ids_no_duplicates():
-    """source_chunk_ids contains no duplicates."""
-    exercises = [{"exercise_name": "Snatch", "selection_rationale": "correct fault"}]
-    context = {
-        "programming_rationale": [{"id": 10}, {"id": 10}],  # duplicate
-        "fault_correction_chunks": [{"id": 10}],             # same ID
-    }
-    result = attach_source_chunk_ids(exercises, context)
-    ids = result[0]["source_chunk_ids"]
-    assert len(ids) == len(set(ids)), f"Duplicate IDs: {ids}"
 
 
 # ── apply_projected_maxes ──────────────────────────────────────
@@ -323,83 +268,6 @@ def test_projected_maxes_original_dict_not_mutated():
     assert maxes["snatch"] == 100.0, "Original maxes dict must not be mutated"
 
 
-# ── Runner ────────────────────────────────────────────────────
-
-TESTS = [
-    # apply_projected_maxes — audit2-L6
-    ("projection: past competition → current maxes (audit2-L6)", test_projection_skipped_for_past_competition),
-    ("projection: future competition → targets", test_projection_applies_for_future_competition),
-    # attach_source_chunk_ids — AGT-M3
-    ("attach_chunk_ids: null selection_rationale no crash (AGT-M3)", test_attach_chunk_ids_null_rationale_no_crash),
-    # build_maxes_dict
-    ("build_maxes_dict: known names → correct refs", test_build_maxes_known_names),
-    ("build_maxes_dict: unknown name → snake_case fallback", test_build_maxes_unknown_name_snake_case),
-    ("build_maxes_dict: weight stored as float", test_build_maxes_float_conversion),
-    ("build_maxes_dict: empty input → empty dict", test_build_maxes_empty),
-    # resolve_weights
-    ("resolve_weights: 100kg × 75% = 75.0", test_resolve_weights_basic),
-    ("resolve_weights: rounds to 0.5kg", test_resolve_weights_rounds_to_half_kg),
-    ("resolve_weights: 125kg × 80% = 100.0", test_resolve_weights_125kg_cj_80pct),
-    ("resolve_weights: no pct/ref → None", test_resolve_weights_missing_ref_returns_none),
-    ("resolve_weights: unknown ref → None", test_resolve_weights_unknown_ref_returns_none),
-    ("resolve_weights: multiple exercises resolved", test_resolve_weights_multiple_exercises),
-    # resolve_exercise_ids
-    ("resolve_exercise_ids: found → correct id", test_resolve_exercise_ids_found),
-    ("resolve_exercise_ids: case insensitive", test_resolve_exercise_ids_case_insensitive),
-    ("resolve_exercise_ids: not found → None", test_resolve_exercise_ids_not_found_returns_none),
-    ("resolve_exercise_ids: empty list → empty", test_resolve_exercise_ids_empty_list),
-    # attach_source_chunk_ids
-    ("attach_chunk_ids: fault rationale → fault + rationale IDs", test_attach_chunk_ids_fault_rationale),
-    ("attach_chunk_ids: capped and ordered (R11)", test_attach_chunk_ids_capped_and_ordered),
-    ("attach_chunk_ids: no fault → only rationale IDs", test_attach_chunk_ids_no_fault_rationale),
-    ("attach_chunk_ids: empty context → empty list", test_attach_chunk_ids_empty_context),
-    ("attach_chunk_ids: no duplicate IDs", test_attach_chunk_ids_no_duplicates),
-    # apply_projected_maxes
-    ("apply_projected_maxes: realization + higher target → overrides", test_projected_maxes_realization_overrides),
-    ("apply_projected_maxes: target below current → no downgrade", test_projected_maxes_no_downgrade),
-    ("apply_projected_maxes: non-realization phase → unchanged", test_projected_maxes_non_realization_phase),
-    ("apply_projected_maxes: no goal → unchanged", test_projected_maxes_no_goal),
-    ("apply_projected_maxes: partial targets (only snatch)", test_projected_maxes_partial_targets),
-    ("apply_projected_maxes: equal target not applied", test_projected_maxes_equal_target_not_applied),
-    ("apply_projected_maxes: original dict not mutated", test_projected_maxes_original_dict_not_mutated),
-]
-
-
-def main():
-    failures = []
-    results = []
-    for name, fn in TESTS:
-        try:
-            fn()
-            ok, msg = True, ""
-            results.append((name, ok, msg))
-            if not ok:
-                failures.append(name)
-        except Exception as e:
-            results.append((name, False, str(e)))
-            failures.append(name)
-
-    print(f"\n{'='*50}")
-    print("WEIGHT RESOLVER — Test Results")
-    print(f"{'='*50}")
-    for name, ok, msg in results:
-        status = "✓" if ok else "✗"
-        print(f"  {status} {name}" + (f"\n      {msg}" if not ok else ""))
-
-    total = len(TESTS)
-    passed = total - len(failures)
-    print(f"\n{passed}/{total} passed")
-    if failures:
-        print("\nFailed:")
-        for f in failures:
-            print(f"  - {f}")
-        sys.exit(1)
-
-
-if __name__ == "__main__":
-    main()
-
-
 # ── RAG-M5: [Cn] citations → source_chunk_ids; heuristic fallback ────────────
 
 def test_cited_context_labels_parses_bracket_forms():
@@ -420,26 +288,25 @@ def test_citations_map_to_labelled_chunks_in_prompt_order():
         {"exercise_name": "Snatch", "selection_rationale": "Volume per [C3]; positions per [C1]."},
         {"exercise_name": "Pause Squat", "selection_rationale": "Cited twice [C2] and again [C2], plus out of range [C9]."},
     ]
-    attach_source_chunk_ids(exercises, {"context_chunks": ctx, "programming_rationale": ctx, "fault_correction_chunks": []})
+    attach_source_chunk_ids(exercises, {"context_chunks": ctx})
     assert exercises[0]["source_chunk_ids"] == [503, 501]
     assert exercises[1]["source_chunk_ids"] == [502]
 
 
-def test_no_citations_falls_back_to_heuristic_session_trace():
+def test_an_exercise_that_cites_nothing_gets_no_chunk_ids():
+    """BUG-30: `[none]` (and a rationale with no valid label) used to pull in
+    every chunk of the session through a keyword heuristic."""
     from weight_resolver import attach_source_chunk_ids
 
-    ctx = [{"id": 501, "chunk_type": "fault_correction"}, {"id": 502, "chunk_type": "periodization"}]
+    ctx = [{"id": 11, "chunk_type": "fault_correction"}, {"id": 12, "chunk_type": "periodization"}]
     exercises = [
+        {"exercise_name": "Clean Pull", "selection_rationale": "Builds the pull [none]"},
         {"exercise_name": "Snatch Balance", "selection_rationale": "Addresses the forward miss."},
-        {"exercise_name": "Back Squat", "selection_rationale": "Leg strength for the block."},
+        {"exercise_name": "Back Squat", "selection_rationale": "Leg strength [C9]."},
     ]
-    attach_source_chunk_ids(exercises, {
-        "context_chunks": ctx,
-        "programming_rationale": ctx,
-        "fault_correction_chunks": [ctx[0]],
-    })
-    assert exercises[0]["source_chunk_ids"] == [501, 502]   # fault chunk first (keyword), then the rest
-    assert exercises[1]["source_chunk_ids"] == [501, 502]   # session-level trace, as before
+    attach_source_chunk_ids(exercises, {"context_chunks": ctx, "programming_rationale": ctx,
+                                        "fault_correction_chunks": [ctx[0]]})
+    assert [ex["source_chunk_ids"] for ex in exercises] == [[], [], []]
 
 
 def test_citations_capped_at_max_source_chunks():

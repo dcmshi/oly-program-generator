@@ -58,6 +58,7 @@ def test_page_renders_from_recorded_maxes_only():
     goal = {"competition_date": date(2027, 3, 6), "competition_name": "Spring Open",
             "target_snatch_kg": None, "target_cj_kg": None}
     with patch("web.queries.program.get_athlete_maxes", return_value=maxes), \
+         patch("web.queries.dashboard.get_athlete_timezone", return_value="UTC"), \
          patch("web.queries.profile.get_active_goal", return_value=goal):
         r = _client.get("/competition")
     assert r.status_code == 200

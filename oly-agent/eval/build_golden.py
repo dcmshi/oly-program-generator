@@ -29,11 +29,6 @@ from pathlib import Path
 from typing import Any
 
 _HERE = Path(__file__).resolve().parent
-_AGENT = _HERE.parent
-_REPO = _AGENT.parent
-for p in (str(_REPO), str(_AGENT), str(_REPO / "oly-ingestion")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
 
 from shared.constants import GOLDEN_GRADER_MAX_TOKENS, SNIPPET_MAX_CHARS, VECTOR_SEARCH_MIN_SIMILARITY
 from shared.excerpt import focused_excerpt
@@ -111,11 +106,15 @@ def candidate_pool(loader, query: dict, n: int = CANDIDATES_PER_RETRIEVER) -> li
     graded (AUD-3). A query with `athlete_populations` (session-shaped, RAGX-7)
     adds the dense top-n under the population-source penalty production
     applies, so the chunks that move up when population sources move down are
-    graded too."""
+    graded too.
+
+    The leg production runs comes first, so the pool's head is the ranking
+    `run_eval` scores; it is stored as the query's `ranking`, which the offline
+    gate replays (tools/record_eval_fixture.py)."""
     pool: dict[int, dict] = {}
     legs: list[dict] = [{"hybrid": False}, {"hybrid": True, "lexical_weight": 1.0}]
     if query.get("athlete_populations") is not None:
-        legs.append({"hybrid": False, "athlete_populations": query["athlete_populations"]})
+        legs.insert(0, {"hybrid": False, "athlete_populations": query["athlete_populations"]})
     for leg in legs:
         for r in loader.similarity_search(
             query=query["query"], top_k=n, min_similarity=VECTOR_SEARCH_MIN_SIMILARITY,
@@ -159,7 +158,8 @@ def parse_grades(raw_text: str, allowed_ids: set[int]) -> dict[int, int]:
     return grades
 
 
-def grade_candidates(client, model: str, query: str, candidates: list[dict]) -> dict[int, int]:
+def grade_candidates(client, model: str, query: str, candidates: list[dict],
+                     max_tokens: int = GOLDEN_GRADER_MAX_TOKENS) -> dict[int, int]:
     """Grade a query's candidate pool in batches. A batch whose reply can't be
     graded is retried once with a stricter instruction and then skipped with a
     warning — the query keeps the grades of its other batches."""
@@ -171,7 +171,7 @@ def grade_candidates(client, model: str, query: str, candidates: list[dict]) -> 
         for attempt in (1, 2):
             try:
                 message = create_message_with_retries(
-                    client, spend_role="judge", model=model, max_tokens=GOLDEN_GRADER_MAX_TOKENS,
+                    client, spend_role="judge", model=model, max_tokens=max_tokens,
                     messages=[{"role": "user", "content": prompt}],
                     **json_schema_kwargs(GRADING_SCHEMA, thinking_kwargs(model, "disabled")),
                 )
@@ -204,6 +204,8 @@ def main(argv=None) -> int:
                         help="keep this golden set's grades and grade only the candidates it lacks — the union "
                              "pool for comparing two retrievers (e.g. embedding models) on the same labels")
     args = parser.parse_args(argv)
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
 
     from eval.queries import all_queries
     from loaders.vector_loader import VectorLoader
@@ -253,6 +255,8 @@ def main(argv=None) -> int:
                 continue
             pool = candidate_pool(loader, q)
             prior = base.get(q["id"], {})
+            if checkpoint is not None:               # BUG-81: the batches an earlier leg did pay for
+                prior = checkpoint.partial(q["id"], prior)
             new = [c for c in pool if str(c["id"]) not in prior.get("grades", {})]
             if args.dry_run:
                 print(f"{q['id']:44s} pool={len(pool):3d} ungraded={len(new):3d}  {q['query'][:60]}")
@@ -272,8 +276,12 @@ def main(argv=None) -> int:
             row["grades"] = grades
             row["snippets"] = {**prior.get("snippets", {}),
                                **{str(c["id"]): str(c.get("raw_content", ""))[:160] for c in pool}}
+            row["ranking"] = [c["id"] for c in pool[:CANDIDATES_PER_RETRIEVER]]     # `snippets` loses it on --extend
             graded.append(row)
-            checkpoint.put(q["id"], graded[-1])
+            if all(str(c["id"]) in grades for c in new):
+                checkpoint.put(q["id"], row)
+            else:                                    # a batch failed: --resume asks for the rest (BUG-81)
+                checkpoint.failed(q["id"], row)
             n2 = sum(1 for g in grades.values() if g == 2)
             print(f"{q['id']:44s} pool={len(pool):3d} graded={len(grades):3d} grade2={n2:2d}"
                   + (f"  ${cost.usd:.3f}" if cost is not None else ""))
@@ -294,9 +302,8 @@ def main(argv=None) -> int:
     }
     args.out.write_text(json.dumps(out, indent=1), encoding="utf-8")
     assert checkpoint is not None   # dry runs returned above
-    checkpoint.finish()
     print(f"\ngolden set written: {args.out} ({len(graded)} queries)")
-    return 0
+    return 0 if checkpoint.finish() else 1
 
 
 if __name__ == "__main__":

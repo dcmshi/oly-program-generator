@@ -120,6 +120,9 @@ def test_outcome_summary_empty_dict_uses_defaults():
     assert o.rpe_trend == "stable"
     assert o.phase_verdict is None
     assert o.make_rate_by_lift == {}
+    # a stored null is "not logged", not the default
+    unlogged = OutcomeSummary.model_validate({"avg_make_rate": None, "avg_rpe_deviation": None})
+    assert unlogged.avg_make_rate is None and unlogged.avg_rpe_deviation is None
 
 
 def test_outcome_summary_null_phase_verdict():

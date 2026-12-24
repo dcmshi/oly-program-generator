@@ -60,10 +60,11 @@ async def get_full_training_log(conn, athlete_id: int) -> list[dict]:
     Sessions with no logged exercises produce a single row with null exercise fields.
     """
     from web.async_db import async_fetch_all
+    from web.queries.log_session import SETS_COLUMN
 
     return await async_fetch_all(
         conn,
-        """
+        f"""
         SELECT
             tl.log_date,
             gp.name                     AS program_name,
@@ -85,7 +86,9 @@ async def get_full_training_log(conn, athlete_id: int) -> list[dict]:
             tle.rpe                     AS exercise_rpe,
             tle.rpe_deviation,
             tle.make_rate,
-            tle.technical_notes
+            tle.technical_notes,
+            tle.video_url,
+            {SETS_COLUMN}
         FROM training_logs tl
         LEFT JOIN program_sessions  ps  ON ps.id  = tl.session_id
         LEFT JOIN generated_programs gp ON gp.id  = ps.program_id

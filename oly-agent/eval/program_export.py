@@ -21,12 +21,10 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
-from shared.config import Settings  # noqa: E402
-from shared.constants import WARMUP_INTENSITY_CUTOFF_PCT  # noqa: E402
-from shared.db import fetch_all, fetch_one, get_connection  # noqa: E402
-from shared.exercise_mapping import is_competition_lift, is_warmup_set  # noqa: E402
+from shared.config import Settings
+from shared.constants import WARMUP_INTENSITY_CUTOFF_PCT
+from shared.db import fetch_all, fetch_one, get_connection
+from shared.exercise_mapping import is_competition_lift, is_warmup_set
 
 CHROME_CANDIDATES = [
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",

@@ -36,12 +36,8 @@ import sys
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
-_AGENT = _HERE.parent
-_REPO = _AGENT.parent
-for p in (str(_REPO), str(_AGENT), str(_REPO / "oly-ingestion")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
 
+from eval import runs
 from eval.metrics import score_query, summarize
 
 from shared.constants import (
@@ -258,6 +254,9 @@ def main(argv=None) -> int:
     parser.add_argument("--composed", action="store_true",
                         help="EVAL-1: score session queries as composed for the prompt (report only, no gate)")
     args = parser.parse_args(argv)
+    from shared import spend
+    ledger = spend.track_cli()           # COST-2: prints what the run paid at exit
+    started = runs.now()
 
     if not args.golden.exists():
         from eval.queries import all_queries
@@ -281,6 +280,13 @@ def main(argv=None) -> int:
     if args.rerank is not None or RERANK_ENABLED:
         from rerank import ListwiseReranker
         reranker = ListwiseReranker.from_settings(settings, args.rerank or None)
+    # what the run searched with; only a `production` run is held to the gate on /admin/eval (FEAT-37)
+    config = {
+        "production": (args.golden.resolve() == GOLDEN_PATH and args.top_k == VECTOR_SEARCH_DEFAULT_TOP_K and not search_kwargs
+                       and hybrid == HYBRID_SEARCH_ENABLED and (reranker is not None) == RERANK_ENABLED),
+        "top_k": args.top_k, "hybrid": hybrid, **search_kwargs,
+        "rerank": reranker.model if reranker is not None else None,
+        "golden_built_at": golden.get("meta", {}).get("built_at"), "embedding_model": settings.embedding_model}
     loader = VectorLoader(settings)
     if args.composed:
         from eval.queries import all_queries
@@ -290,6 +296,8 @@ def main(argv=None) -> int:
         finally:
             loader.close()
         _print_composed(composed_by_kind, MAX_CONTEXT_CHUNKS)
+        runs.record_run(runs.RUN_EVAL_COMPOSED, {**config, "k": MAX_CONTEXT_CHUNKS}, {"by_kind": composed_by_kind},
+                        ledger.totals()["usd"], models=[settings.embedding_model], started_at=started)
         return 0
     try:
         rows, summary, by_kind = evaluate(loader, golden, top_k=args.top_k, hybrid=hybrid,
@@ -307,6 +315,11 @@ def main(argv=None) -> int:
     if ungated:
         print(f"(gate compared over the baseline's kinds only: {json.dumps({k: gate_summary.get(k) for k in GATED_METRICS})}; "
               f"not gated until the next --update-baseline: {', '.join(ungated)})")
+
+    runs.record_run(runs.RUN_EVAL if reranker is None else runs.RUN_EVAL_RERANK,
+                    {**config, "update_baseline": args.update_baseline},
+                    {"summary": summary, "gate_summary": gate_summary, "by_kind": by_kind, "regressed": regressed},
+                    ledger.totals()["usd"], models=[settings.embedding_model, config["rerank"]], started_at=started)
 
     if args.update_baseline:
         gate = {"gated_metrics": list(GATED_METRICS), "tolerance": REGRESSION_TOLERANCE,

@@ -1,0 +1,36 @@
+{# FEAT-33: one plan skeleton (web/plan_compare.py), swapped in under the generate form. #}
+{% if errors %}
+<div role="alert" class="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm text-red-700">{{ errors | join(' ') }}</div>
+{% else %}
+<section class="bg-paper border border-line rounded-xl p-5 shadow-sm text-sm" aria-label="Plan preview">
+  <h2 class="font-semibold mb-1">The plan, not generated yet</h2>
+  <p class="text-xs text-ink-muted mb-3">Free: nothing was written or saved. Generating picks the exercises for each day.</p>
+  {% for note in plan.notes %}<p class="text-xs text-amber-700 mb-2">{{ note }}</p>{% endfor %}
+  <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 mb-4">
+    {% for label, value in plan.facts.items() %}
+    <div class="flex gap-2"><dt class="text-ink-muted">{{ label }}:</dt><dd class="font-medium">{{ value }}</dd></div>
+    {% endfor %}
+  </dl>
+  <div class="overflow-x-auto mb-4">
+    <table class="w-full text-left">
+      <thead><tr class="text-xs text-ink-muted border-b border-line">
+        <th scope="col" class="py-1.5 pr-3 font-medium">Week</th>
+        <th scope="col" class="py-1.5 pr-3 font-medium">Intensity</th>
+        <th scope="col" class="py-1.5 pr-3 font-medium">Competition-lift reps</th>
+      </tr></thead>
+      <tbody>
+        {% for w in plan.weeks %}
+        <tr class="border-b border-line-light">
+          <th scope="row" class="py-1.5 pr-3 font-medium whitespace-nowrap">{{ w.week }}{% if w.deload %} <span class="text-xs text-ink-muted font-normal">deload</span>{% endif %}</th>
+          <td class="py-1.5 pr-3 tabular-nums">{{ w.intensity }}</td>
+          <td class="py-1.5 pr-3 tabular-nums">{{ w.reps }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <ul class="space-y-1">
+    {% for d in plan.days %}<li><span class="text-ink-muted">Day {{ d.day }}:</span> {{ d.label }}</li>{% endfor %}
+  </ul>
+</section>
+{% endif %}

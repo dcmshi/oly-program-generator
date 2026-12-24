@@ -4,6 +4,14 @@
 
 **Current files (2026-12-10):** `eval/golden.json` (judge v2, focused excerpt, 72 queries) and `eval/baseline.json` (frozen 2026-12-10, RAGX-7/8); the judge choice rests on `eval/judge_holdout.json` / `judge_holdout_check.json`. Every older artifact named below (the September per-judge `golden_<model>.json`, `judge_adjudication*.json`, `judge_v2_check.json`, the v1-era golden and baseline, and the September–October `model_baseline_*.json` runs) moved to `eval/archive/` in EVAL-5.
 
+**Not re-run since the 2026-12-22 re-ingest.** Five research papers (sources 747, 748, 749, 751, 812) were re-ingested that day ([CORPUS.md](CORPUS.md)). The golden set has not been extended over their new chunks and the gate has not been re-run, so the golden set, the baseline and every score below describe the corpus as it was before. One graded chunk no longer exists: `11184`, grade 1 under `population:masters`.
+
+**Adjudicator.** `judge_adjudicate` and `judge_holdout build` use `ADJUDICATOR_MODEL` (default Claude Opus 5.5, under either provider); `--adjudicator` overrides it. The archived September adjudication was made by Opus 5, so don't mix the two. `judge_adjudicate` writes `eval/judge_adjudication_<adjudicator>.json` (`--out` overrides) and refuses, before any call, to replace another adjudicator's file or to write under `eval/archive/`, whose `judge_adjudication.json` is the truth set of `judge_v2_check` and `judge_holdout`; `--force` lifts both. A harness that is missing any grade of a query, or stopped at `--max-usd`, keeps its `.partial.jsonl` and exits 1. Re-run it with `--resume`: the grades already paid for are kept and only the missing passages are asked for (BUG-81).
+
+**Run history.** Every finished `run_eval` (also `--composed` and `--rerank`) and `judge_holdout check` is stored in `eval_runs` and charted on `/admin/eval`, where only runs under the production settings are held to the gate (FEAT-37). `EVAL_RUNS_RECORD=0` skips it, and `python -m eval.runs --import-baseline` adds the frozen baseline as the first point.
+
+**Offline gate.** `oly-agent/tests/test_offline_eval.py` runs in `make test`: it scores recorded rankings, so it catches a change to the metrics, the gate, the labels or the composition, not to the search. After rebuilding `golden.json`, re-record them with `tools/record_eval_fixture.py --program <id>` and read the diff of `expected`. `build_golden` stores each query's production search order as `ranking`, which the recorder replays. The current `golden.json` predates that key and was extended, so for it the recorder falls back to the order of `snippets`, where chunks added by `--extend` count as ranked last, and prints a warning.
+
 `oly-agent/eval/` scores the live retriever under **production settings**
 (`HYBRID_SEARCH_ENABLED` (dense-only since AUD-3), chunk_type preference,
 `min_similarity`, `top_k`, `RERANK_ENABLED`) against a graded relevance set, and
@@ -424,8 +432,8 @@ Haiku 4.5. Two tools now make a judge change a measured decision rather than a s
   (relevant-or-not) agreement against the stored grades; `--write` keeps the candidate's
   grades as `eval/golden_<model>.json`.
 - `eval/judge_adjudicate.py` builds the inter-judge κ matrix over every judge on disk, sends
-  each (query, chunk) pair the judges *disagree* on to a strong adjudicator (Opus 5, blind to
-  the judges' grades), and scores every judge against that adjudication.
+  each (query, chunk) pair the judges *disagree* on to a strong adjudicator (Opus 5 in this run,
+  `ADJUDICATOR_MODEL` now; blind to the judges' grades), and scores every judge against that adjudication.
 
 Agreement with Haiku alone was misleading — the two best judges scored "worst" on it:
 

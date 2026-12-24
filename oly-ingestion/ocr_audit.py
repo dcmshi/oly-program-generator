@@ -20,10 +20,12 @@ import json
 import sys
 from pathlib import Path
 
-from extractors.ocr_cache import file_sha256  # noqa: E402
-from processors.ocr_quality import assess_pages, summarize  # noqa: E402
+from paths import OCR_CACHE_DIR, ocr_cache_path
+from processors.ocr_quality import assess_pages, summarize
 
-CACHE_DIR = Path(__file__).parent / "sources" / ".ocr_cache"
+from shared.jsonio import write_json_atomic
+
+CACHE_DIR = OCR_CACHE_DIR
 
 
 def audit(cache_file: Path, pdf: Path | None, clear: bool) -> int:
@@ -45,7 +47,7 @@ def audit(cache_file: Path, pdf: Path | None, clear: bool) -> int:
     if clear and report["suspect_pages"]:
         for page in report["suspect_pages"]:
             data["pages"].pop(str(page - 1), None)
-        cache_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        write_json_atomic(cache_file, data)
         print(f"   cleared {len(report['suspect_pages'])} page(s) from the cache — re-run the ingest to re-OCR them")
     return 1 if report["pages_suspect"] else 0
 
@@ -56,7 +58,7 @@ def main() -> int:
     ap.add_argument("--clear-suspects", action="store_true", help="remove suspect pages from the cache")
     args = ap.parse_args()
     if args.pdf:
-        cache_file = CACHE_DIR / f"{file_sha256(args.pdf)}.json"
+        cache_file = ocr_cache_path(args.pdf, CACHE_DIR)
         if not cache_file.exists():
             sys.exit(f"no OCR cache for {args.pdf.name} ({cache_file.name})")
         return audit(cache_file, args.pdf, args.clear_suspects)

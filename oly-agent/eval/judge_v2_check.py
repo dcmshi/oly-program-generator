@@ -33,22 +33,18 @@ tuned on its misses.
 """
 
 import argparse
-import hashlib
 import json
 import logging
 import sys
 from collections import Counter
 from pathlib import Path
 
-_HERE = Path(__file__).resolve().parent
-_AGENT = _HERE.parent
-_REPO = _AGENT.parent
-for p in (str(_REPO), str(_AGENT), str(_REPO / "oly-ingestion")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+from shared.hashing import short_hash
 
-from eval.judge_agreement import weighted_kappa  # noqa: E402
-from eval.judge_v2 import (  # noqa: E402
+_HERE = Path(__file__).resolve().parent
+
+from eval.judge_agreement import weighted_kappa
+from eval.judge_v2 import (
     JUDGE_V2_PROMPT,
     JudgeCost,
     PassageJudgment,
@@ -146,6 +142,8 @@ def main(argv=None) -> int:
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--out", type=Path, default=OUT)
     args = ap.parse_args(argv)
+    from shared import spend
+    spend.track_cli()                    # COST-2: prints what the run paid at exit
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     for noisy in ("httpx", "httpx2", "anthropic"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
@@ -178,12 +176,13 @@ def main(argv=None) -> int:
     if missing:
         print(f"  {len(missing)} chunk(s) no longer in the corpus — their pairs are skipped")
 
-    prompt_hash = hashlib.sha256(JUDGE_V2_PROMPT.encode()).hexdigest()[:12]
+    prompt_hash = short_hash(JUDGE_V2_PROMPT)
     checkpoint = Checkpoint(args.out, resume=args.resume, signature={"model": model, "prompt": prompt_hash})
     client = create_llm_client(settings)
     cost = JudgeCost()
     judged: dict[str, dict[str, dict]] = {}
     done_pairs = 0
+    stopped = False
     for q, chunks in truth.items():
         if q not in query_text:
             continue
@@ -193,13 +192,23 @@ def main(argv=None) -> int:
             continue
         if args.limit and done_pairs >= args.limit:
             break
+        judged[q] = dict(checkpoint.partial(q, {}))      # BUG-81: the batches an earlier leg did pay for
         if cost.usd > args.max_usd:
-            print(f"stopping: judge spend ${cost.usd:.3f} passed --max-usd {args.max_usd}")
-            break
+            if not stopped:
+                print(f"stopping: judge spend ${cost.usd:.3f} passed --max-usd {args.max_usd}; --resume goes on from here")
+            stopped = True
+            checkpoint.failed(q)           # not done, so finish() keeps the partial
+            done_pairs += len(judged[q])
+            continue                       # later queries may be in the checkpoint already
         cands = [{"id": int(c), "raw_content": text[int(c)]} for c in sorted(chunks, key=int) if int(c) in text]
-        got: dict[int, PassageJudgment] = grade_candidates_v2(client, model, query_text[q], cands, cost=cost)
-        judged[q] = {str(cid): {**j.model_dump(exclude={"id"}), "derived_grade": derived_grade(j)} for cid, j in got.items()}
-        checkpoint.put(q, judged[q])
+        got: dict[int, PassageJudgment] = grade_candidates_v2(
+            client, model, query_text[q], [c for c in cands if str(c["id"]) not in judged[q]], cost=cost)
+        judged[q].update({str(cid): {**j.model_dump(exclude={"id"}), "derived_grade": derived_grade(j)}
+                          for cid, j in got.items()})
+        if all(str(c["id"]) in judged[q] for c in cands):
+            checkpoint.put(q, judged[q])
+        else:                              # a batch failed: --resume asks for the rest
+            checkpoint.failed(q, judged[q])
         done_pairs += len(judged[q])
         logger.info(f"{q:<44} {len(got)}/{len(cands)} judged · ${cost.usd:.3f}")
 
@@ -213,9 +222,8 @@ def main(argv=None) -> int:
                       f"{s['over']:>6}{s['under']:>6}")
     args.out.write_text(json.dumps({"model": model, "prompt_sha": prompt_hash, "cost_usd": round(cost.usd, 4),
                                     "report": rep, "judged": judged}, indent=1), encoding="utf-8")
-    checkpoint.finish()
     print(f"  written {args.out}")
-    return 0
+    return 0 if checkpoint.finish() else 1
 
 
 if __name__ == "__main__":

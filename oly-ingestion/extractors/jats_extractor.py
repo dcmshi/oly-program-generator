@@ -7,9 +7,12 @@ Open-access papers in PMC are served as JATS XML by
 is cleaner than any PDF extraction (no columns, running heads or hyphenation)
 and needs no publisher download. `jats_to_text` renders the body as markdown-
 style headings (`#`, `##`, …) with `\\n\\n` between paragraphs — what the
-classifier and chunker expect — keeps table cells tab-separated so numbers
-stay attached to their row, and drops the reference list, author notes and
-figures (their captions are kept).
+classifier and chunker expect — renders each table as one block (caption line,
+then one tab-separated line per row, so the chunker sees a table and numbers
+stay attached to their row), keeps the text of formulas, and drops the
+reference list, author notes and figures (their captions are kept). Tables and
+figure captions kept in an article-level <floats-group> follow the body under
+"## Tables and Figures".
 
     python -m extractors.jats_extractor PMC8582352 "sources/research/Travis 2021 - taper.txt"
 """
@@ -21,7 +24,11 @@ from xml.etree import ElementTree as ET
 
 EUROPEPMC_FULLTEXT_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
 _DROP_TAGS = {"ref-list", "xref", "fn-group", "author-notes", "back", "graphic", "inline-graphic", "alternatives",
-              "supplementary-material", "table-wrap-foot", "disp-formula", "inline-formula"}
+              "supplementary-material", "table-wrap-foot"}
+# Rendered as their text (BUG-57): MDPI-style JATS puts plain numbers in them
+# ("Load was <inline-formula>80%</inline-formula> of 1RM"), and dropping them
+# left "Load was of 1RM." — a number the principle audit then called invented.
+_FORMULA_TAGS = {"inline-formula", "disp-formula"}
 
 
 class JatsFetchError(RuntimeError):
@@ -49,13 +56,59 @@ def fetch_jats(pmcid: str, timeout: int = 120, attempts: int = 4) -> str:
 _BLOCK_TAGS = {"table-wrap", "list", "fig"}
 
 
+def _mathml(el: ET.Element) -> str:
+    """MathML as linear text: tokens concatenated ("80%", "RSI=0.85"), with a
+    fraction as a/b and a power as a^b so their digits don't run together."""
+    kids = [_mathml(c) for c in el]
+    if el.tag == "mfrac" and len(kids) == 2:
+        return f"{kids[0]}/{kids[1]}"
+    if el.tag == "msup" and len(kids) == 2:
+        return f"{kids[0]}^{kids[1]}"
+    if el.tag == "msub" and len(kids) == 2:
+        return f"{kids[0]}_{kids[1]}"
+    if el.tag in ("annotation", "annotation-xml"):          # a second encoding of the same formula
+        return ""
+    return (el.text or "").strip() + "".join(kids)
+
+
+def _tex(source: str) -> str:
+    """The formula out of a JATS <tex-math> LaTeX document: the body between
+    \\begin{document} and \\end{document}, math delimiters and escapes removed."""
+    m = re.search(r"\\begin\{document\}(.*?)\\end\{document\}", source, re.DOTALL)
+    body = m.group(1) if m else source
+    body = re.sub(r"\$+|\\[()\[\]]", "", body)
+    body = re.sub(r"\\([%&#_{}$])", r"\1", body)
+    return re.sub(r"\s+", " ", body).strip()
+
+
+def _formula(el: ET.Element) -> str:
+    """Text of an inline-formula / disp-formula. One representation only — the
+    MathML when there is any, else the TeX, else the plain text — because
+    <alternatives> carries the same formula two or three times. The equation
+    label ("(1)") is left out."""
+    math = el.find(".//math")
+    if math is not None:
+        return _mathml(math)
+    tex = el.find(".//tex-math")
+    if tex is not None:
+        return _tex("".join(tex.itertext()))
+    parts = [el.text or ""]
+    for child in el:
+        if child.tag not in _DROP_TAGS and child.tag != "label":
+            parts.append("".join(child.itertext()))
+        parts.append(child.tail or "")
+    return re.sub(r"\s+", " ", "".join(parts)).strip()
+
+
 def _text(el: ET.Element, skip_blocks: bool = False) -> str:
     """Inline text of an element, xrefs (citation markers) removed.
     skip_blocks leaves out nested tables / lists / figures (paragraphs and list
     items render those separately; a table cell keeps everything on its line)."""
     parts = [el.text or ""]
     for child in el:
-        if child.tag not in _DROP_TAGS and not (skip_blocks and child.tag in _BLOCK_TAGS):
+        if child.tag in _FORMULA_TAGS:
+            parts.append(_formula(child))
+        elif child.tag not in _DROP_TAGS and not (skip_blocks and child.tag in _BLOCK_TAGS):
             parts.append(_text(child, skip_blocks))
         parts.append(child.tail or "")
     text = re.sub(r"[ \t\r\n]+", " ", "".join(parts))
@@ -67,6 +120,10 @@ def _text(el: ET.Element, skip_blocks: bool = False) -> str:
 
 
 def _table(tw: ET.Element) -> list[str]:
+    """The table as ONE block: the caption line, then a tab-separated line per
+    row, joined with single newlines. Rows emitted as separate paragraphs
+    (BUG-57) never looked like a table to SemanticChunker._is_table, so the
+    header wasn't repeated and rows were cut from it across chunks."""
     out = []
     label = tw.find("label")
     caption = tw.find("caption")
@@ -77,7 +134,7 @@ def _table(tw: ET.Element) -> list[str]:
         cells = [_text(c) for c in row if c.tag in ("td", "th")]
         if any(cells):
             out.append("\t".join(cells))
-    return out
+    return ["\n".join(out)] if out else []
 
 
 def _blocks(el: ET.Element):
@@ -131,8 +188,42 @@ def _walk(el: ET.Element, depth: int, out: list[str]) -> None:
                 _render_block(block, out)
         elif tag in _BLOCK_TAGS:
             _render_block(child, out)
+        elif tag in _FORMULA_TAGS:                   # a display formula between paragraphs
+            txt = _formula(child)
+            if txt:
+                out.append(txt)
         elif tag in ("boxed-text", "disp-quote", "abstract", "body", "front", "article-meta"):
             _walk(child, depth, out)
+
+
+def _float_keys(block: ET.Element) -> set[tuple[str, str]]:
+    """What identifies a table / figure within an article: its id and its label."""
+    label = block.find("label")
+    keys = {("id", block.get("id") or ""), ("label", _text(label).rstrip(".:").lower() if label is not None else "")}
+    return {k for k in keys if k[1]}
+
+
+def _floats(root: ET.Element, body: ET.Element | None, out: list[str]) -> None:
+    """Append the tables and figure captions of the article-level
+    <floats-group>, in document order, under their own heading. Some publishers'
+    files keep every table there and only cross-reference it from the body, so
+    walking the body alone lost them all (Hornsby 2017: 9 tables). One the body
+    also carries (same id or label) is not repeated."""
+    seen: set[tuple[str, str]] = set()
+    for el in body.iter() if body is not None else ():
+        if el.tag in ("table-wrap", "fig"):
+            seen |= _float_keys(el)
+    blocks: list[str] = []
+    for group in root.iter("floats-group"):
+        for block in _blocks(group):
+            keys = _float_keys(block)
+            if block.tag not in ("table-wrap", "fig") or keys & seen:
+                continue
+            seen |= keys
+            _render_block(block, blocks)
+    if blocks:
+        out.append("## Tables and Figures")
+        out.extend(blocks)
 
 
 def jats_to_text(xml: str) -> str:
@@ -151,6 +242,7 @@ def jats_to_text(xml: str) -> str:
     body = root.find(".//body")
     if body is not None:
         _walk(body, 2, out)
+    _floats(root, body, out)
     return "\n\n".join(out).strip() + "\n"
 
 
