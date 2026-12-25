@@ -7,6 +7,9 @@ dependencies = [
     # Database
     "psycopg2-binary>=2.9.9,<3",
     "pgvector>=0.2.4,<1",
+    # loaders/embedders.py and dedupe_principles.py import it; pgvector stopped
+    # pulling it in at 0.5
+    "numpy>=2.0,<3",
     # PDF extraction
     "pymupdf>=1.23.0,<2",
     "pdfplumber>=0.10.0,<1",

@@ -7,6 +7,9 @@ dependencies = [
     # Database
     "psycopg2-binary>=2.9.9,<3",
     "pgvector>=0.2.4,<1",
+    # loaders/embedders.py and dedupe_principles.py import it; pgvector stopped
+    # pulling it in at 0.5
+    "numpy>=2.0,<3",
     "alembic>=1.13.0,<2",
     # LLM
     "anthropic>=0.25.0,<1",
@@ -43,7 +46,7 @@ web = [
     "itsdangerous>=2.1.0,<3",
     "asyncpg>=0.29.0,<1",
     "arq>=0.25.0,<1",
-    "redis>=5.0.0,<9",
+    "redis>=5.0.0,<6",    # arq (0.28) requires redis<6; a newer redis only resolves by downgrading arq
 ]
 dev = [
     "pytest>=8.0.0",

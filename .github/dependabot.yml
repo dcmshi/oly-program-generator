@@ -12,6 +12,11 @@ updates:
     groups:
       agent-minor:
         update-types: [minor, patch]
+    ignore:
+      # arq requires redis<6: the update "resolves" by downgrading arq to 0.25.
+      # Drop this when an arq release allows it.
+      - dependency-name: redis
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: uv
     directory: /oly-ingestion

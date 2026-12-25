@@ -996,3 +996,15 @@ def test_failed_population_search_is_skipped():
     vl.similarity_search.side_effect = [RuntimeError("down"), [_c(9, 868, 0.7)]]
     out = fetch_population_chunks(vl, ["female", "masters"], top_k=5)
     assert [(c["id"], c["population"]) for c in out] == [(9, "masters")]
+
+
+def test_the_query_embedder_runs_in_this_environment():
+    """RETRIEVE embeds its queries with oly-ingestion's embedder, inside the agent's
+    environment. A dependency missing here (numpy, when pgvector 0.5 dropped it) only
+    logs a warning at run time, and programs are generated with no book context."""
+    ingestion = str(Path(__file__).parents[2] / "oly-ingestion")
+    with patch.object(sys, "path", [*sys.path, ingestion]):
+        import loaders.vector_loader  # noqa: F401
+        from loaders.embedders import fit_dimension
+
+    assert fit_dimension([[3.0, 4.0]], 3)[0][2] == 0.0
