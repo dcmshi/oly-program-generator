@@ -923,14 +923,14 @@ def test_generate_drops_temperature_and_reads_text_blocks_on_sonnet_5():
     assert result.cache_read_tokens == 900 and result.input_tokens == 100
 
 
-def test_generate_keeps_temperature_and_omits_thinking_on_sonnet_4_6():
+def test_generate_omits_temperature_and_thinking_on_sonnet_4_6():
     llm = MagicMock()
     llm.messages.create.return_value = _make_llm_response(json.dumps(_VALID_SESSION))
     settings = _make_settings()          # claude-sonnet-4-6, temperature 0.7, no thinking fields
     result = _call_generate(llm, settings)
     assert result.status == "success"
     kwargs = llm.messages.create.call_args.kwargs
-    assert kwargs["temperature"] == 0.7
+    assert "temperature" not in kwargs and "extra_body" not in kwargs
     assert "thinking" not in kwargs
     assert set(kwargs["output_config"]) == {"format"}       # schema only, no effort on 4.6
     assert result.cache_read_tokens == 0   # MagicMock usage has no int cache fields
@@ -1700,12 +1700,12 @@ def test_call_failures_the_session_retries():
     from unittest.mock import patch
 
     import anthropic
-    import httpx
+    import httpx2
 
     from shared.llm import LLMDeadlineExceeded, LLMRefusal
-    request = httpx.Request("POST", "https://openrouter.ai/api/v1/messages")
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/messages")
     failures = [anthropic.APIConnectionError(request=request), anthropic.APITimeoutError(request=request),
-                anthropic.BadRequestError("bad", response=httpx.Response(400, request=request), body=None),
+                anthropic.BadRequestError("bad", response=httpx2.Response(400, request=request), body=None),
                 LLMDeadlineExceeded("late"), LLMRefusal("no"), json.JSONDecodeError("cut off", "", 0)]
     ok = _make_llm_response(json.dumps(_VALID_SESSION))
     for failure in failures:
@@ -1914,10 +1914,10 @@ def test_a_rate_limit_storm_near_the_deadline_ends_the_session_inside_it():
     from unittest.mock import patch
 
     import anthropic
-    import httpx
+    import httpx2
 
     def rate_limited(**_):
-        response = httpx.Response(429, request=httpx.Request("POST", "https://openrouter.ai/api/v1/messages"))
+        response = httpx2.Response(429, request=httpx2.Request("POST", "https://openrouter.ai/api/v1/messages"))
         raise anthropic.RateLimitError("rate limited", response=response, body=None)
 
     now = [1000.0]

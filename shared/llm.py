@@ -403,6 +403,8 @@ def create_message_with_retries(client, *, max_attempts: int = 3, base_delay: fl
                     LLM_REQUEST_TIMEOUT_S if own is None else None)
                 if limit is not None and remaining < limit:
                     request["timeout"] = remaining
+            if "temperature" in request:     # not an SDK argument since anthropic 1.0; open models still take it
+                request["extra_body"] = {**request.get("extra_body", {}), "temperature": request.pop("temperature")}
             original_schema = adapt_schema_request(request)
             response = client.messages.create(**request)
             error = _error_body(response)

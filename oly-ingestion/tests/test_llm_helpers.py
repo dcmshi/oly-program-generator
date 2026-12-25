@@ -102,13 +102,26 @@ def test_message_text_skips_thinking_blocks_and_raises_on_refusal():
 def test_sampling_kwargs_dropped_for_models_that_reject_temperature():
     from shared.llm import accepts_sampling_params, sampling_kwargs
 
-    assert sampling_kwargs("claude-sonnet-4-6", 0.3) == {"temperature": 0.3}
-    assert sampling_kwargs("claude-haiku-4-5-20251001", 0.3) == {"temperature": 0.3}
-    assert sampling_kwargs("claude-opus-4-6", 0.3) == {"temperature": 0.3}
-    for model in ("claude-sonnet-5", "claude-opus-5", "claude-opus-4-7", "claude-opus-4-8", "claude-fable-5-1"):
+    assert sampling_kwargs("deepseek/deepseek-v4.1-flash", 0.3) == {"temperature": 0.3}
+    # API version 2026-10-21 rejects it on every Claude model, the older ones too
+    for model in ("claude-sonnet-4-6", "claude-haiku-4-5-20251001", "claude-opus-4-6", "claude-new", "claude-sonnet-5", "claude-opus-5", "claude-opus-4-7", "claude-opus-4-8", "claude-fable-5-1"):
         assert not accepts_sampling_params(model), model
         assert sampling_kwargs(model, 0.3) == {}, model
-    assert sampling_kwargs("claude-sonnet-4-6", None) == {}
+    assert sampling_kwargs("deepseek/deepseek-v4.1-flash", None) == {}
+
+
+def test_temperature_travels_in_the_request_body():
+    """The SDK's create() has no `temperature` since 1.0; it must join the
+    OpenRouter routing in extra_body, not replace it."""
+    from unittest.mock import MagicMock
+
+    from shared.llm import create_message_with_retries, openrouter_routing
+
+    client = MagicMock(openrouter_routing=openrouter_routing("price"))
+    create_message_with_retries(client, model="moonshotai/kimi-k3", max_tokens=10, messages=[], temperature=0.7)
+    sent = client.messages.create.call_args.kwargs
+    assert "temperature" not in sent
+    assert sent["extra_body"]["temperature"] == 0.7 and sent["extra_body"]["provider"]["sort"] == "price"
 
 
 def test_openrouter_ids_round_trip_through_the_family_and_pricing_tables():
@@ -127,7 +140,7 @@ def test_openrouter_ids_round_trip_through_the_family_and_pricing_tables():
     assert canonical_model("claude-sonnet-5") == "claude-sonnet-5" and canonical_model(None) == ""
     assert thinking_kwargs("anthropic/claude-sonnet-5", "disabled") == {"thinking": {"type": "disabled"}}
     assert sampling_kwargs("anthropic/claude-sonnet-5", 0.3) == {}
-    assert sampling_kwargs("anthropic/claude-sonnet-4.6", 0.3) == {"temperature": 0.3}
+    assert sampling_kwargs("anthropic/claude-sonnet-4.6", 0.3) == {}
     assert pricing_for("anthropic/claude-haiku-4.5") == (1.0, 5.0)
     assert pricing_for("anthropic/claude-sonnet-5") == (2.0, 10.0)
 
@@ -265,8 +278,8 @@ def test_flex_outage_aborts_without_approval_and_is_not_swallowed():
 
 def _status_error(code: int):
     import anthropic
-    import httpx
-    response = httpx.Response(code, request=httpx.Request("POST", "https://openrouter.ai/api/v1/messages"))
+    import httpx2
+    response = httpx2.Response(code, request=httpx2.Request("POST", "https://openrouter.ai/api/v1/messages"))
     cls = {401: anthropic.AuthenticationError, 403: anthropic.PermissionDeniedError}.get(code, anthropic.APIStatusError)
     return cls("API key expired." if code == 401 else "refused", response=response, body=None)
 
@@ -391,9 +404,9 @@ class _FakeClock:
 
 def _rate_limited(retry_after: str | None = None):
     import anthropic
-    import httpx
-    response = httpx.Response(429, headers={"retry-after": retry_after} if retry_after else None,
-                              request=httpx.Request("POST", "https://openrouter.ai/api/v1/messages"))
+    import httpx2
+    response = httpx2.Response(429, headers={"retry-after": retry_after} if retry_after else None,
+                              request=httpx2.Request("POST", "https://openrouter.ai/api/v1/messages"))
     return anthropic.RateLimitError("rate limited", response=response, body=None)
 
 
@@ -648,7 +661,7 @@ def test_current_claude_and_openrouter_ids_have_prices_and_family_rules():
         assert thinking_kwargs(haiku, "adaptive", "low") == {
             "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}
     assert thinking_kwargs("claude-haiku-4-5-20251001", "disabled") == {}      # 4.5 unchanged
-    assert sampling_kwargs("claude-haiku-4-5", 0.2) == {"temperature": 0.2}
+    assert sampling_kwargs("claude-haiku-4-5", 0.2) == {}
     for opus55 in ("claude-opus-5-5", "anthropic/claude-opus-5.5"):
         assert thinking_kwargs(opus55, "disabled") == {
             "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}
@@ -1116,11 +1129,11 @@ def test_parse_retry_after_reads_seconds_and_dates():
     from email.utils import format_datetime
     from unittest.mock import MagicMock
 
-    import httpx
+    import httpx2
 
     from shared.retry import parse_retry_after
 
-    assert parse_retry_after(httpx.Headers({"Retry-After": "12"})) == 12.0
+    assert parse_retry_after(httpx2.Headers({"Retry-After": "12"})) == 12.0
     assert parse_retry_after({"Retry-After": "1.5"}) == parse_retry_after({"retry-after": "1.5"}) == 1.5
     later = format_datetime(datetime.now(UTC) + timedelta(seconds=90), usegmt=True)
     assert 80 < parse_retry_after({"Retry-After": later}) <= 90
@@ -1144,11 +1157,11 @@ def test_a_rate_limit_waits_for_the_servers_retry_after():
     from unittest.mock import MagicMock, patch
 
     import anthropic
-    import httpx
+    import httpx2
 
     from shared.llm import create_message_with_retries
 
-    reply = httpx.Response(429, headers={"Retry-After": "40"}, request=httpx.Request("POST", "https://x"))
+    reply = httpx2.Response(429, headers={"Retry-After": "40"}, request=httpx2.Request("POST", "https://x"))
     ok = SimpleNamespace(content=[], stop_reason="end_turn")
     client = MagicMock(spec=["messages"])
     client.messages.create.side_effect = [anthropic.RateLimitError("slow", response=reply, body=None), ok]

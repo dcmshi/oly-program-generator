@@ -100,8 +100,10 @@ class ModelCaps:
     strict_schema: bool = False
 
 
-_CLAUDE_4_6 = ModelCaps(reasoning="omit")
-_CLAUDE_4_7 = replace(_CLAUDE_4_6, sampling=False)
+# The SDK (2.x) sends API version 2026-10-21, on which every Claude model 400s on
+# temperature / top_p / top_k; only open models still take them.
+_CLAUDE_OLD = ModelCaps(sampling=False)           # 4.5 and older, and ids with no row
+_CLAUDE_4_6 = ModelCaps(sampling=False, reasoning="omit")
 _CLAUDE_5 = ModelCaps(sampling=False, reasoning="send")
 # Sonnet / Opus 5.5 and 5.6 400 on `disabled` at every effort level (BUG-5; the
 # 5.6 pair is listed as `reasoning.mandatory`, 2026-12-22).
@@ -121,16 +123,16 @@ _NO_REASONING = ModelCaps()
 # say how a family behaves. A row must state the whole behaviour of its models —
 # nothing is inherited from a shorter prefix, so derive it from a family above.
 MODEL_CAPS: dict[str, ModelCaps] = {
-    "claude-haiku-4-5": ModelCaps(price=(1.0, 5.0)),
-    "claude-sonnet-4-5": ModelCaps(price=(3.0, 15.0)),   # retired 2026-11-30; kept to price old logs
+    "claude-haiku-4-5": replace(_CLAUDE_OLD, price=(1.0, 5.0)),
+    "claude-sonnet-4-5": replace(_CLAUDE_OLD, price=(3.0, 15.0)),   # retired 2026-11-30; kept to price old logs
     "claude-sonnet-4-6": replace(_CLAUDE_4_6, price=(3.0, 15.0)),
     "claude-sonnet-5": replace(_CLAUDE_5, price=(2.0, 10.0)),
     "claude-sonnet-5-5": replace(_CLAUDE_5_5, price=(2.0, 10.0)),
     "claude-sonnet-5-6": replace(_CLAUDE_5_5, price=(2.0, 10.0)),
-    "claude-opus-4-5": ModelCaps(price=(5.0, 25.0)),
+    "claude-opus-4-5": replace(_CLAUDE_OLD, price=(5.0, 25.0)),
     "claude-opus-4-6": replace(_CLAUDE_4_6, price=(5.0, 25.0)),
-    "claude-opus-4-7": replace(_CLAUDE_4_7, price=(5.0, 25.0)),
-    "claude-opus-4-8": replace(_CLAUDE_4_7, price=(5.0, 25.0)),
+    "claude-opus-4-7": replace(_CLAUDE_4_6, price=(5.0, 25.0)),
+    "claude-opus-4-8": replace(_CLAUDE_4_6, price=(5.0, 25.0)),
     "claude-opus-5": replace(_CLAUDE_5, price=(5.0, 25.0)),
     "claude-opus-5-5": replace(_CLAUDE_5_5, price=(4.0, 20.0)),
     "claude-opus-5-6": replace(_CLAUDE_5_5, price=(4.0, 20.0)),
@@ -199,7 +201,7 @@ def caps_for(model: str | None) -> ModelCaps:
     row = max((k for k in MODEL_CAPS if key.startswith(k)), key=len, default=None)
     if row is not None:
         return MODEL_CAPS[row]
-    return _OPEN if is_open else ModelCaps()
+    return _OPEN if is_open else _CLAUDE_OLD
 
 
 def cache_read_multiplier(model: str | None) -> float:
@@ -224,16 +226,17 @@ def pricing_for(model: str | None, prompt_tokens: int = 0) -> tuple[float, float
 # ── Request kwargs ────────────────────────────────────────────────────────
 
 def accepts_sampling_params(model: str | None) -> bool:
-    """False for models that 400 on a non-default temperature/top_p/top_k."""
+    """False for models that reject temperature/top_p/top_k: every Claude, and GPT."""
     return caps_for(model).sampling
 
 
 def sampling_kwargs(model: str | None, temperature: float | None) -> dict:
     """`{"temperature": t}` where the model accepts it, `{}` otherwise.
 
-    Sonnet 5 / Opus 4.7+ / Opus 5 / Fable reject the parameter outright, so a
-    Sonnet-4.6-tuned setting must be dropped, not clamped, when the model id is
-    switched by env. Steer those models by prompt instead.
+    Claude models reject the parameter outright (API version 2026-10-21), so the
+    setting is dropped, not clamped. Steer those models by prompt instead.
+    `create_message_with_retries` sends it in the request body: the SDK's
+    `messages.create` has no such argument since 1.0.
     """
     if temperature is None or not accepts_sampling_params(model):
         return {}

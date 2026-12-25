@@ -170,7 +170,7 @@ class Settings:
     # ── Agent LLM settings ────────────────────────────────────
     generation_model: str = ""
     generation_max_tokens: int = 4096
-    generation_temperature: float = 0.3   # dropped automatically on models that reject it (Sonnet 5+)
+    generation_temperature: float = 0.3   # dropped automatically on models that reject it (Claude, GPT)
     explanation_model: str = ""
     explanation_max_tokens: int = 2048   # Sonnet 5 rationales overran 1024 (baseline: stop_reason=max_tokens)
     explanation_temperature: float = 0.7

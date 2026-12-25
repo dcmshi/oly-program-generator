@@ -207,7 +207,18 @@ def test_explain_drops_temperature_and_reads_text_blocks_on_opus_5():
     assert kwargs["max_tokens"] == 2048
 
 
-def test_explain_keeps_temperature_on_sonnet_4_6():
+def test_explain_sends_temperature_to_an_open_model():
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.content = [MagicMock(text="Rationale.")]
+    mock_response.usage = MagicMock(input_tokens=50, output_tokens=30)
+    mock_client.messages.create.return_value = mock_response
+
+    explain(_ctx(), _plan(), _sessions(), mock_client, _settings(explanation_model="moonshotai/kimi-k3"))
+    assert mock_client.messages.create.call_args[1]["extra_body"]["temperature"] == 0.7   # config default (CLEAN-8)
+
+
+def test_explain_omits_temperature_and_thinking_on_sonnet_4_6():
     mock_client = MagicMock()
     mock_response = MagicMock()
     mock_response.content = [MagicMock(text="Rationale.")]
@@ -216,7 +227,7 @@ def test_explain_keeps_temperature_on_sonnet_4_6():
 
     explain(_ctx(), _plan(), _sessions(), mock_client, _settings())
     kwargs = mock_client.messages.create.call_args[1]
-    assert kwargs["temperature"] == 0.7 and kwargs["max_tokens"] == 2048   # config default (CLEAN-8)
+    assert "temperature" not in kwargs and kwargs["max_tokens"] == 2048
     assert "thinking" not in kwargs and "output_config" not in kwargs
 
 
