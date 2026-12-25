@@ -137,7 +137,7 @@ def test_embedding_is_nonzero():
     row = cur.fetchone()
     cur.close()
     assert row is not None
-    embedding = row[0]
+    embedding = row[0].to_list()
     assert len(embedding) == 1536, f"Expected 1536 dims, got {len(embedding)}"
     assert any(v != 0.0 for v in embedding), "Embedding is all zeros"
     nonzero = sum(1 for v in embedding if v != 0.0)
