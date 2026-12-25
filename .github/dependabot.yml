@@ -47,6 +47,10 @@ updates:
       interval: monthly
     cooldown:
       default-days: 7
+    ignore:
+      # Tailwind 4 shifts spacing on most pages: a visual pass over the site, not a bump.
+      - dependency-name: tailwindcss
+        update-types: ["version-update:semver-major"]
 
   # Postgres + pgvector, PgBouncer and Redis are pinned on purpose (RAG-L6, INF-L6):
   # bump them by hand, together with the CI service image.
