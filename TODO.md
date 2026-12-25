@@ -5,6 +5,29 @@ Full 4-track audit (agent pipeline / web / ingestion / infra+docs), run after th
 cited line before filing. Prefixes: **AGT** agent pipeline · **WEB** web layer ·
 **ING** ingestion · **INF** infra/config/docs. Work order: top to bottom.
 
+## Dependencies — 2026-12-25
+
+The ten Dependabot PRs (#2–#11) are settled in `87ff9e5`..`01041fc`, and `ty-type-checking` is merged, so work from `main` now. CI passes on `01041fc`, all four jobs including `integration-db`.
+
+**Before the next run**
+- [ ] `python tasks.py sync`: the installed packages are older than the lockfiles.
+- [ ] Start Docker Desktop (stopped 2026-12-25), then Postgres / PgBouncer / Redis.
+- [ ] One small real generation before any big run (paid, about a cent a session). `anthropic` 2 sends API version `2026-10-21` and the key as a Bearer token; that was only tested against a fake OpenRouter server. If it fails, revert `01041fc` alone.
+
+**Open Dependabot PRs** (CI passes on all three; not reviewed or merged)
+- [ ] #12: tailwindcss 3.4.17 → 3.4.19. Build tool only; run `python tasks.py css` and commit the rebuilt CSS with it.
+- [ ] #13: openai 3.72.0 → 3.74.0 (ingestion).
+- [ ] #14: openai 3.72.0 → 3.74.0, fastapi 0.168.3, python-multipart 0.0.37 (agent).
+
+**Held on purpose** (ignored in `.github/dependabot.yml`)
+- `redis` below 6: no `arq` release allows 6 or later, so the bump only resolves by downgrading `arq`. Lift it when `arq` does.
+- `pymupdf` below 1.28: later versions break PDF text into different paragraphs. Only 1,377 of 4,031 chunk hashes from our PDFs stayed the same, so a re-ingest would store those books again. Lift it only together with a planned full re-ingest.
+- Tailwind 3: v4 changed 148 of 174 rendered page views, mostly spacing, for no security gain. It needs a visual pass, and `check_tailwind` in `tools/check_repo.py` calls the v3 command line.
+
+**Known advisories left** (OSV, 2026-12-25)
+- `pillow` 13.0.0 (ingestion): GHSA-rr9w-vmjp-9cg9, moderate, no fix released.
+- `soupsieve` 2.10 (ingestion): locked only for Python below 3.11.5; newer Pythons get 4.1.6. Raising `requires-python` to `>=3.11.5` would drop it.
+
 ## PARKED HERE — 2026-12-22 (late). Read this first.
 
 **State:** branch `ty-type-checking`, pushed. Both no-key suites, ruff, ty and `tasks.py check` pass. DB at **`0034_keep_grades`**. Corpus: 8,051 chunks (7,610 live), 5,099 principles. OpenRouter credit ≈ **$1.86**. No web server or worker is left running by this session; Docker (Postgres / PgBouncer / Redis) is up. After pulling: `python tasks.py migrate` is already done here; restart web AND worker together (the worker takes a new `account_id` job argument and writes `generation_log.stage / duration_ms / provider`).
