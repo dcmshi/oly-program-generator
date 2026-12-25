@@ -1,5 +1,5 @@
 """eval.openrouter_prices — per-provider price rows and the sort=price pick (no network)."""
-import httpx
+import httpx2
 from eval.openrouter_prices import (
     PriceCheck,
     check_exit_code,
@@ -56,9 +56,9 @@ def _client(replies):
     def handler(request):
         for slug, reply in replies.items():
             if f"/models/{slug}/endpoints" in str(request.url):
-                return reply if isinstance(reply, httpx.Response) else httpx.Response(200, json=reply)
-        return httpx.Response(404)
-    return httpx.Client(transport=httpx.MockTransport(handler))
+                return reply if isinstance(reply, httpx2.Response) else httpx2.Response(200, json=reply)
+        return httpx2.Response(404)
+    return httpx2.Client(transport=httpx2.MockTransport(handler))
 
 
 def test_check_flags_drift_and_retired_models():
@@ -66,7 +66,7 @@ def test_check_flags_drift_and_retired_models():
         "a/ok": {"data": {"endpoints": [_ep("P", 1.05, 5.0)]}},
         "a/moved": {"data": {"endpoints": [_ep("P", 1.0, 9.0)]}},
         "anthropic/claude-haiku-4.5": {"data": {"endpoints": [_ep("Anthropic", 1.0, 5.0)]}},
-        "a/broken": httpx.Response(500),
+        "a/broken": httpx2.Response(500),
         "a/empty": {"data": {"endpoints": []}},
     })
     table = {m: (1.0, 5.0) for m in ("a/ok", "a/moved", "claude-haiku-4-5", "a/broken", "a/empty", "a/retired")}

@@ -180,9 +180,9 @@ def test_batches_split_evenly():
 # ── REFAC-19: our loop owns every embedding retry ────────────────────────────
 
 def _status_error(cls, status, headers=None):
-    import httpx
+    import httpx2
 
-    response = httpx.Response(status, headers=headers or {}, request=httpx.Request("POST", "https://x/v1/embeddings"))
+    response = httpx2.Response(status, headers=headers or {}, request=httpx2.Request("POST", "https://x/v1/embeddings"))
     return cls("nope", response=response, body=None)
 
 

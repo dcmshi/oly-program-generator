@@ -27,6 +27,11 @@ updates:
     groups:
       ingestion-minor:
         update-types: [minor, patch]
+    ignore:
+      # 1.28 and later extract text blocks differently, which changes chunk hashes
+      # (see oly-ingestion/pyproject.toml): only together with a re-ingest of the PDFs.
+      - dependency-name: pymupdf
+        versions: [">=1.28"]
 
   - package-ecosystem: github-actions
     directory: /

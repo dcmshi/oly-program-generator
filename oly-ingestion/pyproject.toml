@@ -11,10 +11,12 @@ dependencies = [
     # pulling it in at 0.5
     "numpy>=2.0,<3",
     # PDF extraction
-    "pymupdf>=1.23.0,<2",
+    # held below 1.28: from there text blocks break differently, and two thirds of the
+    # PDF corpus's chunks get a new content_hash, so a re-ingest would add them all again
+    "pymupdf>=1.23.0,<1.28",
     "pdfplumber>=0.10.0,<1",
     # Embeddings + LLM
-    "openai>=2.0.0,<3",
+    "openai>=3.0.0,<4",
     "anthropic>=0.25.0,<1",
     # HTML extraction
     "beautifulsoup4>=4.12.0,<5",

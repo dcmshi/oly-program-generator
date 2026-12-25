@@ -37,7 +37,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-import httpx
+import httpx2
 
 from shared.config import Settings
 from shared.llm import MODEL_PRICING_PER_MTOK, caps_for, openrouter_model_id, openrouter_routing
@@ -109,7 +109,7 @@ def parse_endpoints(model: str, payload: dict, mix: tuple[int, int, int] = DEFAU
     return rows
 
 
-def fetch(model: str, client: httpx.Client) -> dict:
+def fetch(model: str, client: httpx2.Client) -> dict:
     r = client.get(ENDPOINTS_URL.format(model=model), timeout=30)
     r.raise_for_status()
     return r.json()
@@ -147,7 +147,7 @@ def compare_price(model: str, table: tuple[float, float], rows: list[Endpoint],
     return PriceCheck(model, "drift" if worst > tolerance else "ok", table, rates, live.tag or live.provider)
 
 
-def check_prices(client: httpx.Client, table: dict[str, tuple[float, float]],
+def check_prices(client: httpx2.Client, table: dict[str, tuple[float, float]],
                  tolerance: float = DEFAULT_TOLERANCE,
                  mix: tuple[int, int, int] = DEFAULT_MIX, ignore: Sequence[str] = ()) -> list[PriceCheck]:
     checks = []
@@ -155,11 +155,11 @@ def check_prices(client: httpx.Client, table: dict[str, tuple[float, float]],
         slug = openrouter_model_id(model)
         try:
             checks.append(compare_price(model, rates, parse_endpoints(slug, fetch(slug, client), mix, ignore), tolerance))
-        except httpx.HTTPStatusError as e:
+        except httpx2.HTTPStatusError as e:
             gone = e.response.status_code == 404
             checks.append(PriceCheck(model, "gone" if gone else "error", rates,
                                      note=f"HTTP {e.response.status_code} for {slug}"))
-        except (httpx.HTTPError, ValueError) as e:
+        except (httpx2.HTTPError, ValueError) as e:
             checks.append(PriceCheck(model, "error", rates, note=f"{type(e).__name__}: {e}"))
     return checks
 
@@ -218,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
         if unknown:
             ap.error(f"not in MODEL_PRICING_PER_MTOK: {', '.join(unknown)}")
         table = {m: MODEL_PRICING_PER_MTOK[m] for m in args.model or MODEL_PRICING_PER_MTOK}
-        with httpx.Client() as client:
+        with httpx2.Client() as client:
             checks = check_prices(client, table, args.tolerance, mix, ignore)
         print(render_checks(checks, args.tolerance))
         if args.json:
@@ -226,14 +226,14 @@ def main(argv: list[str] | None = None) -> int:
         return check_exit_code(checks)
     models = args.model or configured_models(settings)
     rows: list[Endpoint] = []
-    with httpx.Client() as client:
+    with httpx2.Client() as client:
         for model in models:
             if not model.count("/"):
                 print(f"skipping {model!r}: not an OpenRouter id", file=sys.stderr)
                 continue
             try:
                 rows += parse_endpoints(model, fetch(model, client), mix, ignore)
-            except httpx.HTTPError as e:
+            except httpx2.HTTPError as e:
                 print(f"{model}: {e}", file=sys.stderr)
     print(render(rows, mix))
     if args.json:
